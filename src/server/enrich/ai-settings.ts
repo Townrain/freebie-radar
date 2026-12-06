@@ -168,7 +168,11 @@ function normalizeSourceMode(v: unknown): AiSourceMode {
   return v === "exclude" || v === "only" ? v : "all";
 }
 
-function normalizeSettings(raw: Partial<AiSettings>, base: AiSettings): AiSettings {
+function normalizeSettings(rawIn: Partial<AiSettings>, base: AiSettings): AiSettings {
+  // 路由层把请求体原样透传，非对象（字符串/数字/数组）会让下面的 `in` 运算符直接抛，
+  // 一处收口比在每个路由上各判一次更可靠。
+  const raw: Partial<AiSettings> =
+    rawIn && typeof rawIn === "object" && !Array.isArray(rawIn) ? rawIn : {};
   return {
     enabled: typeof raw.enabled === "boolean" ? raw.enabled : base.enabled,
     protocol: normalizeAiProtocol(raw.protocol ?? base.protocol),
@@ -601,6 +605,15 @@ export async function testAiConnection(draft?: Partial<AiSettings>): Promise<{
 export type { DiscoveredModel };
 export { ModelDiscoveryError };
 
+/** 两个地址是否指向同一台主机（协议无关），用于判断能不能带上已保存的密钥。 */
+function sameHost(a: string, b: string): boolean {
+  try {
+    return new URL(a).host.toLowerCase() === new URL(b).host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 「获取可用模型」入口：用传入的草稿（不必先保存）探测端点，返回可选模型与容量档案。
  * @param draft - 表单当前显示的基础地址、协议与密钥；缺的字段回落到已保存配置。
@@ -610,14 +623,15 @@ export async function listAvailableModels(
   draft?: Partial<AiSettings>,
 ): Promise<{ ok: boolean; models: DiscoveredModel[]; error?: string }> {
   const cur = getAiSettings();
-  const s = normalizeSettings(draft ?? {}, cur);
+  const rawBody = draft && typeof draft === "object" && !Array.isArray(draft) ? draft : {};
+  const s = normalizeSettings(rawBody, cur);
   if (!s.baseUrl.trim()) return { ok: false, models: [], error: "请先填写 API 端点" };
+  // 已保存的密钥只在目标主机与已保存端点一致时才带上：否则谁都能把库里的密钥
+  // 连同任意 baseUrl 一起发出去，等于给了一个可窃取密钥的原语。
+  const typedKey = typeof rawBody.apiKey === "string" ? rawBody.apiKey.trim() : "";
+  const apiKey = typedKey || (sameHost(s.baseUrl, cur.baseUrl) ? cur.apiKey : "");
   try {
-    const models = await discoverModels(
-      // 草稿里的密钥优先；留空时表单传的是空串，已保存的密钥要顶上。
-      { baseUrl: s.baseUrl, protocol: s.protocol, apiKey: s.apiKey },
-      {},
-    );
+    const models = await discoverModels({ baseUrl: s.baseUrl, protocol: s.protocol, apiKey }, {});
     return { ok: true, models };
   } catch (err) {
     const message =

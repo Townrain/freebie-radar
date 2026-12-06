@@ -8,17 +8,21 @@
  * @module enrich/model-catalog
  */
 
-import { normalizeAiProtocol, type AiProtocol } from "../../shared/ai-protocol.ts";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
+import { ANTHROPIC_VERSION, anthropicApiRoot, normalizeAiProtocol, type AiProtocol } from "../../shared/ai-protocol.ts";
 import { normalizeModelProfile, type AiModelProfile } from "../../shared/ai-model.ts";
-
-/** Anthropic 模型列表要求的稳定 API 版本。 */
-const ANTHROPIC_VERSION = "2023-06-01";
+import { config, isPublicSite } from "../config.ts";
+import { isPublicAddress } from "../webhook.ts";
 
 /** 端点回复超过该字节数直接拒绝：列表被截断就不是合法 JSON，截断反而更糟。 */
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 /** 探测请求的超时毫秒数；列表接口本身很快，慢到这个程度基本是网络问题。 */
 const DISCOVERY_TIMEOUT_MS = 15_000;
+
+/** 一次探测最多返回多少条模型；再多也只是把前端列表撑爆。 */
+const MAX_LISTED_MODELS = 500;
 
 /** 一条探测结果：模型 id、展示名，以及端点愿意披露的容量与能力。 */
 export type DiscoveredModel = {
@@ -54,9 +58,9 @@ export type DiscoveryTarget = {
  */
 export function discoveryUrl(baseUrl: string, protocol: AiProtocol): string {
   const base = baseUrl.replace(/\/+$/, "");
-  if (normalizeAiProtocol(protocol) !== "anthropic") return `${base}/models`;
-  const root = base.endsWith("/v1") ? base.slice(0, -3) : base;
-  return `${root}/v1/models?limit=1000`;
+  // 与请求路径共用同一套归一：基础地址带不带 /v1 都能落到 /v1/models。
+  if (normalizeAiProtocol(protocol) === "anthropic") return `${anthropicApiRoot(base)}/models?limit=1000`;
+  return `${base}/models`;
 }
 
 /** 列表里的容量字段；各家写法不一，全部按「第一个能用的正整数」取值。 */
@@ -74,7 +78,7 @@ type ListingEntry = {
   maxOutputTokens?: unknown;
   max_tokens?: unknown;
   max_completion_tokens?: unknown;
-  capabilities?: { vision?: unknown; image_input?: unknown } | null;
+  capabilities?: { vision?: unknown; image_input?: unknown; thinking?: unknown } | null;
   modalities?: { input?: unknown } | null;
   input?: unknown;
 };
@@ -99,6 +103,11 @@ function text(...candidates: readonly unknown[]): string | undefined {
 function visionOf(entry: ListingEntry): boolean | undefined {
   const declared = entry.capabilities?.vision ?? entry.capabilities?.image_input;
   if (typeof declared === "boolean") return declared;
+  // Anthropic 的 Models API 用 {supported: boolean} 这种对象形态报能力，直接取内部布尔。
+  if (declared && typeof declared === "object" && !Array.isArray(declared)) {
+    const supported = (declared as { supported?: unknown }).supported;
+    if (typeof supported === "boolean") return supported;
+  }
   const inputs = Array.isArray(entry.modalities?.input)
     ? entry.modalities.input
     : Array.isArray(entry.input)
@@ -191,21 +200,73 @@ async function readBounded(response: Response, url: string): Promise<string> {
   return new TextDecoder().decode(body);
 }
 
+/** 端点地址的放行规则：与 webhook 一致，公开站默认禁止打到本机/内网/保留地址。 */
+function allowPrivateTarget(): boolean {
+  return !isPublicSite && config.webhookAllowPrivate;
+}
+
+/**
+ * 校验探测目标地址，并在管理员显式允许前拒绝私网目标。
+ *
+ * 这个接口由管理员在「AI 引擎」里手动触发，但地址是表单里可随意填的，
+ * 不做校验就等于给了一个可探测内网端口的原语；同仓库的 webhook 出站
+ * 已有同一套口径，这里对齐而不是另发明一份。
+ * @param raw - 用户填的基础地址。
+ * @returns 解析后的 URL。
+ * @throws ModelDiscoveryError 当 scheme 非法、带凭据或指向本机/内网。
+ */
+async function validateTarget(raw: string, resolver: typeof lookup): Promise<URL> {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new ModelDiscoveryError(`端点地址无效：${raw}`);
+  }
+  if (!["http:", "https:"].includes(url.protocol)) {
+    throw new ModelDiscoveryError("端点必须是 http(s) 地址");
+  }
+  if (url.username || url.password) {
+    throw new ModelDiscoveryError("端点地址不能带用户名或密码");
+  }
+  if (allowPrivateTarget()) return url;
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+    throw new ModelDiscoveryError("端点不允许指向本机或内网地址");
+  }
+  if (isIP(host)) {
+    if (!isPublicAddress(host)) throw new ModelDiscoveryError("端点不允许指向本机、内网或保留地址");
+    return url;
+  }
+  // 域名要解析一次：只在字面量上判 IP 挡不住指向 127.0.0.1 的域名。
+  try {
+    const found = await resolver(host, { all: true, verbatim: true });
+    if (!found.length) throw new Error("no address");
+    if (found.some((a) => !isPublicAddress(a.address))) {
+      throw new ModelDiscoveryError("端点不允许指向本机、内网或保留地址");
+    }
+  } catch (err) {
+    if (err instanceof ModelDiscoveryError) throw err;
+    throw new ModelDiscoveryError(`无法解析端点域名：${host}`, { cause: err });
+  }
+  return url;
+}
+
 /**
  * 问一个端点它提供哪些模型。
  * @param target - 表单当前显示的端点、协议与密钥（可以是尚未保存的草稿）。
- * @param options - 超时与可注入的 `fetch`，供测试替换。
+ * @param options - 超时、可注入的 `fetch` 与 DNS 解析器，供测试替换。
  * @returns 端点声明的模型，保持端点给的顺序。
  * @throws ModelDiscoveryError 当地址为空、端点拒绝、回复不是 JSON 或格式读不懂。
  */
 export async function discoverModels(
   target: DiscoveryTarget,
-  options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+  options: { fetchImpl?: typeof fetch; timeoutMs?: number; resolve?: typeof lookup } = {},
 ): Promise<DiscoveredModel[]> {
   const protocol = normalizeAiProtocol(target.protocol);
   const baseUrl = target.baseUrl.trim();
   if (!baseUrl) throw new ModelDiscoveryError("请先填写 API 端点");
   const url = discoveryUrl(baseUrl, protocol);
+  await validateTarget(baseUrl, options.resolve ?? lookup);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DISCOVERY_TIMEOUT_MS);
   try {
@@ -213,6 +274,8 @@ export async function discoverModels(
     try {
       response = await (options.fetchImpl ?? fetch)(url, {
         method: "GET",
+        // 不跟随重定向：跨域跳转会把 x-api-key 一起带到第三方（undici 只剥 authorization）。
+        redirect: "manual",
         headers: {
           accept: "application/json",
           ...(protocol === "anthropic"
@@ -229,18 +292,29 @@ export async function discoverModels(
       if (controller.signal.aborted) throw new ModelDiscoveryError(`${url} 请求超时`, { cause: err });
       throw new ModelDiscoveryError(`无法连接 ${url}`, { cause: err });
     }
+    if (response.status >= 300 && response.status < 400) {
+      throw new ModelDiscoveryError(`${url} 返回 ${response.status} 重定向；探测不跟随跳转，请直接填写最终地址`);
+    }
     if (!response.ok) {
       const hint = response.status === 401 || response.status === 403 ? "；请检查 API Key" : "";
       throw new ModelDiscoveryError(`${url} 返回 ${response.status}${hint}`);
     }
-    const raw = await readBounded(response, url);
+    // 读 body 也算在超时里：只包住 fetch 会让读阶段的中止漏成一句英文 AbortError。
+    let raw: string;
+    try {
+      raw = await readBounded(response, url);
+    } catch (err) {
+      if (controller.signal.aborted) throw new ModelDiscoveryError(`${url} 请求超时`, { cause: err });
+      throw err;
+    }
     let body: unknown;
     try {
       body = JSON.parse(raw) as unknown;
     } catch (err) {
       throw new ModelDiscoveryError(`${url} 的回复不是 JSON`, { cause: err });
     }
-    return readModelListing(body);
+    // 列表条数封顶：4MB 的回复能塞进几万条模型，前端渲染不动。
+    return readModelListing(body).slice(0, MAX_LISTED_MODELS);
   } finally {
     clearTimeout(timer);
   }

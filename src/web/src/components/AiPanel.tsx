@@ -916,7 +916,7 @@ export function AiPanel({
 
         <div className="grid gap-3 sm:grid-cols-3">
           <label className="block">
-            <span className="mb-1 flex h-6 items-center text-[12px] font-medium text-ink-700">{t("API 端点")}</span>
+            <span className="mb-1 flex min-h-6 items-center text-[12px] font-medium text-ink-700">{t("API 端点")}</span>
             <input
               value={form.baseUrl}
               onChange={(e) => setForm({ ...form, baseUrl: e.target.value })}
@@ -924,12 +924,15 @@ export function AiPanel({
               className="w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 font-mono text-[12px] text-ink-900 outline-none focus:border-brand"
             />
           </label>
-          <div className="block">
-            <span className="mb-1 flex h-6 items-center justify-between gap-2">
-              <span className="text-[12px] font-medium text-ink-700">{t("模型名")}</span>
+          <div className="block min-w-0">
+            <span className="mb-1 flex min-h-6 items-center justify-between gap-2">
+              <label htmlFor="ai-model-name" className="truncate text-[12px] font-medium text-ink-700">
+                {t("模型名")}
+              </label>
               <FetchModelsButton busy={discovering} onClick={() => void fetchModels()} />
             </span>
             <input
+              id="ai-model-name"
               value={form.model}
               onChange={(e) => setForm({ ...form, model: e.target.value })}
               placeholder="mercury-3"
@@ -943,14 +946,17 @@ export function AiPanel({
                 onClose={() => setDiscovered(null)}
                 onPick={(m) => {
                   // 探测回来的容量与能力直接落进草稿：用户不用再手抄一遍。
-                  setForm({ ...form, model: m.id, profile: { ...form.profile, ...m.profile } });
+                  const profile = { ...form.profile, ...m.profile };
+                  // 换模型后原来的档位可能已经不存在，悬空值会被服务端静默丢弃，这里一并清掉。
+                  const stillThere = (profile.reasoningEfforts ?? []).some((r) => r.level === form.reasoningLevel);
+                  setForm({ ...form, model: m.id, profile, reasoningLevel: stillThere ? form.reasoningLevel : "" });
                   setDiscovered(null);
                 }}
               />
             )}
           </div>
           <label className="block">
-            <span className="mb-1 flex h-6 items-center text-[12px] font-medium text-ink-700">
+            <span className="mb-1 flex min-h-6 items-center text-[12px] font-medium text-ink-700">
               API Key {s.hasKey && <span className="font-normal text-ink-500">{t("（当前 ")}{s.keyHint}{t("）")}</span>}
             </span>
             <input
@@ -970,6 +976,7 @@ export function AiPanel({
           reasoningLevel={form.reasoningLevel ?? ""}
           onReasoningLevel={(reasoningLevel) => setForm({ ...form, reasoningLevel })}
           onChange={(profile) => setForm({ ...form, profile })}
+          showThinking={form.protocol === "anthropic"}
         />
 
         {/* 性能参数 */}

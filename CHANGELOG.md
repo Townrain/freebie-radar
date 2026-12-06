@@ -17,6 +17,27 @@
 - 新文件：`src/shared/ai-model.ts`（档案与容量读写）、`src/server/enrich/model-catalog.ts`（探测）、
   `src/web/src/components/AiModelFields.tsx`（档案与选择器界面）
 
+### 修复：验收发现的协议错误与安全口径
+
+- **Anthropic 思考参数原本发的是非法字段**：`thinking: {type:"enabled", effort:"x"}` 里的 `effort`
+  不存在于 Messages API，任何非 off 档位都会 400。改为按模型代际分别发
+  `{type:"adaptive"}+output_config.effort`（4.6+/5.x）或 `{type:"enabled", budget_tokens}`（4.5），
+  并在档案里新增「Anthropic 思考配置代际」让用户声明；`none` 代靠省略字段关闭思考（5.5+ 唯一写法）
+- **探测回填后容量输入框不刷新**：`useState` 初值只在挂载时取一次，导致界面显示旧容量、实际提交新值，
+  且用户轻改一下就把探测结果覆盖回去。改为随档案变化同步的受控输入
+- **错误提示用了不存在的 `text-danger` 类**：主题只有 `alert` 一族，探测失败在视觉上完全不可见；改用 `text-alert`/`bg-alert-subtle`
+- **思考档位会悬空或残留**：换模型后选中的档位可能已不存在（被服务端静默丢弃），`off` 档位还会保留旧写法
+  导致「关掉思考却仍在发参数」；两处都改为强制复位，并用 `disabled` 挡住重复档位
+- **工具/思考块可能被当成结论**：测试 fixture 的诱饵块原来不可能失败，补上真正有判别力的诱饵；
+  同时补 `model_context_window_exceeded`/`pause_turn`/`tool_use` 的失败文案
+- **探测的 SSRF 面**：新增与该仓库 `webhook` 一致的口径——不跟随重定向（否则 `x-api-key` 会被带到第三方）、
+  默认拒绝本机/内网/保留地址（域名解析后再判）、已保存的密钥只在主机相同时才带上
+- **Anthropic 基础地址归一**：`endpointUrl` 与 `discoveryUrl` 共用 `anthropicApiRoot`，
+  修掉「不带 /v1 时探测正常、审核请求 404」的内部矛盾
+- **Anthropic 视觉能力探测不到**：`capabilities.image_input` 是 `{supported}` 对象而非布尔，补上对象分支
+- 档案数值加上下界（防 1e21 与溢出）、档位行数封顶 20 行并改 Set 去重（6 万行会阻塞 `getAiSettings` 9 秒）、
+  档位名统一小写；探测列表封顶 500 条；请求体非对象时返回 400 而不是 500
+
 ## 2026-12-06 · v1.4.0
 
 ### 新增：LLM 情报额度变更流（`rss-llm-intel`），以及页面级 URL 源的唯一条目

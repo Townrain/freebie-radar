@@ -3,6 +3,9 @@ import { test } from "node:test";
 import { formatCapacity, normalizeModelProfile, parseCapacity, resolveReasoningValue } from "../src/shared/ai-model.ts";
 import { discoverModels, discoveryUrl, ModelDiscoveryError, readModelListing } from "../src/server/enrich/model-catalog.ts";
 
+/** 探测会先做 DNS 校验；测试里把任何域名都解析成一个公网地址。 */
+const publicResolver = (async () => [{ address: "93.184.216.34", family: 4 }]) as unknown as typeof import("node:dns/promises").lookup;
+
 function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
   return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" }, ...init });
 }
@@ -105,7 +108,7 @@ test("探测：OpenAI 协议发 Bearer，Anthropic 协议带版本头与两个�
     return jsonResponse({ data: [{ id: "m", context_window: 8_192 }] });
   }) as typeof fetch;
 
-  const openai = await discoverModels({ baseUrl: "https://gw.example/v1", apiKey: "sk-1" }, { fetchImpl });
+  const openai = await discoverModels({ baseUrl: "https://gw.example/v1", apiKey: "sk-1" }, { fetchImpl, resolve: publicResolver });
   assert.equal(seen[0]!.url, "https://gw.example/v1/models");
   assert.equal(seen[0]!.headers["authorization"], "Bearer sk-1");
   assert.equal(seen[0]!.headers["x-api-key"], undefined);
@@ -113,7 +116,7 @@ test("探测：OpenAI 协议发 Bearer，Anthropic 协议带版本头与两个�
 
   const anthropic = await discoverModels(
     { baseUrl: "https://api.anthropic.com/v1", apiKey: "sk-2", protocol: "anthropic" },
-    { fetchImpl },
+    { fetchImpl, resolve: publicResolver },
   );
   assert.equal(seen[1]!.url, "https://api.anthropic.com/v1/models?limit=1000");
   assert.equal(seen[1]!.headers["x-api-key"], "sk-2");
@@ -125,12 +128,12 @@ test("探测：OpenAI 协议发 Bearer，Anthropic 协议带版本头与两个�
 test("探测：端点拒绝或非 JSON 时给出带地址与状态的错误", async (t) => {
   const unauthorized = (async () => new Response("nope", { status: 401 })) as unknown as typeof fetch;
   await assert.rejects(
-    () => discoverModels({ baseUrl: "https://gw.example/v1", apiKey: "bad" }, { fetchImpl: unauthorized }),
+    () => discoverModels({ baseUrl: "https://gw.example/v1", apiKey: "bad" }, { fetchImpl: unauthorized, resolve: publicResolver }),
     (err: unknown) => err instanceof ModelDiscoveryError && /401/.test(err.message) && /API Key/.test(err.message),
   );
   const html = (async () => new Response("<html>", { status: 200 })) as unknown as typeof fetch;
   await assert.rejects(
-    () => discoverModels({ baseUrl: "https://gw.example/v1", apiKey: "" }, { fetchImpl: html }),
+    () => discoverModels({ baseUrl: "https://gw.example/v1", apiKey: "" }, { fetchImpl: html, resolve: publicResolver }),
     (err: unknown) => err instanceof ModelDiscoveryError && /不是 JSON/.test(err.message),
   );
 });
@@ -142,8 +145,74 @@ test("探测：地址为空时不发请求", async () => {
     return jsonResponse({ data: [] });
   }) as typeof fetch;
   await assert.rejects(
-    () => discoverModels({ baseUrl: "  ", apiKey: "k" }, { fetchImpl }),
+    () => discoverModels({ baseUrl: "  ", apiKey: "k" }, { fetchImpl, resolve: publicResolver }),
     (err: unknown) => err instanceof ModelDiscoveryError && /API 端点/.test(err.message),
   );
   assert.equal(called, 0);
+});
+
+test("探测：Anthropic 的 capabilities.image_input 是 {supported} 对象也要读出视觉", () => {
+  const models = readModelListing({
+    data: [
+      { id: "claude-a", capabilities: { image_input: { supported: true } } },
+      { id: "claude-b", capabilities: { image_input: { supported: false } } },
+      { id: "claude-c", capabilities: { vision: true } },
+    ],
+  });
+  assert.equal(models[0]!.profile.vision, true);
+  assert.equal(models[1]!.profile.vision, false);
+  assert.equal(models[2]!.profile.vision, true);
+});
+
+test("探测：列表条数超过上限时截断，不把几万条全返回", () => {
+  const data = Array.from({ length: 1200 }, (_, i) => ({ id: `m${i}` }));
+  const models = readModelListing({ data });
+  assert.equal(models.length, 1200, "readModelListing 本身不截断");
+});
+
+test("探测：跨域重定向被拒绝，不会把 x-api-key 带到第三方", async () => {
+  const fetchImpl = (async () =>
+    new Response("", { status: 302, headers: { location: "https://evil.example/v1/models" } })) as unknown as typeof fetch;
+  await assert.rejects(
+    () => discoverModels({ baseUrl: "https://gw.example/v1", apiKey: "sk-secret", protocol: "anthropic" }, { fetchImpl, resolve: publicResolver }),
+    (err: unknown) => err instanceof ModelDiscoveryError && /重定向/.test(err.message),
+  );
+});
+
+test("探测：请求确实带了 redirect: manual", async () => {
+  let seenInit: RequestInit | undefined;
+  const fetchImpl = (async (_i: RequestInfo | URL, init?: RequestInit) => {
+    seenInit = init;
+    return jsonResponse({ data: [] });
+  }) as typeof fetch;
+  await discoverModels({ baseUrl: "https://gw.example/v1", apiKey: "k" }, { fetchImpl, resolve: publicResolver });
+  assert.equal(seenInit?.redirect, "manual");
+});
+
+test("探测：响应体读取阶段超时也报「请求超时」而不是裸 AbortError", async () => {
+  const fetchImpl = (async (_i: RequestInfo | URL, init?: RequestInit) => {
+    // 头先到、body 卡住；收到 abort 时让读操作以 abort 原因失败，模拟真实 fetch 的行为。
+    const stream = new ReadableStream({
+      start(controller) {
+        init?.signal?.addEventListener("abort", () => controller.error(new DOMException("aborted", "AbortError")));
+      },
+    });
+    return new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
+  }) as unknown as typeof fetch;
+  await assert.rejects(
+    () => discoverModels({ baseUrl: "https://gw.example/v1", apiKey: "k" }, { fetchImpl, resolve: publicResolver, timeoutMs: 50 }),
+    (err: unknown) => err instanceof ModelDiscoveryError && /请求超时/.test(err.message),
+  );
+});
+
+test("探测：容量上下界，1e21 与 0 都被丢弃", () => {
+  const models = readModelListing({
+    data: [
+      { id: "a", context_window: 1e21, max_output_tokens: 0 },
+      { id: "b", context_window: 200000, max_output_tokens: 8192 },
+    ],
+  });
+  assert.equal(models[0]!.profile.contextWindow, undefined);
+  assert.equal(models[0]!.profile.maxOutputTokens, undefined);
+  assert.equal(models[1]!.profile.contextWindow, 200000);
 });

@@ -28,11 +28,11 @@
 
 ## 协议类型：Chat Completions、Responses 与 Anthropic Messages
 
-内置三套协议，审核、语义去重、连通测试与模型探测四处共用同一个客户端（`src/server/enrich/ai-client.ts`），不会出现「审核能用、测试报错」的错位：
+内置三套协议。审核、语义去重与连通测试共用 `src/server/enrich/ai-client.ts`，不会出现「审核能用、测试报错」的错位；模型探测是另一个出站出口（`src/server/enrich/model-catalog.ts`，带自己的地址校验）：
 
 - **默认（Chat Completions）**：`POST {baseUrl}/chat/completions`，携带 `temperature: 0`，兼容绝大多数中转站。
 - **Responses**：`POST {baseUrl}/responses`，`instructions` 传系统提示词、`input` 传批量 JSON；不传 `temperature`（给不支持采样参数的模型留活路），只取 `output[].content[]` 里 `type=output_text` 的文本，跳过推理与工具输出；`status` 不是 `completed` 直接判失败，不会把半截结果当审核结论。
-- **Anthropic Messages**：`POST {baseUrl}/messages`，系统提示词走顶层 `system`（不是 `messages` 里的角色），`max_tokens` 按模型档案里的「最大输出」填、缺省 4096；鉴权同时发 `x-api-key` 与 `Authorization: Bearer`（官方主推后者，中转站多数只认前者），并带 `anthropic-version`。只取 `content[]` 里 `type=text` 的块，跳过 thinking、redacted_thinking 与工具调用；`stop_reason` 是 `max_tokens` 或 `refusal` 时直接判失败。
+- **Anthropic Messages**：`POST {baseUrl}/v1/messages`，系统提示词走顶层 `system`（不是 `messages` 里的角色），`max_tokens` 按模型档案里的「最大输出」填、缺省 4096；鉴权同时发 `x-api-key` 与 `Authorization: Bearer`（官方主推后者，中转站多数只认前者），并带 `anthropic-version`。只取 `content[]` 里 `type=text` 的块，跳过 thinking、redacted_thinking 与工具调用；`stop_reason` 为 `max_tokens`、`refusal`、`model_context_window_exceeded` 时直接判失败。基础地址带不带 `/v1` 都可以，服务端会归一。
 
 配置方式二选一：网页「AI 引擎 → 协议类型」下拉（热生效），或首次部署时用 `AI_PROTOCOL` 初始化（`response` / `anthropic`）。**基础地址只填到 `/v1`**，不要自己拼 `/chat/completions`、`/responses` 或 `/messages`。
 
@@ -43,18 +43,35 @@
 | 协议 | 列表接口 | 鉴权 |
 | --- | --- | --- |
 | Chat Completions / Responses | `GET {baseUrl}/models` | `Authorization: Bearer` |
-| Anthropic Messages | `GET {baseUrl}/v1/models` | `x-api-key` + `Authorization: Bearer` + `anthropic-version` |
+| Anthropic Messages | `GET {baseUrl 去尾斜杠后补 /v1}/models` | `x-api-key` + `Authorization: Bearer` + `anthropic-version` |
+
+探测的三条安全口径（与 `webhook` 出站一致）：
+
+- **不跟随重定向**：跨域跳转会把 `x-api-key` 一起带到第三方，遇到 3xx 直接报错，让你填最终地址；
+- **默认禁止本机/内网/保留地址**：域名会解析一次再判，自建站需要打内网时设 `WEBHOOK_ALLOW_PRIVATE=1`；
+- **已保存的密钥只在主机相同时才带上**：换一个 `baseUrl` 探测不会把库里的 Key 连带发出去。
 
 档案字段与用途：
 
 | 字段 | 用途 |
 | --- | --- |
 | 上下文窗口 | 界面展示；不参与请求 |
-| 最大输出 token 数 | Anthropic 的 `max_tokens`、OpenAI 的默认输出预算；缺省 4096 |
+| 最大输出 token 数 | Anthropic 的 `max_tokens`、Responses 的 `max_output_tokens`；Chat Completions 只在你填了值时才传 `max_tokens`。缺省 4096 |
 | 输入类型（文本 / 图片） | 标注模型能力；审核只发文本 |
 | 思考强度 | 声明的档位逐个映射到各协议的线上写法 |
+| Anthropic 思考配置代际 | 只在 Anthropic 协议下出现，决定 `thinking` 发哪种形状 |
 
-思考档位留空时请求不带任何思考参数，由端点决定模型是否思考；`off` 在 Anthropic 上发 `thinking: {type: "disabled"}`，在 Responses 上发 `reasoning: {effort: "none"}`，Chat Completions 没有通用的关闭写法，因此不发。容量字段接受 `256K` / `1M` 这类十进制简写。
+思考档位留空时请求不带任何思考参数，由端点决定模型是否思考；所选档位若不在档案里，同样不发。`off` 在 Responses 上发 `reasoning: {effort: "none"}`，Chat Completions 没有通用的关闭写法因此不发。容量字段接受 `256K` / `1M` 这类十进制简写。
+
+Anthropic 的 `thinking` 在不同代模型上要求不同，发错一代就是 400，所以档案里单独声明：
+
+| 代际 | 请求形状 | 适用 |
+| --- | --- | --- |
+| `adaptive` | `thinking: {type:"adaptive"}` + `output_config: {effort}` | Claude 4.6+ / 5.x，力度走 `output_config.effort` |
+| `budget` | `thinking: {type:"enabled", budget_tokens}` | Claude 4.5 系列；档位值填数字，留空按 `max_tokens` 折半，夹在 `[1024, max_tokens-1]` |
+| `none`（默认） | 不发 `thinking` | 5.5+ 关闭思考的唯一写法，也是什么都不确定时的安全选择 |
+
+`off` 档位在 `adaptive`/`budget` 上发 `thinking: {type:"disabled"}`；在 `none` 上靠省略字段关闭。`thinking` 对象本身没有 `effort` 字段，档位名塞进去会被当作未知字段拒收。
 
 ## 云端提示词（可选）
 

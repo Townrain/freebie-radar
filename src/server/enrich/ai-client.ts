@@ -1,4 +1,4 @@
-import { normalizeAiProtocol, type AiProtocol } from "../../shared/ai-protocol.ts";
+import { ANTHROPIC_VERSION, anthropicApiRoot, normalizeAiProtocol, type AiProtocol } from "../../shared/ai-protocol.ts";
 import { DEFAULT_MAX_OUTPUT_TOKENS, resolveReasoningValue, type AiModelProfile } from "../../shared/ai-model.ts";
 
 type AiConnection = {
@@ -18,9 +18,6 @@ type AiRequestOptions = {
   errorLabel?: string;
   errorPreviewLength?: number;
 };
-
-/** Anthropic Messages 要求的稳定 API 版本头。 */
-const ANTHROPIC_VERSION = "2023-06-01";
 
 type AiTextResponse = {
   choices?: { message?: { content?: string } }[];
@@ -44,28 +41,68 @@ type AiTextResponse = {
 export function endpointUrl(baseUrl: string, protocol: AiProtocol): string {
   const base = baseUrl.replace(/\/+$/, "");
   const normalized = normalizeAiProtocol(protocol);
-  if (normalized === "anthropic") return `${base}/messages`;
+  // Anthropic 固定挂在 /v1 下，与模型列表用同一套归一，免得探测通、请求 404。
+  if (normalized === "anthropic") return `${anthropicApiRoot(base)}/messages`;
   return base + (normalized === "response" ? "/responses" : "/chat/completions");
 }
 
 /**
+ * 模型支持哪一代 thinking 配置。官方能力表把模型分了三代，同一个 `thinking` 值
+ * 在不同代上是 400 还是生效完全不同，所以必须让用户按模型自己声明：
+ * - `budget`：Claude 4.5 系列，只认 `{type:"enabled", budget_tokens}`，发 `adaptive` 会 400
+ * - `adaptive`：Claude 4.6+ / 5.x，认 `{type:"adaptive"}`，发 `enabled` 会 400
+ * - `none`：不发送任何 thinking 字段（也是唯一在 5.5+ 上关闭思考的写法）
+ */
+export type AnthropicThinkingMode = "budget" | "adaptive" | "none";
+
+/** 关闭思考时 Anthropic 唯一可用的写法；5.5+ 模型上发它就是 400。 */
+const ANTHROPIC_OFF = "off";
+
+/**
  * 把思考档位翻译成各协议的线上写法。
+ *
+ * Anthropic 的档位语义与另两套协议不同：`thinking` 只负责开关，力度由顶层
+ * `output_config.effort` 表达。`thinking` 对象本身没有 `effort` 字段，把档位名
+ * 塞进去会因为这个未知字段而 400。
+ *
  * @param protocol - 已规范化的协议。
  * @param reasoning - 选中的档位及其 API 参数值；`null` 表示要求关闭思考。
+ * @param maxTokens - 本次请求的 max_tokens，用于把 budget_tokens 约束在合法区间。
+ * @param thinkingMode - Anthropic 专用：该模型认哪一代 thinking 配置。
  * @returns 要并进请求体的字段；`undefined` 表示该协议没有对应写法，不发。
  */
 function reasoningBody(
   protocol: AiProtocol,
   reasoning: { level: string; value: string | null } | undefined,
+  maxTokens: number,
+  thinkingMode: AnthropicThinkingMode | undefined,
 ): Record<string, unknown> | undefined {
   if (!reasoning) return undefined;
-  if (protocol === "anthropic") {
-    // Anthropic 的 thinking 是对象：关闭写 disabled，其余档位写 effort。
-    return { thinking: reasoning.value === null ? { type: "disabled" } : { type: "enabled", effort: reasoning.value } };
-  }
   if (protocol === "response") return { reasoning: { effort: reasoning.value ?? "none" } };
-  // Chat Completions 只能表达力度，没有通用的「关闭」写法。
-  return reasoning.value === null ? undefined : { reasoning_effort: reasoning.value };
+  if (protocol !== "anthropic") {
+    // Chat Completions 只能表达力度，没有通用的「关闭」写法。
+    return reasoning.value === null ? undefined : { reasoning_effort: reasoning.value };
+  }
+
+  const mode = thinkingMode ?? "adaptive";
+  // 用户选择关闭：只有 budget/adaptive 两代认 disabled；none 代靠「省略字段」关闭。
+  if (reasoning.value === null) {
+    return mode === "none" ? undefined : { thinking: { type: "disabled" } };
+  }
+  // 声明为「不发送任何 thinking」的模型：档位只可能来自配置残留，忽略比 400 好。
+  if (mode === "none") return undefined;
+
+  const effort = reasoning.value.trim();
+  if (mode === "budget") {
+    // 4.5 系列：只认手动预算，且 budget 必须 ≥1024 且严格小于 max_tokens。
+    const numeric = /^\d+$/.test(effort) ? Number(effort) : undefined;
+    const wanted = numeric ?? Math.floor(maxTokens / 2);
+    const budget = Math.max(1024, Math.min(wanted, maxTokens - 1));
+    if (budget < 1024) return undefined;
+    return { thinking: { type: "enabled", budget_tokens: budget } };
+  }
+  // 4.6+/5.x：自适应思考 + 顶层 effort。
+  return { thinking: { type: "adaptive" }, output_config: { effort } };
 }
 
 /** 交给模型的系统与用户提示词。 */
@@ -86,7 +123,7 @@ function requestBody(
   reasoning: { level: string; value: string | null } | undefined,
 ): Record<string, unknown> {
   const maxTokens = connection.profile?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
-  const extra = reasoningBody(protocol, reasoning);
+  const extra = reasoningBody(protocol, reasoning, maxTokens, connection.profile?.anthropicThinking);
   if (protocol === "anthropic") {
     // max_tokens 是 Anthropic 的必填项，少一个直接 400；思考 token 也算在里面，所以给它留足。
     return {
@@ -98,8 +135,18 @@ function requestBody(
     };
   }
   if (protocol === "response") {
-    return { model: connection.model, instructions: prompts.system, input: prompts.user, stream: false, store: false, ...extra };
+    // Responses 的 max_output_tokens 与 Anthropic 的 max_tokens 同义，档案填了就一并传。
+    return {
+      model: connection.model,
+      instructions: prompts.system,
+      input: prompts.user,
+      stream: false,
+      store: false,
+      max_output_tokens: maxTokens,
+      ...extra,
+    };
   }
+  // Chat Completions 只有在档案明确给出输出上限时才传，避免个别模型拒收 max_tokens。
   return {
     model: connection.model,
     temperature: 0,
@@ -107,6 +154,7 @@ function requestBody(
       { role: "system", content: prompts.system },
       { role: "user", content: prompts.user },
     ],
+    ...(connection.profile?.maxOutputTokens === undefined ? {} : { max_tokens: maxTokens }),
     ...extra,
   };
 }
@@ -144,6 +192,13 @@ function extractText(protocol: AiProtocol, data: AiTextResponse, errorLabel: str
     }
     if (data.stop_reason === "refusal") {
       throw new Error(`${errorLabel} 模型拒绝回答`);
+    }
+    // 上下文超限与工具中断同样是「这次没拿到结论」，要单独点名，否则只会看到一句「未返回 JSON」。
+    if (data.stop_reason === "model_context_window_exceeded") {
+      throw new Error(`${errorLabel} 超出模型上下文窗口，请调小每次送审条数`);
+    }
+    if (data.stop_reason === "pause_turn" || data.stop_reason === "tool_use") {
+      throw new Error(`${errorLabel} 模型停在 ${data.stop_reason}，未给出完整结论`);
     }
     return content;
   }

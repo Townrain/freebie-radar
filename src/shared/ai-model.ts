@@ -13,6 +13,9 @@ export type AiReasoningEffort = {
   value: string;
 };
 
+/** Anthropic 模型认哪一代 thinking 配置；同一个值在不同代上是 400 还是生效完全不同。 */
+export type AiThinkingGeneration = "budget" | "adaptive" | "none";
+
 /** 一个模型的容量与能力档案；缺省字段表示端点没披露，界面按未知处理。 */
 export type AiModelProfile = {
   /** 上下文窗口（token 数）。 */
@@ -23,13 +26,35 @@ export type AiModelProfile = {
   vision?: boolean;
   /** 声明的思考档位；空数组表示该模型不思考，请求里不会带任何思考参数。 */
   reasoningEfforts?: AiReasoningEffort[];
+  /**
+   * Anthropic 专用：该模型认的 thinking 配置代际。
+   * 4.5 系列只认 budget，4.6+/5.x 只认 adaptive，5.5+ 关闭思考只能靠省略字段。
+   * 只有选了 Anthropic 协议才需要它。
+   */
+  anthropicThinking?: AiThinkingGeneration;
 };
+
+/** 代际的展示名与说明，界面与文档共用。 */
+export const THINKING_GENERATIONS: { value: AiThinkingGeneration; label: string; hint: string }[] = [
+  { value: "adaptive", label: "Claude 4.6+ / 5.x（adaptive）", hint: "thinking 只做开关，力度走 output_config.effort" },
+  { value: "budget", label: "Claude 4.5（budget_tokens）", hint: "手动思考预算，档位值填数字或留空按 max_tokens 折半" },
+  { value: "none", label: "不发送 thinking 字段", hint: "5.5+ 关闭思考的唯一写法；也是默认" },
+];
 
 /** 档位的规范顺序，与 pi-ai 一致：off 在前，之后逐级增强。 */
 export const REASONING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 /** 打开「思考强度」开关时预填的档位，与官方常见档位对齐。 */
 export const DEFAULT_REASONING_LEVELS = ["off", "low", "medium", "high", "max"] as const;
+
+/** 容量的合理上限：再大的数字只可能是误填或溢出，留着会污染请求参数。 */
+const CAPACITY_MAX = 100_000_000;
+
+/** 档位行数上限：规范档位只有 7 个，留 20 个够容纳自定义写法。 */
+const EFFORT_MAX_ROWS = 20;
+
+/** 单个档位 API 参数值的长度上限。 */
+const EFFORT_VALUE_MAX_LEN = 40;
 
 /** 容量字段可写的十进制后缀；`1M` 按 1000K 计，与模型参数表的写法一致。 */
 const CAPACITY_PATTERN = /^(\d+(?:\.\d+)?)([km])?$/i;
@@ -76,24 +101,32 @@ export const DEFAULT_MAX_OUTPUT_TOKENS = 4096;
 export function normalizeModelProfile(raw: unknown): AiModelProfile {
   const src = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const out: AiModelProfile = {};
+  // 容量上限兜住离谱值（1e21 之类符号位溢出的输入），也顺带让缓存与展示安全。
   const positive = (value: unknown): number | undefined =>
-    typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+    typeof value === "number" && Number.isInteger(value) && value > 0 && value <= CAPACITY_MAX ? value : undefined;
   const contextWindow = positive(src.contextWindow);
   if (contextWindow !== undefined) out.contextWindow = contextWindow;
   const maxOutputTokens = positive(src.maxOutputTokens);
   if (maxOutputTokens !== undefined) out.maxOutputTokens = maxOutputTokens;
   if (typeof src.vision === "boolean") out.vision = src.vision;
+  if (src.anthropicThinking === "budget" || src.anthropicThinking === "adaptive" || src.anthropicThinking === "none") {
+    out.anthropicThinking = src.anthropicThinking;
+  }
   if (Array.isArray(src.reasoningEfforts)) {
     const rows: AiReasoningEffort[] = [];
+    // 档位只有 7 个规范名，20 条足够；不设上限时 6 万条能让 getAiSettings 阻塞 9 秒以上。
+    const seen = new Set<string>();
     for (const row of src.reasoningEfforts) {
+      if (rows.length >= EFFORT_MAX_ROWS) break;
       if (!row || typeof row !== "object" || Array.isArray(row)) continue;
       const entry = row as Record<string, unknown>;
-      const level = typeof entry.level === "string" ? entry.level.trim() : "";
-      if (!level) continue;
-      const value = typeof entry.value === "string" ? entry.value.trim() : "";
+      // 统一小写，否则 high 与 HIGH 会被当成两行，下拉框出现两个看起来一样的项。
+      const level = typeof entry.level === "string" ? entry.level.trim().toLowerCase().slice(0, 24) : "";
+      if (!level || seen.has(level)) continue;
+      const value = typeof entry.value === "string" ? entry.value.trim().slice(0, EFFORT_VALUE_MAX_LEN) : "";
       // off 是唯一允许空值的档位：它表示「不思考」，没有对应的 API 参数。
       if (!value && level !== "off") continue;
-      if (rows.some((r) => r.level === level)) continue;
+      seen.add(level);
       rows.push({ level, value });
     }
     out.reasoningEfforts = rows;
