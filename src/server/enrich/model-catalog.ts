@@ -1,0 +1,247 @@
+/**
+ * 「获取可用模型」：拿表单里的端点、协议与密钥去问端点自己提供哪些模型。
+ *
+ * 探测只是便利手段——回复读不出来时由调用方回落到手填，绝不当成配置写库。
+ * 三种协议的列表格式都在这里读：OpenAI 兼容的 `data` 数组、部分网关的
+ * `models` 映射，以及 Anthropic 的 `data` 数组（带 `display_name`）。
+ *
+ * @module enrich/model-catalog
+ */
+
+import { normalizeAiProtocol, type AiProtocol } from "../../shared/ai-protocol.ts";
+import { normalizeModelProfile, type AiModelProfile } from "../../shared/ai-model.ts";
+
+/** Anthropic 模型列表要求的稳定 API 版本。 */
+const ANTHROPIC_VERSION = "2023-06-01";
+
+/** 端点回复超过该字节数直接拒绝：列表被截断就不是合法 JSON，截断反而更糟。 */
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+/** 探测请求的超时毫秒数；列表接口本身很快，慢到这个程度基本是网络问题。 */
+const DISCOVERY_TIMEOUT_MS = 15_000;
+
+/** 一条探测结果：模型 id、展示名，以及端点愿意披露的容量与能力。 */
+export type DiscoveredModel = {
+  id: string;
+  name: string;
+  profile: AiModelProfile;
+};
+
+/** 一次探测失败的原因，供界面直接展示。 */
+export class ModelDiscoveryError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "ModelDiscoveryError";
+  }
+}
+
+/** 探测需要的连接信息，字段与设置一致。 */
+export type DiscoveryTarget = {
+  baseUrl: string;
+  apiKey: string;
+  protocol?: AiProtocol;
+};
+
+/**
+ * 拼出列表接口地址。基础地址按前缀处理而不是用 `URL` 解析，这样带部署路径的
+ * 网关（`https://gateway.example/openai/v1`）不会丢掉自己的路径段。
+ *
+ * Anthropic 的列表接口挂在 `/v1/models`，而模型请求可能配到不带 `/v1` 的根
+ * （网关文档两种写法都有人用），所以这里只对列表地址做一次 `/v1` 归一。
+ * @param baseUrl - 用户填的基础地址。
+ * @param protocol - 已规范化的协议类型。
+ * @returns 列表接口地址。
+ */
+export function discoveryUrl(baseUrl: string, protocol: AiProtocol): string {
+  const base = baseUrl.replace(/\/+$/, "");
+  if (normalizeAiProtocol(protocol) !== "anthropic") return `${base}/models`;
+  const root = base.endsWith("/v1") ? base.slice(0, -3) : base;
+  return `${root}/v1/models?limit=1000`;
+}
+
+/** 列表里的容量字段；各家写法不一，全部按「第一个能用的正整数」取值。 */
+type ListingEntry = {
+  id?: unknown;
+  name?: unknown;
+  display_name?: unknown;
+  displayName?: unknown;
+  owned_by?: unknown;
+  context_window?: unknown;
+  contextWindow?: unknown;
+  context_length?: unknown;
+  max_input_tokens?: unknown;
+  max_output_tokens?: unknown;
+  maxOutputTokens?: unknown;
+  max_tokens?: unknown;
+  max_completion_tokens?: unknown;
+  capabilities?: { vision?: unknown; image_input?: unknown } | null;
+  modalities?: { input?: unknown } | null;
+  input?: unknown;
+};
+
+/** 取第一个可用的正整数。 */
+function positive(...candidates: readonly unknown[]): number | undefined {
+  for (const candidate of candidates) {
+    if (typeof candidate === "number" && Number.isInteger(candidate) && candidate > 0) return candidate;
+  }
+  return undefined;
+}
+
+/** 取第一个非空字符串。 */
+function text(...candidates: readonly unknown[]): string | undefined {
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim().length > 0) return candidate.trim();
+  }
+  return undefined;
+}
+
+/** 从各家五花八门的声明里读出「是否支持图片输入」。 */
+function visionOf(entry: ListingEntry): boolean | undefined {
+  const declared = entry.capabilities?.vision ?? entry.capabilities?.image_input;
+  if (typeof declared === "boolean") return declared;
+  const inputs = Array.isArray(entry.modalities?.input)
+    ? entry.modalities.input
+    : Array.isArray(entry.input)
+      ? entry.input
+      : undefined;
+  if (inputs) {
+    return inputs.some((m) => typeof m === "string" && (m === "image" || m === "vision"));
+  }
+  return undefined;
+}
+
+/**
+ * 读一条列表项，拼成探测结果。没有可用 id 的项跳过而不是整份失败：
+ * 一行脏数据不该让用户拿不到其余可用模型。
+ */
+function readEntry(raw: unknown, fallbackId?: string): DiscoveredModel | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const entry = raw as ListingEntry;
+  const id = text(fallbackId, entry.id);
+  if (!id) return undefined;
+  const name = text(entry.display_name, entry.displayName, entry.name) ?? id;
+  const declared = normalizeModelProfile({
+    contextWindow: positive(entry.context_window, entry.contextWindow, entry.context_length, entry.max_input_tokens),
+    maxOutputTokens: positive(entry.max_output_tokens, entry.maxOutputTokens, entry.max_tokens, entry.max_completion_tokens),
+    vision: visionOf(entry),
+  });
+  return { id, name, profile: declared };
+}
+
+/**
+ * 读一份列表回复。`data` 数组优先；只有 `models` 时才按映射处理，
+ * 并把映射的键当作请求 id（网关常把规范名放在嵌套 `id` 里）。
+ * @param body - 已解析的回复体。
+ * @returns 端点声明的模型，保持端点给的顺序。
+ * @throws ModelDiscoveryError 当回复里既没有 `data` 数组也没有 `models` 映射。
+ */
+export function readModelListing(body: unknown): DiscoveredModel[] {
+  const listing = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+  const data = listing.data;
+  if (Array.isArray(data)) {
+    return data.map((raw) => readEntry(raw)).filter((m): m is DiscoveredModel => m !== undefined);
+  }
+  const models = listing.models;
+  if (models && typeof models === "object" && !Array.isArray(models)) {
+    const out: DiscoveredModel[] = [];
+    for (const [key, raw] of Object.entries(models as Record<string, unknown>)) {
+      const entry = readEntry(raw, key);
+      if (entry) out.push(entry);
+    }
+    return out;
+  }
+  throw new ModelDiscoveryError('端点的模型列表既没有 data 数组也没有 models 对象；请手动填写模型名');
+}
+
+/**
+ * 按上限读回复体。先看声明的 `content-length`，再按实际读到的字节数兜底：
+ * 只信任服务器自报长度的话，少报或流式回复就绕过了限制。
+ */
+async function readBounded(response: Response, url: string): Promise<string> {
+  const oversized = (): ModelDiscoveryError =>
+    new ModelDiscoveryError(`${url} 的回复超过 ${MAX_RESPONSE_BYTES} 字节`);
+  const declared = Number(response.headers.get("content-length") ?? Number.NaN);
+  if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
+    await response.body?.cancel();
+    throw oversized();
+  }
+  if (response.body === null) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_RESPONSE_BYTES) throw oversized();
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {
+      // 读完之后或读超限之后取消都只是清理，结果已经决定。
+    });
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(body);
+}
+
+/**
+ * 问一个端点它提供哪些模型。
+ * @param target - 表单当前显示的端点、协议与密钥（可以是尚未保存的草稿）。
+ * @param options - 超时与可注入的 `fetch`，供测试替换。
+ * @returns 端点声明的模型，保持端点给的顺序。
+ * @throws ModelDiscoveryError 当地址为空、端点拒绝、回复不是 JSON 或格式读不懂。
+ */
+export async function discoverModels(
+  target: DiscoveryTarget,
+  options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+): Promise<DiscoveredModel[]> {
+  const protocol = normalizeAiProtocol(target.protocol);
+  const baseUrl = target.baseUrl.trim();
+  if (!baseUrl) throw new ModelDiscoveryError("请先填写 API 端点");
+  const url = discoveryUrl(baseUrl, protocol);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DISCOVERY_TIMEOUT_MS);
+  try {
+    let response: Response;
+    try {
+      response = await (options.fetchImpl ?? fetch)(url, {
+        method: "GET",
+        headers: {
+          accept: "application/json",
+          ...(protocol === "anthropic"
+            ? {
+                "anthropic-version": ANTHROPIC_VERSION,
+                // 官方现在主推 Bearer，x-api-key 是老写法；两个都发，中转站认哪个都行。
+                ...(target.apiKey ? { "x-api-key": target.apiKey, authorization: `Bearer ${target.apiKey}` } : {}),
+              }
+            : { ...(target.apiKey ? { authorization: `Bearer ${target.apiKey}` } : {}) }),
+        },
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (controller.signal.aborted) throw new ModelDiscoveryError(`${url} 请求超时`, { cause: err });
+      throw new ModelDiscoveryError(`无法连接 ${url}`, { cause: err });
+    }
+    if (!response.ok) {
+      const hint = response.status === 401 || response.status === 403 ? "；请检查 API Key" : "";
+      throw new ModelDiscoveryError(`${url} 返回 ${response.status}${hint}`);
+    }
+    const raw = await readBounded(response, url);
+    let body: unknown;
+    try {
+      body = JSON.parse(raw) as unknown;
+    } catch (err) {
+      throw new ModelDiscoveryError(`${url} 的回复不是 JSON`, { cause: err });
+    }
+    return readModelListing(body);
+  } finally {
+    clearTimeout(timer);
+  }
+}

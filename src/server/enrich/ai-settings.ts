@@ -1,6 +1,8 @@
 import { config } from "../config.ts";
 import { normalizeAiProtocol, type AiProtocol } from "../../shared/ai-protocol.ts";
+import { normalizeModelProfile, type AiModelProfile } from "../../shared/ai-model.ts";
 import { requestAiText } from "./ai-client.ts";
+import { discoverModels, ModelDiscoveryError, type DiscoveredModel } from "./model-catalog.ts";
 import { all, get, run } from "../db.ts";
 import type { RawItem } from "../collectors/types.ts";
 import { isNoiseTitle } from "./noise.ts";
@@ -40,6 +42,10 @@ export type AiSettings = {
   apiKey: string;
   /** 模型名 */
   model: string;
+  /** 当前模型的容量与能力档案；探测或手填后用于展示与请求预算。 */
+  profile?: AiModelProfile;
+  /** 选中的思考档位；空字符串表示按端点默认，不发任何思考参数。 */
+  reasoningLevel?: string;
   /** 每轮最多送审多少条（20-500） */
   maxItems: number;
   /** 每批发送条数（2-20，默认 6） */
@@ -121,6 +127,8 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   baseUrl: config.aiBaseUrl,
   apiKey: config.aiApiKey,
   model: config.aiModel,
+  profile: undefined,
+  reasoningLevel: "",
   maxItems: Math.min(Math.max(config.aiMaxItems, 20), 500),
   batchSize: 6,
   concurrency: 4,
@@ -170,6 +178,9 @@ function normalizeSettings(raw: Partial<AiSettings>, base: AiSettings): AiSettin
         ? raw.apiKey.trim()
         : base.apiKey,
     model: typeof raw.model === "string" ? raw.model.trim() : base.model,
+    // 档案字段互相独立：探测补一半、手填补另一半都要能存下来。
+    profile: "profile" in raw ? normalizeModelProfile(raw.profile) : base.profile,
+    reasoningLevel: typeof raw.reasoningLevel === "string" ? raw.reasoningLevel.trim() : base.reasoningLevel,
     maxItems: numOr(raw.maxItems, base.maxItems, 20, 500),
     batchSize: numOr(raw.batchSize, base.batchSize, 2, 20),
     concurrency: numOr(raw.concurrency, base.concurrency, 1, 8),
@@ -285,6 +296,8 @@ export function publicAiSettings(s = getAiSettings()) {
     protocol: normalizeAiProtocol(s.protocol),
     baseUrl: s.baseUrl,
     model: s.model,
+    profile: normalizeModelProfile(s.profile),
+    reasoningLevel: s.reasoningLevel ?? "",
     maxItems: s.maxItems,
     batchSize: s.batchSize,
     concurrency: s.concurrency,
@@ -347,7 +360,7 @@ async function callOnce(
   const tag = `[ai] batch n=${payload.length} idx=${payload[0]?.index ?? "-"}`;
   try {
     const { content, ttfbMs: ttfb } = await requestAiText(
-      s,
+      { ...s, profile: s.profile, reasoningLevel: s.reasoningLevel },
       { system: buildSystemPrompt(s), user: JSON.stringify(payload) },
       { signal: ac.signal },
     );
@@ -582,6 +595,34 @@ export async function testAiConnection(draft?: Partial<AiSettings>): Promise<{
       results: [],
       error: msg,
     };
+  }
+}
+
+export type { DiscoveredModel };
+export { ModelDiscoveryError };
+
+/**
+ * 「获取可用模型」入口：用传入的草稿（不必先保存）探测端点，返回可选模型与容量档案。
+ * @param draft - 表单当前显示的基础地址、协议与密钥；缺的字段回落到已保存配置。
+ * @returns 模型列表；失败时带可直接展示的 `error`。
+ */
+export async function listAvailableModels(
+  draft?: Partial<AiSettings>,
+): Promise<{ ok: boolean; models: DiscoveredModel[]; error?: string }> {
+  const cur = getAiSettings();
+  const s = normalizeSettings(draft ?? {}, cur);
+  if (!s.baseUrl.trim()) return { ok: false, models: [], error: "请先填写 API 端点" };
+  try {
+    const models = await discoverModels(
+      // 草稿里的密钥优先；留空时表单传的是空串，已保存的密钥要顶上。
+      { baseUrl: s.baseUrl, protocol: s.protocol, apiKey: s.apiKey },
+      {},
+    );
+    return { ok: true, models };
+  } catch (err) {
+    const message =
+      err instanceof ModelDiscoveryError || err instanceof Error ? err.message : String(err);
+    return { ok: false, models: [], error: message };
   }
 }
 

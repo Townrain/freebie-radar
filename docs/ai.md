@@ -26,14 +26,35 @@
   - 支持从「我的收藏（正样本）」与「已关闭/忽略（负样本）」自动采样，让 AI 越用越懂你的口味；
 - **历史库补审与零 Token 重整**：调整规则或提示词后可一键选择 `pending`（仅未审）、`recent`（最近条目重审）或 `rejected`（复核误杀条目），也可直接点击 **「重整分类 (0 Token)」** 零成本重跑规则与证据校验。
 
-## 协议类型：Chat Completions 与 Responses
+## 协议类型：Chat Completions、Responses 与 Anthropic Messages
 
-内置两套 OpenAI 协议，审核、语义去重、连通测试三处共用同一个客户端（`src/server/enrich/ai-client.ts`），不会出现「审核能用、测试报错」的错位：
+内置三套协议，审核、语义去重、连通测试与模型探测四处共用同一个客户端（`src/server/enrich/ai-client.ts`），不会出现「审核能用、测试报错」的错位：
 
 - **默认（Chat Completions）**：`POST {baseUrl}/chat/completions`，携带 `temperature: 0`，兼容绝大多数中转站。
 - **Responses**：`POST {baseUrl}/responses`，`instructions` 传系统提示词、`input` 传批量 JSON；不传 `temperature`（给不支持采样参数的模型留活路），只取 `output[].content[]` 里 `type=output_text` 的文本，跳过推理与工具输出；`status` 不是 `completed` 直接判失败，不会把半截结果当审核结论。
+- **Anthropic Messages**：`POST {baseUrl}/messages`，系统提示词走顶层 `system`（不是 `messages` 里的角色），`max_tokens` 按模型档案里的「最大输出」填、缺省 4096；鉴权同时发 `x-api-key` 与 `Authorization: Bearer`（官方主推后者，中转站多数只认前者），并带 `anthropic-version`。只取 `content[]` 里 `type=text` 的块，跳过 thinking、redacted_thinking 与工具调用；`stop_reason` 是 `max_tokens` 或 `refusal` 时直接判失败。
 
-配置方式二选一：网页「AI 引擎 → 协议类型」下拉（热生效），或首次部署时用 `AI_PROTOCOL=response` 初始化。**基础地址只填到 `/v1`**，不要自己拼 `/chat/completions` 或 `/responses`。
+配置方式二选一：网页「AI 引擎 → 协议类型」下拉（热生效），或首次部署时用 `AI_PROTOCOL` 初始化（`response` / `anthropic`）。**基础地址只填到 `/v1`**，不要自己拼 `/chat/completions`、`/responses` 或 `/messages`。
+
+## 模型档案与「获取可用模型」
+
+「模型名」右侧的 **获取可用模型** 会拿表单当前的基础地址、协议与密钥去问端点的列表接口，回复里的容量与能力直接填进模型档案；列表读不出来时手填模型名即可，功能完全等价：
+
+| 协议 | 列表接口 | 鉴权 |
+| --- | --- | --- |
+| Chat Completions / Responses | `GET {baseUrl}/models` | `Authorization: Bearer` |
+| Anthropic Messages | `GET {baseUrl}/v1/models` | `x-api-key` + `Authorization: Bearer` + `anthropic-version` |
+
+档案字段与用途：
+
+| 字段 | 用途 |
+| --- | --- |
+| 上下文窗口 | 界面展示；不参与请求 |
+| 最大输出 token 数 | Anthropic 的 `max_tokens`、OpenAI 的默认输出预算；缺省 4096 |
+| 输入类型（文本 / 图片） | 标注模型能力；审核只发文本 |
+| 思考强度 | 声明的档位逐个映射到各协议的线上写法 |
+
+思考档位留空时请求不带任何思考参数，由端点决定模型是否思考；`off` 在 Anthropic 上发 `thinking: {type: "disabled"}`，在 Responses 上发 `reasoning: {effort: "none"}`，Chat Completions 没有通用的关闭写法，因此不发。容量字段接受 `256K` / `1M` 这类十进制简写。
 
 ## 云端提示词（可选）
 

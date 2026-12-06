@@ -1,6 +1,22 @@
 # 变更记录
 
 
+## 2026-12-07 · 未发布
+
+### 新增：Anthropic Messages 协议、模型档案与「获取可用模型」
+
+- 协议类型加第三档 `anthropic`（`POST {baseUrl}/messages`）：系统提示词走顶层 `system`，
+  `max_tokens` 取自模型档案、缺省 4096，鉴权同时发 `x-api-key` 与 `Authorization: Bearer`
+  并带 `anthropic-version`；只取 `content[]` 里的 `type=text` 块，跳过 thinking、
+  redacted_thinking 与工具调用，`stop_reason` 为 `max_tokens`/`refusal` 时判失败
+- `AiSettings` 增加模型档案：上下文窗口、最大输出 token 数、是否支持视觉、思考档位
+  （档位名 → API 参数值），容量接受 `256K` / `1M` 这类十进制简写
+- 新增 `POST /api/ai/models` 与「获取可用模型」按钮：拿表单当前端点/协议/密钥问列表接口，
+  读得出容量就自动填进档案，读不出来回落到手填（OpenAI 兼容 `data` 数组、网关 `models` 映射、
+  Anthropic `/v1/models` 三种格式都认）
+- 新文件：`src/shared/ai-model.ts`（档案与容量读写）、`src/server/enrich/model-catalog.ts`（探测）、
+  `src/web/src/components/AiModelFields.tsx`（档案与选择器界面）
+
 ## 2026-12-06 · v1.4.0
 
 ### 新增：LLM 情报额度变更流（`rss-llm-intel`），以及页面级 URL 源的唯一条目

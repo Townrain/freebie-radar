@@ -1,4 +1,5 @@
 import type { AiProtocol } from "../../shared/ai-protocol.ts";
+import type { AiModelProfile } from "../../shared/ai-model.ts";
 
 export type Item = {
   id: number;
@@ -212,8 +213,12 @@ export type AiSourceMode = "all" | "exclude" | "only";
 
 export type AiSettings = {
   enabled: boolean;
-  /** 协议类型：缺省/空值沿用 Chat Completions；response 使用 Responses。 */
+  /** 协议类型：缺省/空值沿用 Chat Completions；response 使用 Responses；anthropic 使用 Anthropic Messages。 */
   protocol?: AiProtocol;
+  /** 当前模型的容量与能力档案；探测或手填。 */
+  profile?: AiModelProfile;
+  /** 选中的思考档位；空串表示不发思考参数。 */
+  reasoningLevel?: string;
   baseUrl: string;
   /** 只在本地表单里用；服务端返回的是打码值 */
   apiKey: string;

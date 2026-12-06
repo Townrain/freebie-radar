@@ -23,6 +23,7 @@ import { KIND_LABEL, OBTAIN_LABEL, categoryLabel, timeAgo } from "../lib/sources
 import type { AiPayload, AiSettings, AiSourceMode, AiStage, AiStats, Source } from "../types.ts";
 import { t } from "../lib/i18n.ts";
 import { AiProtocolField } from "./AiProtocolField.tsx";
+import { FetchModelsButton, ModelPicker, ModelProfileFields, type DiscoveredModel } from "./AiModelFields.tsx";
 
 const STAGE_META: Record<AiStage, { label: string; cls: string }> = {
   sync: { label: t("推送前同步"), cls: "bg-brand-subtle text-accent border-brand-border" },
@@ -132,6 +133,8 @@ export function AiPanel({
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [sampleFilter, setSampleFilter] = useState<"all" | "kept" | "rejected">("all");
   const [sampleQuery, setSampleQuery] = useState("");
+  const [discovering, setDiscovering] = useState(false);
+  const [discovered, setDiscovered] = useState<{ models: DiscoveredModel[]; error?: string } | null>(null);
 
   useEffect(() => {
     if (data?.settings && !form) setForm({ ...data.settings });
@@ -262,6 +265,28 @@ export function AiPanel({
     }
   }
 
+  async function fetchModels() {
+    setDiscovering(true);
+    setDiscovered({ models: [] });
+    try {
+      const r = await fetch("/api/ai/models", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          protocol: form?.protocol,
+          baseUrl: form?.baseUrl ?? "",
+          apiKey: (form?.apiKey ?? "").startsWith("••••") ? "" : (form?.apiKey ?? ""),
+        }),
+      });
+      const j = (await r.json()) as { ok: boolean; models: DiscoveredModel[]; error?: string };
+      setDiscovered({ models: j.models ?? [], error: j.ok ? undefined : (j.error ?? t("获取失败")) });
+    } catch (err) {
+      setDiscovered({ models: [], error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setDiscovering(false);
+    }
+  }
+
   async function runTest() {
     setTesting(true);
     setTest(null);
@@ -270,6 +295,8 @@ export function AiPanel({
         protocol: form?.protocol,
         baseUrl: form?.baseUrl ?? "",
         model: form?.model ?? "",
+        profile: form?.profile,
+        reasoningLevel: form?.reasoningLevel ?? "",
         apiKey: (form?.apiKey ?? "").startsWith("••••") ? "" : (form?.apiKey ?? ""),
         timeoutSec: form?.timeoutSec,
         extraPrompt: form?.extraPrompt,
@@ -897,15 +924,31 @@ export function AiPanel({
               className="w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 font-mono text-[12px] text-ink-900 outline-none focus:border-brand"
             />
           </label>
-          <label className="block">
-            <span className="mb-1 block text-[12px] font-medium text-ink-700">{t("模型名")}</span>
+          <div className="block">
+            <span className="mb-1 flex items-center justify-between gap-2">
+              <span className="text-[12px] font-medium text-ink-700">{t("模型名")}</span>
+              <FetchModelsButton busy={discovering} onClick={() => void fetchModels()} />
+            </span>
             <input
               value={form.model}
               onChange={(e) => setForm({ ...form, model: e.target.value })}
               placeholder="mercury-3"
               className="w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 font-mono text-[12px] text-ink-900 outline-none focus:border-brand"
             />
-          </label>
+            {discovered && (
+              <ModelPicker
+                models={discovered.models}
+                busy={discovering}
+                error={discovered.error}
+                onClose={() => setDiscovered(null)}
+                onPick={(m) => {
+                  // 探测回来的容量与能力直接落进草稿：用户不用再手抄一遍。
+                  setForm({ ...form, model: m.id, profile: { ...form.profile, ...m.profile } });
+                  setDiscovered(null);
+                }}
+              />
+            )}
+          </div>
           <label className="block">
             <span className="mb-1 block text-[12px] font-medium text-ink-700">
               API Key {s.hasKey && <span className="font-normal text-ink-500">{t("（当前 ")}{s.keyHint}{t("）")}</span>}
@@ -920,6 +963,14 @@ export function AiPanel({
           </label>
           <AiProtocolField value={form.protocol} onChange={(protocol) => setForm({ ...form, protocol })} />
         </div>
+
+        {/* 模型档案：容量、视觉与思考档位；探测后会预填，也能手改 */}
+        <ModelProfileFields
+          profile={form.profile ?? {}}
+          reasoningLevel={form.reasoningLevel ?? ""}
+          onReasoningLevel={(reasoningLevel) => setForm({ ...form, reasoningLevel })}
+          onChange={(profile) => setForm({ ...form, profile })}
+        />
 
         {/* 性能参数 */}
         <div className="grid gap-3 sm:grid-cols-4">
@@ -1080,6 +1131,8 @@ export function AiPanel({
                 protocol: form.protocol,
                 baseUrl: form.baseUrl,
                 model: form.model,
+                profile: form.profile,
+                reasoningLevel: form.reasoningLevel ?? "",
                 apiKey: (form.apiKey ?? "").startsWith("••••") ? "" : (form.apiKey ?? ""),
                 maxItems: form.maxItems,
                 batchSize: form.batchSize,

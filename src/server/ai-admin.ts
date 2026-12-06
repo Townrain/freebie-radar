@@ -19,6 +19,7 @@ import {
   reviewItems,
   saveAiSettings,
   testAiConnection,
+  listAvailableModels,
   type AiSettings,
 } from "./enrich/ai-settings.ts";
 
@@ -522,6 +523,6 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
   return { scanned: rows.length, updated, movedFromOther, scope, dryRun: Boolean(options.dryRun), rerouted, samples };
 }
 
-export { publicAiSettings, saveAiSettings, testAiConnection, DEFAULT_PROMPT, aiReady, getAiSettings, feedbackStats };
+export { publicAiSettings, saveAiSettings, testAiConnection, listAvailableModels, DEFAULT_PROMPT, aiReady, getAiSettings, feedbackStats };
 export { aiDedupStats as aiDedupClusterStats, runAiDedupBackfill } from "./enrich/ai-dedup.ts";
 export type { AiSettings };

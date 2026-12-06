@@ -171,3 +171,93 @@ test("协议类型 response 时改走 /responses，并只取 message.output_text
   assert.equal(map?.size, 2, "只取 output_text，推理输出被跳过");
   assert.equal(map?.get(0)?.category, "ai");
 });
+
+test("协议类型 anthropic 时改走 /messages，系统提示词走顶层 system 且必带 max_tokens", async (t) => {
+  const calls: { url: string; body: Record<string, unknown>; headers: Record<string, string> }[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    calls.push({
+      url: String(input),
+      body,
+      headers: Object.fromEntries(new Headers(init?.headers).entries()),
+    });
+    const messages = body.messages as { content: string }[];
+    const payload = JSON.parse(messages[0]!.content) as PayloadItem[];
+    const content = [
+      { type: "thinking", thinking: "不该被当成结论", signature: "sig" },
+      { type: "redacted_thinking", data: "opaque" },
+      { type: "text", text: JSON.stringify(verdicts(payload)) },
+      { type: "tool_use", id: "t1", name: "x", input: {} },
+    ];
+    return new Response(JSON.stringify({ type: "message", content, stop_reason: "end_turn" }), {
+      headers: { "content-type": "application/json" },
+    });
+  });
+
+  const map = await reviewItems(items.slice(0, 2), { ...settings, protocol: "anthropic" });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.url, "https://ai-review.invalid/v1/messages");
+  assert.equal(typeof calls[0]!.body.system, "string", "系统提示词走顶层 system");
+  assert.equal(typeof calls[0]!.body.max_tokens, "number", "max_tokens 是 Anthropic 的必填项");
+  assert.equal(calls[0]!.body.temperature, undefined, "Anthropic 不传 temperature");
+  assert.equal(calls[0]!.headers["x-api-key"] ?? "", "", "未配 Key 时至少保留版本头");
+  assert.equal(calls[0]!.headers["anthropic-version"], "2023-06-01");
+  const messages = calls[0]!.body.messages as { role: string; content: string }[];
+  assert.deepEqual(messages.map((m) => m.role), ["user"], "system 不是 messages 里的角色");
+  assert.equal(map?.size, 2, "只取 text 块，思考与工具输出被跳过");
+  assert.equal(map?.get(0)?.category, "ai");
+});
+
+test("Anthropic 的 max_tokens 截断与 refusal 直接判失败，不把半截 JSON 当结论", async (t) => {
+  const reply = (stopReason: string) => {
+    t.mock.method(globalThis, "fetch", async () =>
+      new Response(JSON.stringify({
+        type: "message",
+        content: [{ type: "text", text: '[{"index":0,"keep":true' }],
+        stop_reason: stopReason,
+      }), { headers: { "content-type": "application/json" } }),
+    );
+  };
+  reply("max_tokens");
+  const truncated = await reviewItems(items.slice(0, 2), { ...settings, protocol: "anthropic" });
+  assert.equal(truncated, null, "截断的重试同样拿不到完整结论");
+
+  t.mock.restoreAll();
+  reply("refusal");
+  const refused = await reviewItems(items.slice(0, 2), { ...settings, protocol: "anthropic" });
+  assert.equal(refused, null);
+});
+
+test("模型档案里的最大输出与思考档位进入 Anthropic 请求体", async (t) => {
+  const bodies: Record<string, unknown>[] = [];
+  t.mock.method(globalThis, "fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    const payload = JSON.parse((bodies.at(-1)!.messages as { content: string }[])[0]!.content) as PayloadItem[];
+    return new Response(JSON.stringify({
+      type: "message",
+      content: [{ type: "text", text: JSON.stringify(verdicts(payload)) }],
+      stop_reason: "end_turn",
+    }), { headers: { "content-type": "application/json" } });
+  });
+
+  await reviewItems(items.slice(0, 2), {
+    ...settings,
+    protocol: "anthropic",
+    profile: {
+      maxOutputTokens: 8192,
+      reasoningEfforts: [{ level: "off", value: "" }, { level: "high", value: "high" }],
+    },
+    reasoningLevel: "high",
+  });
+  assert.equal(bodies[0]!.max_tokens, 8192, "最大输出取自模型档案");
+  assert.deepEqual(bodies[0]!.thinking, { type: "enabled", effort: "high" });
+
+  await reviewItems(items.slice(0, 2), {
+    ...settings,
+    protocol: "anthropic",
+    profile: { reasoningEfforts: [{ level: "off", value: "" }] },
+    reasoningLevel: "off",
+  });
+  assert.deepEqual(bodies.at(-1)!.thinking, { type: "disabled" }, "off 档位关闭思考");
+  assert.equal(bodies.at(-1)!.max_tokens, 4096, "档案没给最大输出时用内置默认");
+});
