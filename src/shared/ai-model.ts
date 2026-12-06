@@ -124,8 +124,13 @@ export function normalizeModelProfile(raw: unknown): AiModelProfile {
       const level = typeof entry.level === "string" ? entry.level.trim().toLowerCase().slice(0, 24) : "";
       if (!level || seen.has(level)) continue;
       const value = typeof entry.value === "string" ? entry.value.trim().slice(0, EFFORT_VALUE_MAX_LEN) : "";
-      // off 是唯一允许空值的档位：它表示「不思考」，没有对应的 API 参数。
-      if (!value && level !== "off") continue;
+      // off 是唯一允许空值的档位：它表示「不思考」，没有对应的 API 参数，落库前强制清空。
+      if (level === "off") {
+        seen.add(level);
+        rows.push({ level, value: "" });
+        continue;
+      }
+      if (!value) continue;
       seen.add(level);
       rows.push({ level, value });
     }
@@ -147,5 +152,8 @@ export function resolveReasoningValue(
   if (!level) return undefined;
   const row = profile?.reasoningEfforts?.find((r) => r.level === level);
   if (!row) return undefined;
+  // off 的语义与 value 无关：探测/旧库/PATCH 任一条路都可能给它带个非空 value，
+  // 若把它当参数发出去，用户选「关闭思考」反而会开启思考。
+  if (row.level === "off") return { level: row.level, value: null };
   return { level: row.level, value: row.value === "" ? null : row.value };
 }

@@ -20,5 +20,15 @@ export const ANTHROPIC_VERSION = "2023-06-01";
  */
 export function anthropicApiRoot(baseUrl: string): string {
   const base = baseUrl.trim().replace(/\/+$/, "");
-  return base.endsWith("/v1") ? base : `${base}/v1`;
+  if (base.endsWith("/v1")) return base;
+  // 网关常把整段路径当根（`https://gw.example/proxy/anthropic` 的 messages 就在它下面），
+  // 无条件补 /v1 会把这类原本可用的配置打成 404。只有根路径才补。
+  try {
+    const url = new URL(base);
+    const path = url.pathname.replace(/\/+$/, "");
+    if (path === "" || path === "/") return `${base}/v1`;
+  } catch {
+    // 非法 URL 交给调用方的地址校验去报错，这里只按字符串处理。
+  }
+  return base;
 }

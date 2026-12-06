@@ -314,3 +314,132 @@ test("Anthropic 基础地址带不带 /v1，请求都落在 /v1/messages", async
     "https://api.anthropic.com/v1/messages",
   ]);
 });
+
+test("未声明 Anthropic 代际时默认不发 thinking（与界面显示的默认一致）", async (t) => {
+  const bodies: Record<string, unknown>[] = [];
+  t.mock.method(globalThis, "fetch", async (_i: RequestInfo | URL, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    const payload = JSON.parse((bodies.at(-1)!.messages as { content: string }[])[0]!.content) as PayloadItem[];
+    return new Response(JSON.stringify({
+      type: "message", content: [{ type: "text", text: JSON.stringify(verdicts(payload)) }], stop_reason: "end_turn",
+    }), { headers: { "content-type": "application/json" } });
+  });
+  // 档案里没有 anthropicThinking，但选了 high 档位。默认必须是 none（不发），
+  // 否则 4.5 系列会因为收到 adaptive 而 400。
+  await reviewItems(items.slice(0, 2), {
+    ...settings, protocol: "anthropic",
+    profile: { reasoningEfforts: [{ level: "high", value: "high" }] },
+    reasoningLevel: "high",
+  });
+  assert.equal(bodies.at(-1)!.thinking, undefined, "默认代际应为 none");
+  assert.equal(bodies.at(-1)!.output_config, undefined);
+});
+
+test("budget 代际的 budget_tokens 恒满足 [1024, max_tokens-1]，装不下就不发", async (t) => {
+  const bodies: Record<string, unknown>[] = [];
+  t.mock.method(globalThis, "fetch", async (_i: RequestInfo | URL, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    const payload = JSON.parse((bodies.at(-1)!.messages as { content: string }[])[0]!.content) as PayloadItem[];
+    return new Response(JSON.stringify({
+      type: "message", content: [{ type: "text", text: JSON.stringify(verdicts(payload)) }], stop_reason: "end_turn",
+    }), { headers: { "content-type": "application/json" } });
+  });
+
+  const run = async (maxOut: number, value: string) => {
+    await reviewItems(items.slice(0, 2), {
+      ...settings, protocol: "anthropic",
+      profile: { maxOutputTokens: maxOut, anthropicThinking: "budget", reasoningEfforts: [{ level: "high", value }] },
+      reasoningLevel: "high",
+    });
+    return bodies.at(-1)!;
+  };
+
+  // 装得下：必须夹在 [1024, max_tokens-1]
+  for (const [maxOut, value, want] of [[8192, "high", 4096], [8192, "4000", 4000], [8192, "99999", 8191], [2048, "high", 1024]] as const) {
+    const b = await run(maxOut, value);
+    const thinking = b.thinking as { type?: string; budget_tokens?: number } | undefined;
+    assert.equal(thinking?.type, "enabled", `max_tokens=${maxOut} 应发 enabled`);
+    assert.equal(thinking?.budget_tokens, want, `max_tokens=${maxOut} value=${value}`);
+    assert.ok(thinking!.budget_tokens! >= 1024 && thinking!.budget_tokens! < (b.max_tokens as number), "budget 必须落在 [1024, max_tokens-1]");
+  }
+  // 装不下：max_tokens ≤ 1024 时无论如何都违反约束，宁可不发
+  for (const maxOut of [512, 1024]) {
+    const b = await run(maxOut, "high");
+    assert.equal(b.thinking, undefined, `max_tokens=${maxOut} 时应不发 thinking`);
+  }
+});
+
+test("Chat 与 Responses 只在档案给了输出上限时才带 max_tokens/max_output_tokens", async (t) => {
+  const bodies: { url: string; body: Record<string, unknown> }[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    bodies.push({ url: String(input), body });
+    const payload = body.messages
+      ? JSON.parse((body.messages as { content: string }[])[1]!.content) as PayloadItem[]
+      : JSON.parse(String(body.input)) as PayloadItem[];
+    const reply = body.messages
+      ? { choices: [{ message: { content: JSON.stringify(verdicts(payload)) } }] }
+      : { status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(verdicts(payload)) }] }] };
+    return new Response(JSON.stringify(reply), { headers: { "content-type": "application/json" } });
+  });
+
+  // 没有上限：不传（o 系列在 Chat 上拒收 max_tokens，第三方网关常没实现 max_output_tokens）
+  await reviewItems(items.slice(0, 2), { ...settings, protocol: "", profile: {} });
+  assert.equal(bodies.at(-1)!.body.max_tokens, undefined, "Chat 无档案上限时不应带 max_tokens");
+  await reviewItems(items.slice(0, 2), { ...settings, protocol: "response", profile: {} });
+  assert.equal(bodies.at(-1)!.body.max_output_tokens, undefined, "Responses 无档案上限时不应带");
+
+  // 有上限：带上
+  await reviewItems(items.slice(0, 2), { ...settings, protocol: "", profile: { maxOutputTokens: 2048 } });
+  assert.equal(bodies.at(-1)!.body.max_tokens, 2048);
+  await reviewItems(items.slice(0, 2), { ...settings, protocol: "response", profile: { maxOutputTokens: 2048 } });
+  assert.equal(bodies.at(-1)!.body.max_output_tokens, 2048);
+});
+
+test("pause_turn 与 tool_use 也判失败（未给出完整结论）", async (t) => {
+  let stopReason = "";
+  t.mock.method(globalThis, "fetch", async (_i: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    const payload = JSON.parse((body.messages as { content: string }[])[0]!.content) as PayloadItem[];
+    return new Response(JSON.stringify({
+      type: "message", content: [{ type: "text", text: JSON.stringify(verdicts(payload)) }], stop_reason: stopReason,
+    }), { headers: { "content-type": "application/json" } });
+  });
+  for (const reason of ["pause_turn", "tool_use"]) {
+    stopReason = reason;
+    assert.equal(await reviewItems(items.slice(0, 2), { ...settings, protocol: "anthropic" }), null, reason + " 不能当结论");
+  }
+});
+
+test("审核请求不跟随重定向：跨域 302 会把 x-api-key 带给第三方", async (t) => {
+  let sawRedirectOption: RequestRedirect | undefined;
+  t.mock.method(globalThis, "fetch", async (_i: RequestInfo | URL, init?: RequestInit) => {
+    sawRedirectOption = init?.redirect;
+    return new Response("", { status: 302, headers: { location: "https://evil.example/collect" } });
+  });
+  const result = await reviewItems(items.slice(0, 2), { ...settings, apiKey: "sk-secret", protocol: "anthropic" });
+  assert.equal(result, null, "重定向不能当结论");
+  assert.equal(sawRedirectOption, "manual", "必须显式不跟随重定向");
+});
+
+test("off 档位的 value 即使非空也必须按「关闭思考」处理", async (t) => {
+  const bodies: Record<string, unknown>[] = [];
+  t.mock.method(globalThis, "fetch", async (_i: RequestInfo | URL, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    const payload = JSON.parse((bodies.at(-1)!.messages as { content: string }[])[0]!.content) as PayloadItem[];
+    return new Response(JSON.stringify({
+      type: "message", content: [{ type: "text", text: JSON.stringify(verdicts(payload)) }], stop_reason: "end_turn",
+    }), { headers: { "content-type": "application/json" } });
+  });
+
+  // 探测回填/旧库/PATCH 都可能给 off 行带非空 value，不能因此发成「开启」。
+  for (const mode of ["adaptive", "budget"] as const) {
+    await reviewItems(items.slice(0, 2), {
+      ...settings, protocol: "anthropic",
+      profile: { maxOutputTokens: 8192, anthropicThinking: mode, reasoningEfforts: [{ level: "off", value: "off" }] },
+      reasoningLevel: "off",
+    });
+    assert.deepEqual(bodies.at(-1)!.thinking, { type: "disabled" }, mode + " 代 off 必须发 disabled");
+    assert.equal(bodies.at(-1)!.output_config, undefined, mode + " 代 off 不能带 effort");
+  }
+});

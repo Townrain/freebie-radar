@@ -17,6 +17,27 @@
 - 新文件：`src/shared/ai-model.ts`（档案与容量读写）、`src/server/enrich/model-catalog.ts`（探测）、
   `src/web/src/components/AiModelFields.tsx`（档案与选择器界面）
 
+### 修复：第二轮复审发现的密钥外发与破坏性回归
+
+- **`/api/ai/test` 会把已保存的 API Key 发到任意主机**：连通测试与探测都会向表单里
+  可随意填的 `baseUrl` 发请求，而「密钥打码后前端发空串」的回落逻辑会无条件补上库里
+  的 Key。实测只发 `{baseUrl, protocol, model}`、不带 Key，监听器就能收到
+  `authorization` 与 `x-api-key`。现在探测与连通测试共用 `resolveDraftKey`（只在
+  草稿填了 Key 或目标主机与已保存端点一致时才带上），且两者都会过 `assertPublicEndpoint`
+  地址校验
+- **Anthropic 代际默认值与界面/文档相反**：界面显示「不发送 thinking」、文档写「默认
+  none」，代码却 `?? "adaptive"`，4.5 系列选任何档位都会 400。改为默认 `none`
+- **Chat Completions 的 `max_tokens` 会因探测回填而被动带上**：触发条件看的是档案有没有
+  值，而点一次「获取可用模型」就会写入 `max_output_tokens`，于是 o 系列/gpt-5 这类拒收
+  `max_tokens` 的模型会 400。Chat 与 Responses 一律改为「档案填了才发」
+- `budget_tokens` 在 `max_tokens ≤ 1024` 时算出 1024，违反「必须严格小于 max_tokens」；
+  改为此时不发 thinking
+- 补上复审指出的测试缺口：SSRF 六类地址拒绝 + 域名解析到内网 + 非 http(s)/带凭据、
+  成功与回落两条路径的 500 条封顶、默认代际、budget 夹取四个边界、Chat/Responses 的
+  上限按需发送、pause_turn/tool_use。**对应用例做了 9 个变异验证，全部变红**
+- 文档：补记 Anthropic 列表 404 回落、`input_modalities`/`effort.supported_levels`
+  的读取、「留空折半」与实现的偏差、密钥回落范围扩到连通测试
+
 ### 修复：验收发现的协议错误与安全口径
 
 - **Anthropic 思考参数原本发的是非法字段**：`thinking: {type:"enabled", effort:"x"}` 里的 `effort`

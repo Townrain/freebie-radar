@@ -1493,10 +1493,10 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.post("/api/ai/models", async (c) => {
     const body = await c.req.json().catch(() => null);
     // 非对象请求体是调用方写错了，明确 400，而不是当成空配置去外呼已保存的端点。
-    if (body !== null && (typeof body !== "object" || Array.isArray(body))) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
       return c.json({ error: "无效的请求体" }, 400);
     }
-    return c.json(await listAvailableModels((body ?? {}) as Partial<AiSettings>));
+    return c.json(await listAvailableModels(body as Partial<AiSettings>));
   });
 
   app.post("/api/ai/backfill", async (c) => {

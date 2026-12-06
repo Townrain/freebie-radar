@@ -2,7 +2,7 @@ import { config } from "../config.ts";
 import { normalizeAiProtocol, type AiProtocol } from "../../shared/ai-protocol.ts";
 import { normalizeModelProfile, type AiModelProfile } from "../../shared/ai-model.ts";
 import { requestAiText } from "./ai-client.ts";
-import { discoverModels, ModelDiscoveryError, type DiscoveredModel } from "./model-catalog.ts";
+import { assertPublicEndpoint, discoverModels, ModelDiscoveryError, type DiscoveredModel } from "./model-catalog.ts";
 import { all, get, run } from "../db.ts";
 import type { RawItem } from "../collectors/types.ts";
 import { isNoiseTitle } from "./noise.ts";
@@ -513,9 +513,20 @@ export async function testAiConnection(draft?: Partial<AiSettings>): Promise<{
   const s: AiSettings = {
     ...normalizeSettings(draft ?? {}, cur),
     enabled: true, // 测试接口允许在开启总开关前先验证连通性
+    // 目标地址是调用方给的，不能无条件把库里的密钥带上；与探测共用同一套口径。
+    apiKey: resolveDraftKey(draft, normalizeSettings(draft ?? {}, cur).baseUrl, cur),
   };
   if (!s.baseUrl || !s.model) {
     return { ok: false, ms: 0, model: s.model, results: [], error: "请先填写 API 端点与模型名" };
+  }
+  // 连通测试同样会向调用方填的地址发真实请求，地址校验口径与探测保持一致。
+  try {
+    await assertPublicEndpoint(s.baseUrl);
+  } catch (err) {
+    return {
+      ok: false, ms: 0, model: s.model, results: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 
   const samples: RawItem[] = [
@@ -608,10 +619,32 @@ export { ModelDiscoveryError };
 /** 两个地址是否指向同一台主机（协议无关），用于判断能不能带上已保存的密钥。 */
 function sameHost(a: string, b: string): boolean {
   try {
-    return new URL(a).host.toLowerCase() === new URL(b).host.toLowerCase();
+    const left = new URL(a);
+    const right = new URL(b);
+    // 还要求协议一致：否则把 baseUrl 改成 http:// 同一主机，就能让库里的 key 明文出站。
+    return left.protocol === right.protocol && left.host.toLowerCase() === right.host.toLowerCase();
   } catch {
     return false;
   }
+}
+
+/**
+ * 决定这次请求能带哪把密钥。
+ *
+ * 表单里密钥打码后前端发的是空串，服务端于是回落到已保存的密钥。但**目标地址
+ * 是随便填的**：无条件回落等于给了「换 baseUrl 就把库里 Key 发出去」的原语。
+ * 所以只在草稿填了密钥、或目标主机与已保存端点一致时才带上。
+ * 探测与连通测试共用这一套口径，避免只补一处。
+ * @param rawBody - 路由收到的原始请求体（可能不是对象）。
+ * @param draftBaseUrl - 本次要打的目标地址。
+ * @param cur - 已保存的配置。
+ * @returns 本次可用的密钥，没有则为空串。
+ */
+export function resolveDraftKey(rawBody: unknown, draftBaseUrl: string, cur: AiSettings): string {
+  const body = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody) ? (rawBody as Partial<AiSettings>) : {};
+  const typed = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+  if (typed) return typed;
+  return sameHost(draftBaseUrl, cur.baseUrl) ? cur.apiKey : "";
 }
 
 /**
@@ -623,13 +656,9 @@ export async function listAvailableModels(
   draft?: Partial<AiSettings>,
 ): Promise<{ ok: boolean; models: DiscoveredModel[]; error?: string }> {
   const cur = getAiSettings();
-  const rawBody = draft && typeof draft === "object" && !Array.isArray(draft) ? draft : {};
-  const s = normalizeSettings(rawBody, cur);
+  const s = normalizeSettings(draft ?? {}, cur);
   if (!s.baseUrl.trim()) return { ok: false, models: [], error: "请先填写 API 端点" };
-  // 已保存的密钥只在目标主机与已保存端点一致时才带上：否则谁都能把库里的密钥
-  // 连同任意 baseUrl 一起发出去，等于给了一个可窃取密钥的原语。
-  const typedKey = typeof rawBody.apiKey === "string" ? rawBody.apiKey.trim() : "";
-  const apiKey = typedKey || (sameHost(s.baseUrl, cur.baseUrl) ? cur.apiKey : "");
+  const apiKey = resolveDraftKey(draft, s.baseUrl, cur);
   try {
     const models = await discoverModels({ baseUrl: s.baseUrl, protocol: s.protocol, apiKey }, {});
     return { ok: true, models };

@@ -55,9 +55,6 @@ export function endpointUrl(baseUrl: string, protocol: AiProtocol): string {
  */
 export type AnthropicThinkingMode = "budget" | "adaptive" | "none";
 
-/** 关闭思考时 Anthropic 唯一可用的写法；5.5+ 模型上发它就是 400。 */
-const ANTHROPIC_OFF = "off";
-
 /**
  * 把思考档位翻译成各协议的线上写法。
  *
@@ -84,7 +81,9 @@ function reasoningBody(
     return reasoning.value === null ? undefined : { reasoning_effort: reasoning.value };
   }
 
-  const mode = thinkingMode ?? "adaptive";
+  // 默认必须与界面/文档一致：未声明代际时按 none（不发 thinking）。
+  // 4.5 系列不认 adaptive，若这里默认 adaptive，选任何档位都会 400。
+  const mode = thinkingMode ?? "none";
   // 用户选择关闭：只有 budget/adaptive 两代认 disabled；none 代靠「省略字段」关闭。
   if (reasoning.value === null) {
     return mode === "none" ? undefined : { thinking: { type: "disabled" } };
@@ -135,19 +134,21 @@ function requestBody(
       ...extra,
     };
   }
+  // 另外两套协议都没有「必须给输出上限」的要求，只有档案明确给了才传：
+  // o 系列/gpt-5 在 Chat 上拒收 max_tokens；第三方网关常常没实现 max_output_tokens，
+  // 而 Responses 里 reasoning token 计入该上限，无条件发反而会让整批偶发失败。
+  const cap = connection.profile?.maxOutputTokens;
   if (protocol === "response") {
-    // Responses 的 max_output_tokens 与 Anthropic 的 max_tokens 同义，档案填了就一并传。
     return {
       model: connection.model,
       instructions: prompts.system,
       input: prompts.user,
       stream: false,
       store: false,
-      max_output_tokens: maxTokens,
+      ...(cap === undefined ? {} : { max_output_tokens: maxTokens }),
       ...extra,
     };
   }
-  // Chat Completions 只有在档案明确给出输出上限时才传，避免个别模型拒收 max_tokens。
   return {
     model: connection.model,
     temperature: 0,
@@ -155,7 +156,7 @@ function requestBody(
       { role: "system", content: prompts.system },
       { role: "user", content: prompts.user },
     ],
-    ...(connection.profile?.maxOutputTokens === undefined ? {} : { max_tokens: maxTokens }),
+    ...(cap === undefined ? {} : { max_tokens: maxTokens }),
     ...extra,
   };
 }
@@ -225,6 +226,8 @@ export async function requestAiText(
   const startedAt = Date.now();
   const res = await (options.fetchImpl ?? fetch)(endpoint, {
     method: "POST",
+    // 不跟随重定向：undici 只剥 authorization，x-api-key 会原样带到跳转目标。
+    redirect: "manual",
     headers: {
       "content-type": "application/json",
       ...(connection.apiKey
@@ -245,6 +248,9 @@ export async function requestAiText(
   });
   const ttfbMs = Date.now() - startedAt;
   const errorLabel = options.errorLabel ?? "AI";
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`${errorLabel} 端点返回 ${res.status} 重定向；为避免密钥外泄不跟随跳转，请填写最终地址`);
+  }
   if (!res.ok) {
     throw new Error(`${errorLabel} HTTP ${res.status} ${(await res.text()).slice(0, options.errorPreviewLength ?? 120)}`);
   }

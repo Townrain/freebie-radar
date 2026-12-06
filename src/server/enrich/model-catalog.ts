@@ -155,7 +155,8 @@ function effortsOf(entry: ListingEntry): { level: string; value: string }[] | un
     const name = level.trim().toLowerCase();
     if (!name || seen.has(name)) continue;
     seen.add(name);
-    rows.push({ level: name, value: name });
+    // off 没有对应的 API 参数，value 必须留空，否则「关闭思考」会被发成开启。
+    rows.push({ level: name, value: name === "off" ? "" : name });
   }
   return rows.length ? rows : undefined;
 }
@@ -292,6 +293,16 @@ async function validateTarget(raw: string, resolver: typeof lookup): Promise<URL
     throw new ModelDiscoveryError(`无法解析端点域名：${host}`, { cause: err });
   }
   return url;
+}
+
+/**
+ * 校验一个出站请求目标地址。探测与连通测试共用：两处都允许调用方填任意
+ * baseUrl，不校验就等于送出一个可打内网的原语。
+ * @param raw - 调用方给的地址。
+ * @throws ModelDiscoveryError 当 scheme 非法、带凭据或指向本机/内网。
+ */
+export async function assertPublicEndpoint(raw: string): Promise<void> {
+  await validateTarget(raw, lookup);
 }
 
 /**

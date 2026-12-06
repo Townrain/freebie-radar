@@ -45,18 +45,20 @@
 | Chat Completions / Responses | `GET {baseUrl}/models` | `Authorization: Bearer` |
 | Anthropic Messages | `GET {baseUrl 去尾斜杠后补 /v1}/models` | `x-api-key` + `Authorization: Bearer` + `anthropic-version` |
 
-探测的三条安全口径（与 `webhook` 出站一致）：
+Anthropic 协议的列表接口若返回 404（DeepSeek 这类兼容层只在服务根暴露 `/models`），会自动回落到 `{服务根}/models` 再试一次，回落请求只带 `Authorization`。探测会一并读取端点自报的能力：`input_modalities` / `capabilities.image_input`（视觉）与 `effort.supported_levels`（思考档位），所以点选模型后这些字段通常不用再手填。
+
+**探测与连通测试**的三条安全口径（与 `webhook` 出站一致）：
 
 - **不跟随重定向**：跨域跳转会把 `x-api-key` 一起带到第三方，遇到 3xx 直接报错，让你填最终地址；
 - **默认禁止本机/内网/保留地址**：域名会解析一次再判，自建站需要打内网时设 `WEBHOOK_ALLOW_PRIVATE=1`；
-- **已保存的密钥只在主机相同时才带上**：换一个 `baseUrl` 探测不会把库里的 Key 连带发出去。
+- **已保存的密钥只在主机相同时才带上**：换一个 `baseUrl` 做探测或连通测试，都不会把库里的 Key 连带发出去。
 
 档案字段与用途：
 
 | 字段 | 用途 |
 | --- | --- |
 | 上下文窗口 | 界面展示；不参与请求 |
-| 最大输出 token 数 | Anthropic 的 `max_tokens`、Responses 的 `max_output_tokens`；Chat Completions 只在你填了值时才传 `max_tokens`。缺省 4096 |
+| 最大输出 token 数 | Anthropic 的 `max_tokens`（必填，缺省 4096）；Responses 的 `max_output_tokens` 与 Chat Completions 的 `max_tokens` **只在你填了值时才传**——这两套协议都不要求该字段，无条件发会让拒收 `max_tokens` 的模型（o 系列/gpt-5）或未实现它的网关出错 |
 | 输入类型（文本 / 图片） | 标注模型能力；审核只发文本 |
 | 思考强度 | 声明的档位逐个映射到各协议的线上写法 |
 | Anthropic 思考配置代际 | 只在 Anthropic 协议下出现，决定 `thinking` 发哪种形状 |
@@ -68,10 +70,12 @@ Anthropic 的 `thinking` 在不同代模型上要求不同，发错一代就是 
 | 代际 | 请求形状 | 适用 |
 | --- | --- | --- |
 | `adaptive` | `thinking: {type:"adaptive"}` + `output_config: {effort}` | Claude 4.6+ / 5.x，力度走 `output_config.effort` |
-| `budget` | `thinking: {type:"enabled", budget_tokens}` | Claude 4.5 系列；档位值填数字，留空按 `max_tokens` 折半，夹在 `[1024, max_tokens-1]` |
+| `budget` | `thinking: {type:"enabled", budget_tokens}` | Claude 4.5 系列；档位值填数字则用它，填非数字（如 `high`）按 `max_tokens` 折半，结果夹在 `[1024, max_tokens-1]`；`max_tokens` ≤ 1024 时两者无法同时满足，此时不发 thinking |
 | `none`（默认） | 不发 `thinking` | 5.5+ 关闭思考的唯一写法，也是什么都不确定时的安全选择 |
 
 `off` 档位在 `adaptive`/`budget` 上发 `thinking: {type:"disabled"}`；在 `none` 上靠省略字段关闭。`thinking` 对象本身没有 `effort` 字段，档位名塞进去会被当作未知字段拒收。
+
+档位行留空会被 `normalizeModelProfile` 直接丢弃（`off` 除外），所以「留空」等于该档位不存在、完全不发 thinking，而不是按 `max_tokens` 折半。
 
 ## 云端提示词（可选）
 

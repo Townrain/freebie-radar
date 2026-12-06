@@ -245,12 +245,13 @@ test("探测：端点自报的 effort.supported_levels 直接变成档位", () =
   assert.equal(models[1]!.profile.reasoningEfforts, undefined, "端点没报就保持未声明");
 });
 
-test("探测：Anthropic 协议的列表 404 时回落到服务根的 /models", async () => {
+test("探测：Anthropic 列表 404 时回落到服务根的 /models", async () => {
   const seen: string[] = [];
   const fetchImpl = (async (input: RequestInfo | URL) => {
     const url = String(input);
     seen.push(url);
-    if (url.includes("/anthropic/v1/models")) {
+    // 带路径的 base 不补 /v1，探测地址就是 {base}/models；404 后回落到服务根。
+    if (url !== "https://api.deepseek.com/models") {
       return new Response(JSON.stringify({ error: { message: "Not Found" } }), { status: 404 });
     }
     return jsonResponse({ data: [{ id: "fallback-model", context_window: 65536 }] });
@@ -261,5 +262,114 @@ test("探测：Anthropic 协议的列表 404 时回落到服务根的 /models", 
   );
   assert.equal(models[0]!.id, "fallback-model");
   assert.equal(models[0]!.profile.contextWindow, 65536);
-  assert.ok(seen.some((u) => u === "https://api.deepseek.com/models"), "应回落到根 /models");
+  assert.ok(seen.includes("https://api.deepseek.com/models"), "应回落到根 /models");
+});
+
+test("探测：根路径的 Anthropic base 会补 /v1，带自定义路径的不会", async () => {
+  const seen: string[] = [];
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    seen.push(String(input));
+    return jsonResponse({ data: [] });
+  }) as unknown as typeof fetch;
+  const run = (baseUrl: string) =>
+    discoverModels({ baseUrl, apiKey: "k", protocol: "anthropic" }, { fetchImpl, resolve: publicResolver });
+
+  await run("https://api.anthropic.com");
+  await run("https://api.anthropic.com/v1");
+  // 网关把整段路径当根时不能擅自补 /v1，否则原本可用的配置会 404。
+  await run("https://gw.example/proxy/anthropic");
+
+  assert.deepEqual(seen, [
+    "https://api.anthropic.com/v1/models?limit=1000",
+    "https://api.anthropic.com/v1/models?limit=1000",
+    "https://gw.example/proxy/anthropic/models?limit=1000",
+  ]);
+});
+
+test("探测：本机/内网/保留地址一律拒绝，且不发请求", async () => {
+  let called = 0;
+  const fetchImpl = (async () => { called += 1; return jsonResponse({ data: [] }); }) as unknown as typeof fetch;
+  const blocked = [
+    "http://127.0.0.1:8788/health",
+    "http://localhost:8788",
+    "http://[::1]:8788",
+    "http://10.0.0.5/v1",
+    "http://192.168.1.1/v1",
+    "http://169.254.169.254/latest",
+  ];
+  for (const baseUrl of blocked) {
+    await assert.rejects(
+      () => discoverModels({ baseUrl, apiKey: "k" }, { fetchImpl, resolve: publicResolver }),
+      (err: unknown) => err instanceof ModelDiscoveryError,
+      baseUrl + " 应被拒绝",
+    );
+  }
+  assert.equal(called, 0, "被拒绝的地址不应真的发出请求");
+});
+
+test("探测：域名解析到内网时也拒绝", async () => {
+  const privateResolver = (async () => [{ address: "10.1.2.3", family: 4 }]) as unknown as typeof import("node:dns/promises").lookup;
+  const fetchImpl = (async () => { throw new Error("不该发起请求"); }) as unknown as typeof fetch;
+  await assert.rejects(
+    () => discoverModels({ baseUrl: "https://evil.example/v1", apiKey: "k" }, { fetchImpl, resolve: privateResolver }),
+    (err: unknown) => err instanceof ModelDiscoveryError && /内网|保留/.test(err.message),
+  );
+});
+
+test("探测：非 http(s) 与带凭据的地址被拒绝", async () => {
+  const fetchImpl = (async () => jsonResponse({ data: [] })) as unknown as typeof fetch;
+  for (const baseUrl of ["file:///etc/passwd", "ftp://gw.example/v1", "https://user:pw@gw.example/v1"]) {
+    await assert.rejects(
+      () => discoverModels({ baseUrl, apiKey: "k" }, { fetchImpl, resolve: publicResolver }),
+      (err: unknown) => err instanceof ModelDiscoveryError,
+      baseUrl + " 应被拒绝",
+    );
+  }
+});
+
+test("探测：成功与回落两条路径都封顶 500 条", async () => {
+  const many = { data: Array.from({ length: 1200 }, (_, i) => ({ id: `m${i}` })) };
+  const direct = (async () => jsonResponse(many)) as unknown as typeof fetch;
+  const a = await discoverModels({ baseUrl: "https://gw.example/v1", apiKey: "k" }, { fetchImpl: direct, resolve: publicResolver });
+  assert.equal(a.length, 500, "成功路径应封顶");
+
+  const fallback = (async (input: RequestInfo | URL) =>
+    String(input).includes("/anthropic/")
+      ? new Response("{}", { status: 404 })
+      : jsonResponse(many)) as unknown as typeof fetch;
+  const b = await discoverModels(
+    { baseUrl: "https://api.example.com/anthropic", apiKey: "k", protocol: "anthropic" },
+    { fetchImpl: fallback, resolve: publicResolver },
+  );
+  assert.equal(b.length, 500, "回落路径也应封顶");
+});
+
+test("探测：端点自报的 off 档位不能带非空 value", () => {
+  const models = readModelListing({
+    data: [{ id: "m", effort: { supported_levels: ["off", "low", "high"] } }],
+  });
+  assert.deepEqual(models[0]!.profile.reasoningEfforts, [
+    { level: "off", value: "" },
+    { level: "low", value: "low" },
+    { level: "high", value: "high" },
+  ], "off 没有 API 参数，value 必须为空，否则会发成开启思考");
+});
+
+test("密钥回落规则：同主机同协议才带已保存密钥，协议降级与换主机都不带", async () => {
+  const { resolveDraftKey } = await import("../src/server/enrich/ai-settings.ts");
+  const cur = { baseUrl: "https://api.example.com/v1", apiKey: "sk-saved" } as never;
+
+  // 同主机同协议：带上
+  assert.equal(resolveDraftKey({}, "https://api.example.com/v1", cur), "sk-saved");
+  // 换主机：不带
+  assert.equal(resolveDraftKey({}, "https://evil.example.com/v1", cur), "");
+  // https → http 同主机：不带（否则密钥明文出站）
+  assert.equal(resolveDraftKey({}, "http://api.example.com/v1", cur), "");
+  // 端口不同：不带
+  assert.equal(resolveDraftKey({}, "https://api.example.com:8443/v1", cur), "");
+  // 显式填入的密钥始终优先
+  assert.equal(resolveDraftKey({ apiKey: "sk-typed" }, "https://evil.example.com/v1", cur), "sk-typed");
+  // 非对象请求体：按空处理，仍走同主机判定
+  assert.equal(resolveDraftKey("garbage", "https://api.example.com/v1", cur), "sk-saved");
+  assert.equal(resolveDraftKey(null, "https://evil.example.com/v1", cur), "");
 });
