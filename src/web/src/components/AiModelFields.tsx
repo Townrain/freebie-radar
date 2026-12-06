@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronDown, Download, Loader2, X } from "lucide-react";
 import {
   DEFAULT_REASONING_LEVELS,
@@ -141,8 +141,14 @@ function CapacityField({ label, placeholder, value, onChange }: {
   onChange: (next: number | undefined) => void;
 }) {
   const [text, setText] = useState(() => formatCapacity(value));
-  // 档案被探测回填或外部修改时同步输入框，否则界面显示的值与实际提交的值会不一致。
+  // 只在「档案被外部改写」时回填输入框。不能直接依赖 value：用户每敲一个字符都会
+  // patch 一次，value 随之变化，这里若重置成 formatCapacity(value) 就会把正在输入的
+  // "1000000" 在第 5 个字符时改成 "10K"，再接着敲就成了 "10K00"。
+  // 记录上次同步的数值，只有它与当前 value 不一致（变化不是本框造成的）才同步。
+  const syncedRef = useRef<number | undefined>(value);
   useEffect(() => {
+    if (syncedRef.current === value) return;
+    syncedRef.current = value;
     setText(formatCapacity(value));
   }, [value]);
   return (
@@ -154,8 +160,14 @@ function CapacityField({ label, placeholder, value, onChange }: {
           setText(e.target.value);
           const parsed = parseCapacity(e.target.value);
           // 清空即视为「端点没披露」，写回 undefined 而不是保留上一个模型的数字。
-          if (parsed === undefined) onChange(undefined);
-          else if (!Number.isNaN(parsed)) onChange(parsed);
+          if (parsed === undefined) {
+            syncedRef.current = undefined;
+            onChange(undefined);
+          } else if (!Number.isNaN(parsed)) {
+            // 先记下来源，effect 看到相等就知道这次变化来自本框，不该回写格式化文本。
+            syncedRef.current = parsed;
+            onChange(parsed);
+          }
         }}
         onBlur={() => {
           const parsed = parseCapacity(text);

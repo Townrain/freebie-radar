@@ -95,10 +95,11 @@ function reasoningBody(
   const effort = reasoning.value.trim();
   if (mode === "budget") {
     // 4.5 系列：只认手动预算，且 budget 必须 ≥1024 且严格小于 max_tokens。
+    // 两个约束在 max_tokens ≤ 1024 时无法同时满足，此时不发 thinking —— 发了必然 400。
+    if (maxTokens <= 1024) return undefined;
     const numeric = /^\d+$/.test(effort) ? Number(effort) : undefined;
     const wanted = numeric ?? Math.floor(maxTokens / 2);
-    const budget = Math.max(1024, Math.min(wanted, maxTokens - 1));
-    if (budget < 1024) return undefined;
+    const budget = Math.min(Math.max(wanted, 1024), maxTokens - 1);
     return { thinking: { type: "enabled", budget_tokens: budget } };
   }
   // 4.6+/5.x：自适应思考 + 顶层 effort。
