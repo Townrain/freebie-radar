@@ -135,7 +135,7 @@ export const EN_AI: Record<string, string> = {
   "启用 AI 语义审核": "Enable AI semantic review",
   "已启用 AI 语义审核": "AI semantic review on",
   "已关闭 AI 语义审核": "AI semantic review off",
-  "API 端点（OpenAI 兼容）": "API endpoint (OpenAI compatible)",
+  "API 端点": "API endpoint",
   "模型名": "Model name",
   "（当前 ": "(current ",
   "已配置，留空保持不变": "Configured; leave blank to keep",

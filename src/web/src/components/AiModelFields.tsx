@@ -276,9 +276,9 @@ export function FetchModelsButton({ busy, onClick }: { busy: boolean; onClick: (
       type="button"
       onClick={onClick}
       disabled={busy}
-      className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 px-2.5 py-1.5 text-[12px] text-ink-700 hover:border-ink-300 disabled:opacity-60"
+      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-ink-200 px-2 text-[11px] text-ink-700 hover:border-ink-300 disabled:opacity-60"
     >
-      {busy ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+      {busy ? <Loader2 size={11} className="animate-spin" /> : <Download size={11} />}
       {t("获取可用模型")}
     </button>
   );

@@ -916,7 +916,7 @@ export function AiPanel({
 
         <div className="grid gap-3 sm:grid-cols-3">
           <label className="block">
-            <span className="mb-1 block text-[12px] font-medium text-ink-700">{t("API 端点（OpenAI 兼容）")}</span>
+            <span className="mb-1 flex h-6 items-center text-[12px] font-medium text-ink-700">{t("API 端点")}</span>
             <input
               value={form.baseUrl}
               onChange={(e) => setForm({ ...form, baseUrl: e.target.value })}
@@ -925,7 +925,7 @@ export function AiPanel({
             />
           </label>
           <div className="block">
-            <span className="mb-1 flex items-center justify-between gap-2">
+            <span className="mb-1 flex h-6 items-center justify-between gap-2">
               <span className="text-[12px] font-medium text-ink-700">{t("模型名")}</span>
               <FetchModelsButton busy={discovering} onClick={() => void fetchModels()} />
             </span>
@@ -950,7 +950,7 @@ export function AiPanel({
             )}
           </div>
           <label className="block">
-            <span className="mb-1 block text-[12px] font-medium text-ink-700">
+            <span className="mb-1 flex h-6 items-center text-[12px] font-medium text-ink-700">
               API Key {s.hasKey && <span className="font-normal text-ink-500">{t("（当前 ")}{s.keyHint}{t("）")}</span>}
             </span>
             <input
