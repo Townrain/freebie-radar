@@ -8,7 +8,18 @@ let dbGeneration = 0;
 
 const SCHEMA_VERSION = 1;
 
-const MIGRATIONS: string[] = [
+/**
+ * 迁移脚本列表：数组下标即版本号（migrate() 靠 PRAGMA user_version 递增执行）。
+ *
+ * 允许两种形式：
+ * - string：直接 exec。**必须写成幂等语句**（CREATE TABLE IF NOT EXISTS / UPDATE / INSERT OR IGNORE）——
+ *   tests/classification.test.ts 会把 user_version 手动改回 29 再跑一次 migrate()，非幂等语句会炸。
+ * - function：需要读 schema 才能决定的场景（例如 ALTER TABLE ADD COLUMN 要先查 table_info），
+ *   因为 SQLite 没有 ADD COLUMN IF NOT EXISTS。
+ */
+type Migration = string | ((conn: DatabaseSync) => void);
+
+const MIGRATIONS: Migration[] = [
   /* v1 */ `
   CREATE TABLE IF NOT EXISTS sources (
     id           TEXT PRIMARY KEY,
@@ -552,6 +563,30 @@ const MIGRATIONS: string[] = [
   INSERT OR IGNORE INTO external_providers (id, label, builtin, enabled, config, sort, created_at)
     VALUES ('searxng', 'SearXNG · 网页搜索', 1, 0, '{"baseUrl":"","categories":""}', 30, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
   `,
+  /* v33：原价与折扣率。
+     采集器早就拿到了 originalPrice（CheapShark 的 normalPrice、GOG 的 baseMoney、Epic 的 totalPrice.originalPrice），
+     但之前全部拼进标题字符串当文本用，结构化数据整条丢掉，前端根本无法显示"省多少"。
+     is_permanent_free 用来区分"限时免费"和"GOG 上一堆本来就 ¥0 的老游戏"——
+     后者被当成 100% 折扣是曾经踩过的坑（55 个老游戏同时刷到 7.8 分）。
+     折扣率直接存 REAL：列表排序（低价排序）与「折扣」筛选都要按它走索引，不能每次现算。
+
+     写成函数而不是 SQL 字符串：SQLite 没有 ADD COLUMN IF NOT EXISTS，
+     而 migrate() 在测试里会被重放（tests/classification.test.ts 会手动把 user_version 改回 29），
+     裸 ALTER TABLE 第二次必然报 duplicate column name。 */
+  (conn) => {
+    const columns = new Set(
+      conn
+        .prepare("PRAGMA table_info(items)")
+        .all()
+        .map((row) => String((row as { name: unknown }).name)),
+    );
+    if (!columns.has("original_price")) conn.exec("ALTER TABLE items ADD COLUMN original_price REAL");
+    if (!columns.has("discount_pct")) conn.exec("ALTER TABLE items ADD COLUMN discount_pct REAL");
+    if (!columns.has("is_permanent_free")) {
+      conn.exec("ALTER TABLE items ADD COLUMN is_permanent_free INTEGER NOT NULL DEFAULT 0");
+    }
+    conn.exec("CREATE INDEX IF NOT EXISTS idx_items_discount ON items(status, discount_pct DESC)");
+  },
 ];
 
 export function dbPath(): string {
@@ -591,7 +626,9 @@ export function migrate(): number {
   const row = conn.prepare("PRAGMA user_version").get() as { user_version: number } | undefined;
   const current = Number(row?.user_version ?? 0);
   for (let v = current; v < MIGRATIONS.length; v += 1) {
-    conn.exec(MIGRATIONS[v]!);
+    const migration = MIGRATIONS[v]!;
+    if (typeof migration === "function") migration(conn);
+    else conn.exec(migration);
     conn.exec(`PRAGMA user_version = ${v + 1}`);
   }
   return Math.max(current, MIGRATIONS.length);

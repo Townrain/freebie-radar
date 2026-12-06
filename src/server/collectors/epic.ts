@@ -10,7 +10,15 @@ type Element = {
   urlSlug?: string | null;
   url?: string | null;
   offerMappings?: { pageSlug?: string }[];
-  price?: { totalPrice?: { discountPrice?: number; originalPrice?: number; fmtPrice?: { originalPrice?: string } } };
+  price?: {
+    totalPrice?: {
+      discountPrice?: number;
+      originalPrice?: number;
+      /** 币种随 country 参数变化：US→USD，CN→CNY。不读它会把 ¥56 当成 $56 再乘 7.2 */
+      currencyCode?: string;
+      fmtPrice?: { originalPrice?: string };
+    };
+  };
   promotions?: { promotionalOffers?: Promotion[]; upcomingPromotionalOffers?: Promotion[] };
   keyImages?: { type?: string; url?: string }[];
 };
@@ -75,11 +83,26 @@ export const epicCollector: Collector = {
         imgs.find((k) => k.url)?.url ||
         null;
 
+      // Epic 的 originalPrice 单位是「分」，但**币种随 country 参数变化**：
+      // country=US → currencyCode=USD, originalPrice=1999 即 $19.99
+      // country=CN → currencyCode=CNY, originalPrice=6000 即 ¥60.00
+      // 所以不能硬编码 ×7.2，必须按 currencyCode 归一化（曾把 ¥56 算成 ¥403.2，错了 7.2 倍）
+      const tp = e.price?.totalPrice;
+      const origCents = Number(tp?.originalPrice ?? 0);
+      const currency = String(tp?.currencyCode ?? "").toUpperCase();
+      const toCny = (cents: number): number | null => {
+        if (!Number.isFinite(cents) || cents <= 0) return null;
+        const amount = cents / 100;
+        const cny = currency === "CNY" ? amount : amount * 7.2;
+        return Math.round(cny * 100) / 100;
+      };
       items.push({
         externalId: e.id,
         url: "https://store.epicgames.com/zh-CN/p/" + (slug || e.id),
         title: (isNow ? "【本周免费】" : "【即将免费】") + (e.title ?? ""),
         summary: [e.description, original ? "原价 " + original : ""].filter(Boolean).join(" · "),
+        originalPrice: toCny(origCents),
+        freeFromSource: true,
         author: "Epic Games",
         publishedAt: window0.startDate ?? null,
         expiresAt: window0.endDate ?? null,

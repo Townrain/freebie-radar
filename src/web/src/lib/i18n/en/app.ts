@@ -187,6 +187,7 @@ export const EN_APP: Record<string, string> = {
   "最早": "Oldest",
   "快截止": "Ending soon",
   "低价": "Lowest price",
+  "折扣最大": "Biggest discount",
   "未读": "Unread",
   "展开或收起每条资源的 AI 摘要，不影响筛选结果": "Expand or collapse the AI summary for each item; filters are unaffected",
   "显示摘要": "Show summary",

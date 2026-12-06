@@ -538,6 +538,12 @@ export type FreshItem = {
   price?: number | null;
   /** 明确免费 */
   isFree?: boolean;
+  /** 原价（人民币），用于推送时显示「省多少」 */
+  originalPrice?: number | null;
+  /** 折扣率 0-1；原价缺失时为 null */
+  discountPct?: number | null;
+  /** 永久免费：这不是羊毛，推送时不该按限时福利展示 */
+  isPermanentFree?: boolean;
   /** AI 语义审核结论：false 表示判定不是福利 */
   aiKeep?: boolean | null;
   /** AI 一句话理由，用于推送展示 */
@@ -726,7 +732,7 @@ const scoreCtx = {
         run(
           `UPDATE items SET url = ?, url_key = ?, title = ?, title_key = ?, summary = ?, author = ?, category = ?,
              tags = ?, base_score = ?, score = ?, expires_at = ?, published_at = ?, raw = ?, last_seen_at = ?,
-             price = ?, is_free = ?,
+             price = ?, is_free = ?, original_price = COALESCE(?, original_price), discount_pct = COALESCE(?, discount_pct), is_permanent_free = ?,
              ai = COALESCE(?, ai),
              obtain = COALESCE(?, obtain),
              ai_keep = COALESCE(?, ai_keep),
@@ -752,6 +758,9 @@ const scoreCtx = {
           now,
           e.price,
           e.isFree ? 1 : 0,
+          e.originalPrice,
+          e.discountPct,
+          e.isPermanentFree ? 1 : 0,
           nextAiJson,
           nextObtain,
           verdict ? (verdict.keep ? 1 : 0) : null,
@@ -775,8 +784,8 @@ const scoreCtx = {
       try {
         const res = run(
 `INSERT INTO items (source_id, external_id, url, url_key, title, title_key, summary, author, category,
-             tags, base_score, score, expires_at, published_at, raw, status, ai, obtain, ai_keep, kind, ai_quality, image_url, content, codes, price, is_free, first_seen_at, last_seen_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             tags, base_score, score, expires_at, published_at, raw, status, ai, obtain, ai_keep, kind, ai_quality, image_url, content, codes, price, is_free, original_price, discount_pct, is_permanent_free, first_seen_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           sourceId,
           e.externalId,
           e.url,
@@ -803,6 +812,9 @@ const scoreCtx = {
           JSON.stringify(e.codes),
           e.price,
           e.isFree ? 1 : 0,
+          e.originalPrice,
+          e.discountPct,
+          e.isPermanentFree ? 1 : 0,
           now,
           now,
         );
@@ -816,6 +828,9 @@ const scoreCtx = {
           expiresAt: e.expiresAt,
           price: e.price,
           isFree: e.isFree,
+          originalPrice: e.originalPrice,
+          discountPct: e.discountPct,
+          isPermanentFree: e.isPermanentFree,
           aiKeep: verdict ? verdict.keep : null,
           aiReason: verdict?.reason ?? null,
           kind: effectiveKind,

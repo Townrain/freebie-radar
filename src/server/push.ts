@@ -420,6 +420,15 @@ export function matchPushRoute(
   return null;
 }
 
+/**
+ * 永久免费不是羊毛：GOG/Steam 上常年 ¥0 的老游戏、本来就免费的网游，
+ * 不该占用「限时福利」的推送名额。只有采集器能明确判定时（isPermanentFree === true）才拦，
+ * 判定不了的仍按原逻辑走，避免误伤。
+ */
+export function isPermanentFreeNotWorthPush(item: { isPermanentFree?: boolean | null }): boolean {
+  return item.isPermanentFree === true;
+}
+
 export function freshEnoughForPush(
   publishedAt: string | null | undefined,
   maxAgeHours = 72,
@@ -431,7 +440,17 @@ export function freshEnoughForPush(
   return nowMs - ts <= maxAgeHours * 3_600_000;
 }
 
-export type FilterRejectReason = "stale" | "source" | "lang" | "kind" | "category" | "price" | "ai" | "obtain" | "route";
+export type FilterRejectReason =
+  | "stale"
+  | "source"
+  | "lang"
+  | "kind"
+  | "category"
+  | "price"
+  | "ai"
+  | "obtain"
+  | "permanent_free"
+  | "route";
 
 export function checkPushFilter(
   item: {
@@ -447,10 +466,12 @@ export function checkPushFilter(
     category?: string | null;
     obtain?: string | null;
     publishedAt?: string | null;
+    isPermanentFree?: boolean | null;
   },
   s: PushSettings,
 ): FilterRejectReason | null {
   if (!freshEnoughForPush(item.publishedAt, s.maxAgeHours)) return "stale";
+  if (isPermanentFreeNotWorthPush(item)) return "permanent_free";
   if (!sourceAllowed(item.sourceId, s)) return "source";
   if (!langAllowed(item, s)) return "lang";
   if (!aiAllowed(item, s)) return "ai";
@@ -479,6 +500,8 @@ export function passesPushFilters(
     isFree?: boolean;
     aiKeep?: boolean | null;
     kind?: string | null;
+    /** 永久免费的东西不该进「限时福利」推送与日报 */
+    isPermanentFree?: boolean | null;
     category?: string | null;
     obtain?: string | null;
     publishedAt?: string | null;
@@ -941,8 +964,9 @@ export async function pushReviewedByIds(sourceId: string, itemIds: number[]): Pr
 published_at: string | null;
     ai: string | null;
     canonical_id: number | null;
+    is_permanent_free: number;
   }>(
-    `SELECT id, title, summary, url, category, kind, score, codes, price, is_free, obtain, expires_at, published_at, ai, canonical_id
+    `SELECT id, title, summary, url, category, kind, score, codes, price, is_free, obtain, expires_at, published_at, ai, canonical_id, is_permanent_free
        FROM items
       WHERE id IN (${ph}) AND status = 'active' AND pushed_at IS NULL`,
     ...itemIds,
@@ -974,6 +998,7 @@ published_at: string | null;
       obtain: r.obtain,
       summary: r.summary,
       canonicalId: r.canonical_id,
+      isPermanentFree: r.is_permanent_free === 1,
     };
   });
 
@@ -1018,8 +1043,9 @@ export async function flushBatch(force = false): Promise<number> {
 status: string;
     ai: string | null;
     canonical_id: number | null;
+    is_permanent_free: number;
   }>(
-    `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain, expires_at, published_at, pushed_at, status, ai, canonical_id
+    `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain, expires_at, published_at, pushed_at, status, ai, canonical_id, is_permanent_free
        FROM items WHERE id IN (${ph})`,
     ...ids,
   );
@@ -1058,6 +1084,7 @@ status: string;
       obtain: r.obtain,
       summary: r.summary,
       canonicalId: r.canonical_id,
+      isPermanentFree: r.is_permanent_free === 1,
     };
     if (!passesPushFilters({ ...fresh, sourceId: r.source_id }, s)) continue;
     const subHits = matchSubscriptions(fresh, subKeywords);
@@ -1255,8 +1282,9 @@ export function previewPush(limit = 6): {
 published_at: string | null;
     ai: string | null;
     canonical_id: number | null;
+    is_permanent_free: number;
   }>(
-    `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain, expires_at, pushed_at, published_at, ai, canonical_id
+    `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain, expires_at, pushed_at, published_at, ai, canonical_id, is_permanent_free
      FROM items WHERE status = 'active' AND pushed_at IS NULL AND COALESCE(published_at, first_seen_at) >= ?
      ORDER BY score DESC LIMIT 180`,
     new Date(Date.now() - lookbackHours * 3_600_000).toISOString(),
@@ -1280,6 +1308,7 @@ published_at: string | null;
     price: 0,
     ai: 0,
     obtain: 0,
+    permanent_free: 0,
     route: 0,
     lowScore: 0,
   };
@@ -1331,6 +1360,7 @@ published_at: string | null;
       obtain: r.obtain,
       summary: r.summary,
       canonicalId: r.canonical_id,
+      isPermanentFree: r.is_permanent_free === 1,
     };
     const reject = checkPushFilter({ ...fresh, sourceId: r.source_id }, s);
     if (reject) {

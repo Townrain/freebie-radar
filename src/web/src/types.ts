@@ -17,6 +17,12 @@ export type Item = {
   content: string | null;
   price: number | null;
   is_free: number;
+  /** 原价（人民币）；采集器结构化给出优先，其次文案里的「原价 $X」 */
+  original_price?: number | null;
+  /** 折扣率 0-1（0.83 = 省 83%）；原价缺失或原价不高于现价时为 null */
+  discount_pct?: number | null;
+  /** 永久免费（不是限时羊毛），用于和 100% off 区分 */
+  is_permanent_free?: number;
   /** 获取方式：free 直接白嫖 / conditional 有条件 / lottery 抽奖 / trial 试用 / promo 推广 / paid 需付费 */
   obtain: string | null;
   matched: string[];

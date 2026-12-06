@@ -238,6 +238,12 @@ export type EnrichedItem = RawItem & {
   codes: string[];
   price: number | null;
   isFree: boolean;
+  /** 原价（人民币）；采集器结构化给出优先，其次文案里的「原价 $X」 */
+  originalPrice: number | null;
+  /** 折扣率 0-1；原价缺失或原价不高于现价时为 null */
+  discountPct: number | null;
+  /** 永久免费（非限时羊毛），用于把它和 100% off 的限时免费分开 */
+  isPermanentFree: boolean;
   /** 规则内容分（scoreItem 的原始结果），综合分由它 + AI 质量分重算 */
   baseScore: number;
   score: number;
@@ -618,7 +624,11 @@ export function enrichItem(
   category = categoryForSource(sourceId, category, hints);
   let tags = guessed.tags;
   const codes = extractCodes(title, raw.content ?? raw.summary ?? "");
-  const priceInfo = extractPrice(title, summary);
+  // 采集器带的结构化原价 / 免费声明优先于正则：接口一手数据比标题转述可靠
+  const priceInfo = extractPrice(title, summary, {
+    original: typeof raw.originalPrice === "number" ? raw.originalPrice : null,
+    freeFromSource: raw.freeFromSource === true,
+  });
   const expiresAt = raw.expiresAt ?? guessExpiry(`${title} ${summary}`);
   let obtain = guessObtain(title, summary, priceInfo);
   const kindInput = {
@@ -672,6 +682,9 @@ export function enrichItem(
     codes,
     price: priceInfo.price,
     isFree: priceInfo.isFree,
+    originalPrice: priceInfo.originalPrice,
+    discountPct: priceInfo.discountPct,
+    isPermanentFree: priceInfo.isPermanentFree,
     title,
     summary,
     url,

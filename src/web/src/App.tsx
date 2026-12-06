@@ -1464,6 +1464,7 @@ export function App() {
                     <option value="oldest">{t("最早")}</option>
                     <option value="expiring">{t("快截止")}</option>
                     {preset !== "news" && preset !== "info" && <option value="price_asc">{t("低价")}</option>}
+            {preset !== "news" && preset !== "info" && <option value="discount">{t("折扣最大")}</option>}
                   </select>
 
                   <button

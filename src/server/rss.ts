@@ -13,6 +13,9 @@ export type RssItem = {
   score: number;
   price: number | null;
   is_free: number;
+  original_price?: number | null;
+  discount_pct?: number | null;
+  is_permanent_free?: number;
   obtain: string | null;
   codes: string;
   published_at: string | null;
@@ -58,8 +61,15 @@ function parseAi(raw: string | null): { reason?: string; quality?: number } {
 }
 
 function priceLabel(item: RssItem): string | null {
-  if (item.is_free === 1 || item.price === 0) return "免费";
-  if (typeof item.price === "number" && item.price > 0) return (item.price < 1 ? "<¥1" : "¥" + Math.round(item.price));
+  // 永久免费不是羊毛，RSS 里标出来免得订阅者误以为是限时福利
+  if (item.is_permanent_free === 1) return "永久免费";
+  const pct = typeof item.discount_pct === "number" && item.discount_pct > 0 ? Math.round(item.discount_pct * 100) : null;
+  const orig = typeof item.original_price === "number" && item.original_price > 0 ? Math.round(item.original_price) : null;
+  const suffix = pct !== null && pct >= 10 ? (orig !== null ? ` 省${pct}%（原价 ¥${orig}）` : ` 省${pct}%`) : "";
+  if (item.is_free === 1 || item.price === 0) return "免费" + suffix;
+  if (typeof item.price === "number" && item.price > 0) {
+    return (item.price < 1 ? "<¥1" : "¥" + Math.round(item.price)) + suffix;
+  }
   return null;
 }
 

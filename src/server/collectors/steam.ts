@@ -43,6 +43,8 @@ export const steamCollector: Collector = {
         ? "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + r.appId + "/header.jpg"
         : null,
       tags: ["steam", "限时免费"],
+      // specials=1 + maxprice=free 的搜索结果本身就是"当前 100% off"，采集器直接声明，不靠标题猜
+      freeFromSource: true,
       raw: { appId: r.appId },
     }));
 

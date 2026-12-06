@@ -149,6 +149,9 @@ export type ItemRow = {
   codes?: string;
   price?: number | null;
   is_free?: number;
+  original_price?: number | null;
+  discount_pct?: number | null;
+  is_permanent_free?: number;
   score: number;
   expires_at: string | null;
   published_at: string | null;
@@ -165,7 +168,7 @@ export type ItemRow = {
 };
 
 // List payloads never select full snapshots. The drawer fetches content on demand.
-const LIST_COLUMNS = "id, source_id, external_id, url, url_key, title_key, title, SUBSTR(summary, 1, 1200) AS summary, author, category, image_url, kind, ai_quality, tags, codes, price, is_free, obtain, score, expires_at, published_at, status, starred, ai, read_at, pushed_at, first_seen_at, last_seen_at, canonical_id";
+const LIST_COLUMNS = "id, source_id, external_id, url, url_key, title_key, title, SUBSTR(summary, 1, 1200) AS summary, author, category, image_url, kind, ai_quality, tags, codes, price, is_free, original_price, discount_pct, is_permanent_free, obtain, score, expires_at, published_at, status, starred, ai, read_at, pushed_at, first_seen_at, last_seen_at, canonical_id";
 
 /** 订阅命中的关键词（都转小写比较），用于前端高亮与筛选。 */
 function matchKeywords(row: ItemRow, keywords: string[]): string[] {
@@ -238,6 +241,7 @@ const SORTS: Record<string, string> = {
   oldest: "COALESCE(published_at, first_seen_at) ASC",
   expiring: "CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END ASC, expires_at ASC, score DESC",
   price_asc: "CASE WHEN is_free = 1 THEN 0 WHEN price IS NOT NULL THEN price ELSE 999999 END ASC, score DESC",
+  discount: "CASE WHEN discount_pct IS NULL THEN 1 ELSE 0 END ASC, discount_pct DESC, score DESC",
 };
 /**
  * 跨源聚类的唯一入口：「N 个来源」徽标和展开列表必须用同一个候选池。
@@ -569,6 +573,14 @@ function buildItemsQuery(
 
   // 价格筛选：完全白嫖 / 最高能付多少（未知价格视为不匹配）
   if (q.freeOnly === "1") where.push("(is_free = 1 OR price = 0)");
+  // 折扣筛选：minDiscount=80 表示「至少省 80%」。永久免费（is_permanent_free=1）常年挂着不是折扣，排除掉
+  if (q.minDiscount) {
+    const min = Number(q.minDiscount);
+    if (Number.isFinite(min) && min > 0 && min <= 100) {
+      where.push("discount_pct IS NOT NULL AND discount_pct >= ? AND is_permanent_free = 0");
+      params.push(min / 100);
+    }
+  }
   if (q.maxPrice) {
     const cap = Number(q.maxPrice);
     if (Number.isFinite(cap) && cap >= 0) {
@@ -1346,7 +1358,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     );
 
     const hasChannelFilter = Boolean(
-      q.preset || q.kind || q.obtain || q.aiOnly || q.hideRejected || q.unexpired || q.freeOnly || q.maxPrice ||
+      q.preset || q.kind || q.obtain || q.aiOnly || q.hideRejected || q.unexpired || q.freeOnly || q.maxPrice || q.minDiscount ||
       q.source || q.search || q.since || q.lang || q.hasCodes || q.expiring || q.starred ||
       q.unread || q.subscribed || q.minScore || q.status,
     );
@@ -2135,7 +2147,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const { where, params } = buildItemsQuery({ ...q, status: q.status ?? "active" }, rules, false, scope);
     const clause = where.length ? "WHERE " + where.join(" AND ") : "";
     return all<RssItem>(
-      "SELECT id, source_id, title, url, summary, content, category, kind, score, price, is_free, obtain, codes, " +
+      "SELECT id, source_id, title, url, summary, content, category, kind, score, price, is_free, original_price, discount_pct, is_permanent_free, obtain, codes, " +
         "published_at, first_seen_at, expires_at, image_url, ai FROM items " + clause +
         " ORDER BY COALESCE(published_at, first_seen_at) DESC LIMIT ?",
       ...params,

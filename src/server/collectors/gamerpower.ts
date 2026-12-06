@@ -44,6 +44,13 @@ export const gamerpowerCollector: Collector = {
         publishedAt: g.published_date || null,
         expiresAt: g.end_date && g.end_date !== "N/A" ? g.end_date : null,
         tags: [g.platforms ?? "", g.type ?? ""].flatMap((x) => x.split(",")).map((x) => x.trim()).filter(Boolean),
+        // GamerPower 的 worth 是"这东西值多少钱"，用它算"省了多少"比没有强，但不等同于商店原价
+        originalPrice: (() => {
+          const n = Number(String(g.worth ?? "").replace(/[^\d.]/g, ""));
+          return Number.isFinite(n) && n > 0 ? Math.round(n * 7.2 * 100) / 100 : null;
+        })(),
+        // type=game/loot 的 giveaway 都是当前可领，等价于 100% off
+        freeFromSource: true,
         raw: { worth: g.worth, users: g.users, platforms: g.platforms, type: g.type },
         imageUrl: g.image || g.thumbnail || null,
       }));

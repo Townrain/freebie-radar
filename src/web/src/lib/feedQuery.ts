@@ -36,7 +36,7 @@ export function readFeedState(search: string): FeedState {
     search: (p.get("q") ?? "").slice(0, 300), source: (p.get("source") ?? "").slice(0, 200),
     categories: [...new Set((p.get("category") ?? "").split(",").filter((v) => isCategory(v) && allowed.has(v)))],
     lang: pick(p.get("filterLang"), ["all", "zh", "en"], "all") as FeedState["lang"],
-    sort: pick(p.get("sort"), ["newest", "score", "oldest", "expiring", "price_asc"], "newest"),
+    sort: pick(p.get("sort"), ["newest", "score", "oldest", "expiring", "price_asc", "discount"], "newest"),
     range: pick(p.get("range"), ["auto", "all", "1d", "3d", "7d", "30d"], "auto"),
     priceCap: pick(p.get("price"), ["auto", "all", "free", "5", "10", "30", "100"], "auto"),
     minScore: pick(p.get("score"), ["all", "50", "60", "70"], "all"),

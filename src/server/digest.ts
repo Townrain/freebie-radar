@@ -19,6 +19,11 @@ export type DigestItem = {
   published_at: string | null;
   price?: number | null;
   is_free?: number;
+  /** 原价（人民币）与折扣率，日报里用来显示「省多少」 */
+  original_price?: number | null;
+  discount_pct?: number | null;
+  /** 永久免费：不该进「限时福利」日报 */
+  is_permanent_free?: number;
   obtain?: string | null;
   ai?: string | null;
   codes?: string;
@@ -68,7 +73,7 @@ export function pickDaily(date = new Date(), topN = config.dailyTopN): DigestIte
   const now = new Date().toISOString();
 
   const rows = all<DigestItem>(
-    "SELECT id, source_id, title, url, url_key AS urlKey, category, kind, score, expires_at, published_at, price, is_free, obtain, ai, codes FROM items WHERE status = 'active' AND COALESCE(published_at, first_seen_at) >= ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY score DESC, COALESCE(published_at, first_seen_at) DESC LIMIT 400",
+    "SELECT id, source_id, title, url, url_key AS urlKey, category, kind, score, expires_at, published_at, price, is_free, original_price, discount_pct, is_permanent_free, obtain, ai, codes FROM items WHERE status = 'active' AND COALESCE(published_at, first_seen_at) >= ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY score DESC, COALESCE(published_at, first_seen_at) DESC LIMIT 400",
     lookback,
     now,
   );
@@ -100,6 +105,7 @@ export function pickDaily(date = new Date(), topN = config.dailyTopN): DigestIte
       category: r.category,
       obtain: r.obtain ?? null,
       publishedAt: r.published_at,
+      isPermanentFree: r.is_permanent_free === 1,
     }, settings);
   });
 
@@ -230,7 +236,7 @@ export function pickWeekly(date = new Date(), topN = 20): DigestItem[] {
   const now = new Date().toISOString();
   const rows = all<DigestItem>(
     `SELECT id, source_id, title, url, url_key AS urlKey, category, kind, score, expires_at, published_at,
-            price, is_free, obtain, ai, codes, ai_quality
+            price, is_free, original_price, discount_pct, is_permanent_free, obtain, ai, codes, ai_quality
        FROM items
       WHERE status = 'active'
         AND ai_keep = 1
@@ -266,6 +272,7 @@ export function pickWeekly(date = new Date(), topN = 20): DigestItem[] {
           category: r.category,
           obtain: r.obtain ?? null,
           publishedAt: r.published_at,
+          isPermanentFree: r.is_permanent_free === 1,
         },
         settings,
       );

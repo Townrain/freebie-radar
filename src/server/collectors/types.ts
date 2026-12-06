@@ -17,6 +17,18 @@ export type RawItem = {
   content?: string | null;
   /** 封面/缩略图 URL（可选，仅限合法 http(s) 地址） */
   imageUrl?: string | null;
+  /**
+   * 采集器自带的结构化原价（人民币）。
+   * CheapShark 的 normalPrice / GOG 的 baseMoney / Epic 的 totalPrice.originalPrice 都是接口一手数据，
+   * 比从标题文案里正则捞的「原价 $X」可信，直接传给价格层算折扣率。
+   */
+  originalPrice?: number | null;
+  /**
+   * 采集器明确知道「本次是限时免费」时为 true。
+   * GOG 的 discount=100、Epic 的 discountPercentage===0 属于这一档：
+   * 标题里往往没有「免费」二字，只靠正则会把这类真羊毛漏成「价格未知」。
+   */
+  freeFromSource?: boolean;
   raw?: unknown;
 };
 

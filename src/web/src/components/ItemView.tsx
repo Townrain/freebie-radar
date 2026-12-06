@@ -52,6 +52,33 @@ export function CodeChip({ code, onCopy }: { code: string; onCopy: (code: string
   );
 }
 
+/**
+ * 折扣徽章：有原价才显示。
+ * 「永久免费」单列一档 —— GOG/Steam 上一堆常年 ¥0 的老游戏本来就不是羊毛，
+ * 和限时 100% off 混在一起显示「省 100%」会把人骗进来。
+ */
+function DiscountBadge({ item }: { item: Item }) {
+  if (item.is_permanent_free === 1) {
+    return (
+      <span className="inline-flex items-center rounded bg-ink-100 px-1.5 py-0.5 text-[11px] font-medium text-ink-500">
+        {t("永久免费")}
+      </span>
+    );
+  }
+  if (typeof item.discount_pct !== "number" || item.discount_pct <= 0) return null;
+  const pct = Math.round(item.discount_pct * 100);
+  if (pct < 10) return null;
+  const orig = typeof item.original_price === "number" && item.original_price > 0 ? Math.round(item.original_price) : null;
+  return (
+    <span
+      className="inline-flex items-center rounded bg-deal-subtle px-1.5 py-0.5 text-[11px] font-semibold text-deal"
+      title={orig ? t("省 {n}% · 原价 ¥{p}", { n: pct, p: orig }) : t("省 {n}%", { n: pct })}
+    >
+      {t("省 {n}%", { n: pct })}
+    </span>
+  );
+}
+
 function PriceBadge({ item, inline = false }: { item: Item; inline?: boolean }) {
   if (item.is_free === 1 || item.price === 0) {
     return inline ? (
@@ -250,6 +277,7 @@ export function CompactRow({
           <span className="flex flex-wrap items-center gap-1 sm:contents">
             <KindBadge kind={item.kind} category={item.category} inline />
             {showPrice && <PriceBadge item={item} inline />}
+            {showPrice && <DiscountBadge item={item} />}
             {showPrice && <ObtainBadge obtain={item.obtain} inline />}
           </span>
           {matched.length > 0 && (
@@ -462,6 +490,7 @@ export function ItemCard({
             )}
             <KindBadge kind={item.kind} category={item.category} />
             {item.kind !== "news" && item.kind !== "info" && <PriceBadge item={item} />}
+            {item.kind !== "news" && item.kind !== "info" && <DiscountBadge item={item} />}
             {item.kind !== "news" && item.kind !== "info" && <ObtainBadge obtain={item.obtain} />}
           </div>
           {!hasImage && (
@@ -734,6 +763,7 @@ export function ItemDetailDrawer({
               </span>
             )}
             {item.kind !== "news" && item.kind !== "info" && <PriceBadge item={item} />}
+            {item.kind !== "news" && item.kind !== "info" && <DiscountBadge item={item} />}
             {item.kind !== "news" && item.kind !== "info" && <ObtainBadge obtain={item.obtain} />}
             <span className="rounded bg-ink-100 px-2 py-0.5 font-mono text-ink-700">
               {t("评分")} {Math.round(item.score)}

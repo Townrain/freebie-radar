@@ -607,9 +607,12 @@ async function flushOneUser(user: ActiveUser, force: boolean): Promise<number> {
     status: string;
     ai: string | null;
     canonical_id: number | null;
+    original_price: number | null;
+    discount_pct: number | null;
+    is_permanent_free: number;
   }>(
     `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain,
-            expires_at, published_at, status, ai, canonical_id
+            original_price, discount_pct, is_permanent_free, expires_at, published_at, status, ai, canonical_id
        FROM items WHERE id IN (${ph})`,
     ...ids,
   );
@@ -645,6 +648,9 @@ async function flushOneUser(user: ActiveUser, force: boolean): Promise<number> {
       publishedAt: r.published_at,
       price: r.price,
       isFree: r.is_free === 1,
+      originalPrice: r.original_price,
+      discountPct: r.discount_pct,
+      isPermanentFree: r.is_permanent_free === 1,
       aiKeep: ai.aiKeep,
       aiReason: ai.aiReason,
       kind: r.kind,
@@ -745,9 +751,12 @@ async function sendDailyDigest(user: ActiveUser): Promise<number> {
     published_at: string | null;
     ai: string | null;
     canonical_id: number | null;
+    original_price: number | null;
+    discount_pct: number | null;
+    is_permanent_free: number;
   }>(
     `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain,
-            expires_at, published_at, ai, canonical_id
+            original_price, discount_pct, is_permanent_free, expires_at, published_at, ai, canonical_id
        FROM items
       WHERE status = 'active' AND COALESCE(published_at, first_seen_at) >= ?
       ORDER BY score DESC LIMIT 120`,
@@ -777,6 +786,9 @@ async function sendDailyDigest(user: ActiveUser): Promise<number> {
       publishedAt: r.published_at,
       price: r.price,
       isFree: r.is_free === 1,
+      originalPrice: r.original_price,
+      discountPct: r.discount_pct,
+      isPermanentFree: r.is_permanent_free === 1,
       aiKeep: ai.aiKeep,
       aiReason: ai.aiReason,
       kind: r.kind,
@@ -938,9 +950,12 @@ export function previewUserPush(userId: number, limit = 6): {
     published_at: string | null;
     ai: string | null;
     canonical_id: number | null;
+    original_price: number | null;
+    discount_pct: number | null;
+    is_permanent_free: number;
   }>(
     `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain,
-            expires_at, published_at, ai, canonical_id
+            original_price, discount_pct, is_permanent_free, expires_at, published_at, ai, canonical_id
        FROM items WHERE status = 'active' AND NOT EXISTS (
          SELECT 1 FROM user_push_deliveries d WHERE d.user_id = ? AND d.item_id = items.id AND d.status = 'sent'
        ) ORDER BY COALESCE(published_at, first_seen_at) DESC LIMIT 180`,
@@ -982,6 +997,9 @@ export function previewUserPush(userId: number, limit = 6): {
       publishedAt: r.published_at,
       price: r.price,
       isFree: r.is_free === 1,
+      originalPrice: r.original_price,
+      discountPct: r.discount_pct,
+      isPermanentFree: r.is_permanent_free === 1,
       aiKeep: ai.aiKeep,
       aiReason: ai.aiReason,
       kind: r.kind,
@@ -1081,8 +1099,11 @@ export async function dispatchUserPushByIds(sourceId: string, itemIds: readonly 
     published_at: string | null;
     ai: string | null;
     canonical_id: number | null;
+    original_price: number | null;
+    discount_pct: number | null;
+    is_permanent_free: number;
   }>(
-    "SELECT id, title, summary, url, category, kind, score, codes, price, is_free, obtain, expires_at, published_at, ai, canonical_id " +
+    "SELECT id, title, summary, url, category, kind, score, codes, price, is_free, obtain, original_price, discount_pct, is_permanent_free, expires_at, published_at, ai, canonical_id " +
       "FROM items WHERE id IN (" + ph + ") AND status = 'active'",
     ...itemIds,
   );
@@ -1104,6 +1125,9 @@ export async function dispatchUserPushByIds(sourceId: string, itemIds: readonly 
       publishedAt: r.published_at,
       price: r.price,
       isFree: r.is_free === 1,
+      originalPrice: r.original_price,
+      discountPct: r.discount_pct,
+      isPermanentFree: r.is_permanent_free === 1,
       aiKeep: ai.aiKeep,
       aiReason: ai.aiReason,
       kind: r.kind,
