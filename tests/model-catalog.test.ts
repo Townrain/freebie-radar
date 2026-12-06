@@ -216,3 +216,50 @@ test("探测：容量上下界，1e21 与 0 都被丢弃", () => {
   assert.equal(models[0]!.profile.maxOutputTokens, undefined);
   assert.equal(models[1]!.profile.contextWindow, 200000);
 });
+
+test("探测：input_modalities 数组能读出视觉（DeepSeek 的字段名）", () => {
+  const models = readModelListing({
+    data: [
+      { id: "vision-model", input_modalities: ["text", "image"] },
+      { id: "text-model", input_modalities: ["text"] },
+      { id: "camel-model", inputModalities: ["image"] },
+    ],
+  });
+  assert.equal(models[0]!.profile.vision, true);
+  assert.equal(models[1]!.profile.vision, false);
+  assert.equal(models[2]!.profile.vision, true);
+});
+
+test("探测：端点自报的 effort.supported_levels 直接变成档位", () => {
+  const models = readModelListing({
+    data: [
+      { id: "m", effort: { supported_levels: ["low", "HIGH", "max", "low"], default_level: "high" } },
+      { id: "n" },
+    ],
+  });
+  assert.deepEqual(models[0]!.profile.reasoningEfforts, [
+    { level: "low", value: "low" },
+    { level: "high", value: "high" },
+    { level: "max", value: "max" },
+  ], "去重并小写，value 与档位同名");
+  assert.equal(models[1]!.profile.reasoningEfforts, undefined, "端点没报就保持未声明");
+});
+
+test("探测：Anthropic 协议的列表 404 时回落到服务根的 /models", async () => {
+  const seen: string[] = [];
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    seen.push(url);
+    if (url.includes("/anthropic/v1/models")) {
+      return new Response(JSON.stringify({ error: { message: "Not Found" } }), { status: 404 });
+    }
+    return jsonResponse({ data: [{ id: "fallback-model", context_window: 65536 }] });
+  }) as typeof fetch;
+  const models = await discoverModels(
+    { baseUrl: "https://api.deepseek.com/anthropic", apiKey: "k", protocol: "anthropic" },
+    { fetchImpl, resolve: publicResolver },
+  );
+  assert.equal(models[0]!.id, "fallback-model");
+  assert.equal(models[0]!.profile.contextWindow, 65536);
+  assert.ok(seen.some((u) => u === "https://api.deepseek.com/models"), "应回落到根 /models");
+});

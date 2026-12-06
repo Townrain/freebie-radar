@@ -56,6 +56,18 @@ export type DiscoveryTarget = {
  * @param protocol - 已规范化的协议类型。
  * @returns 列表接口地址。
  */
+/**
+ * Anthropic 协议下探测 404 时的回落地址：去掉 /v1 与 /anthropic 后缀，
+ * 取服务根的 `/models`（DeepSeek 这类兼容层就是在根上暴露的）。
+ * @param baseUrl - 用户填的基础地址。
+ * @returns 回落地址。
+ */
+function fallbackListingUrl(baseUrl: string): string {
+  const base = baseUrl.replace(/\/+$/, "");
+  const root = base.replace(/\/(v1|anthropic)$/i, "").replace(/\/(v1|anthropic)$/i, "");
+  return `${root}/models`;
+}
+
 export function discoveryUrl(baseUrl: string, protocol: AiProtocol): string {
   const base = baseUrl.replace(/\/+$/, "");
   // 与请求路径共用同一套归一：基础地址带不带 /v1 都能落到 /v1/models。
@@ -79,7 +91,12 @@ type ListingEntry = {
   max_tokens?: unknown;
   max_completion_tokens?: unknown;
   capabilities?: { vision?: unknown; image_input?: unknown; thinking?: unknown } | null;
+  /** 端点自报的思考档位，如 `{supported_levels:["low","high","max"], default_level:"high"}`。 */
+  effort?: { supported_levels?: unknown; default_level?: unknown } | null;
   modalities?: { input?: unknown } | null;
+  /** DeepSeek / 部分网关把能力平铺成数组：`input_modalities: ["text","image"]`。 */
+  input_modalities?: unknown;
+  inputModalities?: unknown;
   input?: unknown;
 };
 
@@ -110,13 +127,37 @@ function visionOf(entry: ListingEntry): boolean | undefined {
   }
   const inputs = Array.isArray(entry.modalities?.input)
     ? entry.modalities.input
-    : Array.isArray(entry.input)
-      ? entry.input
-      : undefined;
+    : Array.isArray(entry.input_modalities)
+      ? entry.input_modalities
+      : Array.isArray(entry.inputModalities)
+        ? entry.inputModalities
+        : Array.isArray(entry.input)
+          ? entry.input
+          : undefined;
   if (inputs) {
     return inputs.some((m) => typeof m === "string" && (m === "image" || m === "vision"));
   }
   return undefined;
+}
+
+/**
+ * 从端点自报的能力里读思考档位。档位名与 API 写法通常同名，所以 value 直接用档位名。
+ * @param entry - 一条列表项。
+ * @returns 档位数组；端点没报或格式不认识时为 undefined（保持"未声明"语义）。
+ */
+function effortsOf(entry: ListingEntry): { level: string; value: string }[] | undefined {
+  const levels = entry.effort?.supported_levels;
+  if (!Array.isArray(levels)) return undefined;
+  const seen = new Set<string>();
+  const rows: { level: string; value: string }[] = [];
+  for (const level of levels) {
+    if (typeof level !== "string") continue;
+    const name = level.trim().toLowerCase();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    rows.push({ level: name, value: name });
+  }
+  return rows.length ? rows : undefined;
 }
 
 /**
@@ -133,6 +174,8 @@ function readEntry(raw: unknown, fallbackId?: string): DiscoveredModel | undefin
     contextWindow: positive(entry.context_window, entry.contextWindow, entry.context_length, entry.max_input_tokens),
     maxOutputTokens: positive(entry.max_output_tokens, entry.maxOutputTokens, entry.max_tokens, entry.max_completion_tokens),
     vision: visionOf(entry),
+    // 端点已经把「这个模型支持哪些档位」报出来了，直接采信，不用用户手抄。
+    reasoningEfforts: effortsOf(entry),
   });
   return { id, name, profile: declared };
 }
@@ -294,6 +337,27 @@ export async function discoverModels(
     }
     if (response.status >= 300 && response.status < 400) {
       throw new ModelDiscoveryError(`${url} 返回 ${response.status} 重定向；探测不跟随跳转，请直接填写最终地址`);
+    }
+    // 不少中转/兼容层只在根路径暴露 /models（DeepSeek 的 /anthropic 下就没有）。
+    // 404 时退回根地址再试一次，而不是让用户自己去猜该填哪个 base。
+    if (response.status === 404 && protocol === "anthropic") {
+      const fallback = fallbackListingUrl(baseUrl);
+      if (fallback !== url) {
+        try {
+          const second = await (options.fetchImpl ?? fetch)(fallback, {
+            method: "GET",
+            redirect: "manual",
+            headers: { accept: "application/json", ...(target.apiKey ? { authorization: `Bearer ${target.apiKey}` } : {}) },
+            signal: controller.signal,
+          });
+          if (second.ok) {
+            const raw = await readBounded(second, fallback);
+            return readModelListing(JSON.parse(raw) as unknown).slice(0, MAX_LISTED_MODELS);
+          }
+        } catch {
+          // 回落失败就按原始 404 报错，用户仍能手动填模型名。
+        }
+      }
     }
     if (!response.ok) {
       const hint = response.status === 401 || response.status === 403 ? "；请检查 API Key" : "";
