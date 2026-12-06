@@ -201,8 +201,10 @@ export function ModelProfileFields({ profile, reasoningLevel, onReasoningLevel, 
   const activeLevel = efforts.some((row) => row.level === reasoningLevel) ? reasoningLevel : "";
 
   const setEfforts = (rows: AiReasoningEffort[]) => {
+    // 先算出档位要不要复位，再各自提交；两个 handler 都走函数式更新，互不覆盖。
+    const stillPresent = rows.some((row) => row.level === reasoningLevel);
     patch({ reasoningEfforts: rows });
-    if (!rows.some((row) => row.level === reasoningLevel)) onReasoningLevel("");
+    if (!stillPresent && reasoningLevel !== "") onReasoningLevel("");
   };
 
   return (
