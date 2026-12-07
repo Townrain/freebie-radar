@@ -834,6 +834,19 @@ test("封面图提取与持久化：sanitizeImageUrl 过滤杂图、RSS 抽图�
 });
 
 
+test("AI 管理路由：非对象请求体回 400，不静默当成空配置去真跑一次", async () => {
+  for (const route of ["/api/ai/test", "/api/ai/models", "/api/ai/backfill", "/api/ai/reclassify", "/api/ai/dedup"]) {
+    for (const body of ['"x"', "null", "[1,2]", "123"]) {
+      const res = await app.request(route, { method: "POST", headers: { "content-type": "application/json" }, body });
+      assert.equal(res.status, 400, route + " body=" + body);
+      assert.match(((await res.json()) as { error: string }).error, /无效的请求体/);
+    }
+  }
+  // 不带 body 仍是合法调用（用已保存的配置），reclassify 是零 Token 的，不会真的发请求。
+  const noBody = await app.request("/api/ai/reclassify", { method: "POST" });
+  assert.equal(noBody.status, 200);
+});
+
 test("细粒度分类扩展、分频道统计 /api/stats 与零Token重分类 /api/ai/reclassify", async () => {
   const { enrichItem } = await import("../src/server/enrich/index.ts");
   const { guessObtain } = await import("../src/server/enrich/obtain.ts");

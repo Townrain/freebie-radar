@@ -10,10 +10,11 @@
 
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import * as undici from "undici";
 import { ANTHROPIC_VERSION, anthropicApiRoot, normalizeAiProtocol, type AiProtocol } from "../../shared/ai-protocol.ts";
 import { normalizeModelProfile, type AiModelProfile } from "../../shared/ai-model.ts";
 import { config, isPublicSite } from "../config.ts";
-import { isPublicAddress } from "../webhook.ts";
+import { isPublicAddress, type ResolvedAddress } from "../webhook.ts";
 
 /** 端点回复超过该字节数直接拒绝：列表被截断就不是合法 JSON，截断反而更糟。 */
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -47,6 +48,30 @@ export type DiscoveryTarget = {
 };
 
 /**
+ * Anthropic 协议下探测 404 时的回落地址：去掉 /v1 与 /anthropic 后缀，
+ * 取服务根的 `/models`（DeepSeek 这类兼容层就是在根上暴露的）。
+ * @param baseUrl - 用户填的基础地址。
+ * @returns 回落地址。
+ */
+function fallbackListingUrl(baseUrl: string): string {
+  // 用 URL 改 pathname 而不是字符串裁后缀：裁出来的「主机」必须仍然是同一台主机，
+  // 否则会出现「校验的是 A、请求的是 B」的结构性缺口。
+  // 最多剥两段（/anthropic/v1 这种写法两段都不该留在模型列表地址里）。
+  const strip = (path: string) => path.replace(/\/+$/, "").replace(/\/(v1|anthropic)$/i, "");
+  try {
+    const url = new URL(baseUrl);
+    url.pathname = `${strip(strip(url.pathname))}/models`;
+    url.search = "";
+    url.hash = "";
+    return url.toString();
+  } catch {
+    // 非法地址交给 validateTarget 报错，这里保持原来的字符串行为。
+    const base = baseUrl.replace(/\/+$/, "");
+    return `${strip(strip(base))}/models`;
+  }
+}
+
+/**
  * 拼出列表接口地址。基础地址按前缀处理而不是用 `URL` 解析，这样带部署路径的
  * 网关（`https://gateway.example/openai/v1`）不会丢掉自己的路径段。
  *
@@ -56,18 +81,6 @@ export type DiscoveryTarget = {
  * @param protocol - 已规范化的协议类型。
  * @returns 列表接口地址。
  */
-/**
- * Anthropic 协议下探测 404 时的回落地址：去掉 /v1 与 /anthropic 后缀，
- * 取服务根的 `/models`（DeepSeek 这类兼容层就是在根上暴露的）。
- * @param baseUrl - 用户填的基础地址。
- * @returns 回落地址。
- */
-function fallbackListingUrl(baseUrl: string): string {
-  const base = baseUrl.replace(/\/+$/, "");
-  const root = base.replace(/\/(v1|anthropic)$/i, "").replace(/\/(v1|anthropic)$/i, "");
-  return `${root}/models`;
-}
-
 export function discoveryUrl(baseUrl: string, protocol: AiProtocol): string {
   const base = baseUrl.replace(/\/+$/, "");
   // 与请求路径共用同一套归一：基础地址带不带 /v1 都能落到 /v1/models。
@@ -192,12 +205,20 @@ export function readModelListing(body: unknown): DiscoveredModel[] {
   const listing = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
   const data = listing.data;
   if (Array.isArray(data)) {
-    return data.map((raw) => readEntry(raw)).filter((m): m is DiscoveredModel => m !== undefined);
+    const out: DiscoveredModel[] = [];
+    for (const raw of data) {
+      // 封顶下沉到循环里：展开完再 slice，一个 4MB 的回复能先造出几万条对象。
+      if (out.length >= MAX_LISTED_MODELS) break;
+      const entry = readEntry(raw);
+      if (entry) out.push(entry);
+    }
+    return out;
   }
   const models = listing.models;
   if (models && typeof models === "object" && !Array.isArray(models)) {
     const out: DiscoveredModel[] = [];
     for (const [key, raw] of Object.entries(models as Record<string, unknown>)) {
+      if (out.length >= MAX_LISTED_MODELS) break;
       const entry = readEntry(raw, key);
       if (entry) out.push(entry);
     }
@@ -250,16 +271,73 @@ function allowPrivateTarget(): boolean {
 }
 
 /**
+ * 解析出一个可钉住的地址：校验与真正发请求必须用同一个 IP，否则两次解析之间的
+ * DNS 记录一变，校验就白做了。字面量 IP 不需要解析。
+ */
+async function pinOf(url: URL, resolver: typeof lookup, privateOk: boolean): Promise<ResolvedAddress> {
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  const family = isIP(host);
+  if (family) return { address: host, family };
+  let found: ResolvedAddress[];
+  try {
+    found = (await resolver(host, { all: true, verbatim: true })) as ResolvedAddress[];
+  } catch (err) {
+    throw new ModelDiscoveryError(`无法解析端点域名：${host}`, { cause: err });
+  }
+  if (!found.length) throw new ModelDiscoveryError(`无法解析端点域名：${host}`);
+  if (!privateOk && found.some((a) => !isPublicAddress(a.address))) {
+    throw new ModelDiscoveryError("端点不允许指向本机、内网或保留地址");
+  }
+  return { address: found[0]!.address, family: found[0]!.family };
+}
+
+/** 一次地址校验的结果：归一后的 URL + 已核验的解析地址（用于钉死 socket）。 */
+type ValidatedTarget = { url: URL; pinned: ResolvedAddress };
+
+/**
+ * 造一个把连接钉在已核验 IP 上的 fetch。
+ *
+ * 只用 fetch 的默认解析等于「校验时解析一次、连接时再解析一次」，中间那段窗口就是
+ * DNS rebinding 的入口；同仓库的 webhook 出站用 `lookup` 回调钉地址，这里对齐。
+ * 注意必须用包内 undici 的 fetch：Node 内置 fetch 与包内 undici 的 Agent 版本不同，
+ * 混用会抛 `InvalidArgumentError: invalid onRequestStart method`（见 src/server/http.ts）。
+ * @param pinned - 已核验的解析地址。
+ * @returns 与该地址绑定的 fetch 实现。
+ */
+export function pinnedFetch(pinned: ResolvedAddress): { fetch: typeof fetch; dispose: () => void } {
+  const agent = new undici.Agent({
+    connect: {
+      lookup: (_hostname, options, callback) => {
+        if (options.all) {
+          (callback as unknown as (err: null, addresses: ResolvedAddress[]) => void)(null, [pinned]);
+        } else {
+          (callback as unknown as (err: null, address: string, family: number) => void)(null, pinned.address, pinned.family);
+        }
+      },
+    },
+  });
+  // undici 的 Response 类型与 lib.dom 的 Response 不是同一份声明，只能过 unknown 转换。
+  const doFetch = (async (input: RequestInfo | URL, init?: RequestInit) =>
+    undici.fetch(input as string | URL, { ...init, dispatcher: agent } as Parameters<typeof undici.fetch>[1])) as unknown as typeof fetch;
+  // 连接池要等 body 读完才能销毁，所以由调用方在整轮探测结束时 dispose，不能每请求 destroy。
+  return { fetch: doFetch, dispose: () => agent.destroy() };
+}
+
+/**
  * 校验探测目标地址，并在管理员显式允许前拒绝私网目标。
  *
  * 这个接口由管理员在「AI 引擎」里手动触发，但地址是表单里可随意填的，
  * 不做校验就等于给了一个可探测内网端口的原语；同仓库的 webhook 出站
  * 已有同一套口径，这里对齐而不是另发明一份。
+ *
+ * 校验通过的解析地址会一并返回：调用方要用它把 socket 钉在这个 IP 上，
+ * 否则「校验时解析一次、fetch 时再解析一次」中间还存在 DNS rebinding 的窗口
+ * （和 webhook.ts 用 lookup 回调钉地址是同一手法）。
  * @param raw - 用户填的基础地址。
- * @returns 解析后的 URL。
+ * @returns 解析后的 URL 与钉住的地址。
  * @throws ModelDiscoveryError 当 scheme 非法、带凭据或指向本机/内网。
  */
-async function validateTarget(raw: string, resolver: typeof lookup): Promise<URL> {
+async function validateTarget(raw: string, resolver: typeof lookup): Promise<ValidatedTarget> {
   let url: URL;
   try {
     url = new URL(raw);
@@ -272,14 +350,14 @@ async function validateTarget(raw: string, resolver: typeof lookup): Promise<URL
   if (url.username || url.password) {
     throw new ModelDiscoveryError("端点地址不能带用户名或密码");
   }
-  if (allowPrivateTarget()) return url;
+  if (allowPrivateTarget()) return { url, pinned: await pinOf(url, resolver, true) };
   const host = url.hostname.replace(/^\[|\]$/g, "");
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
     throw new ModelDiscoveryError("端点不允许指向本机或内网地址");
   }
   if (isIP(host)) {
     if (!isPublicAddress(host)) throw new ModelDiscoveryError("端点不允许指向本机、内网或保留地址");
-    return url;
+    return { url, pinned: { address: host, family: isIP(host) } };
   }
   // 域名要解析一次：只在字面量上判 IP 挡不住指向 127.0.0.1 的域名。
   try {
@@ -288,21 +366,22 @@ async function validateTarget(raw: string, resolver: typeof lookup): Promise<URL
     if (found.some((a) => !isPublicAddress(a.address))) {
       throw new ModelDiscoveryError("端点不允许指向本机、内网或保留地址");
     }
+    return { url, pinned: { address: found[0]!.address, family: found[0]!.family } };
   } catch (err) {
     if (err instanceof ModelDiscoveryError) throw err;
     throw new ModelDiscoveryError(`无法解析端点域名：${host}`, { cause: err });
   }
-  return url;
 }
 
 /**
  * 校验一个出站请求目标地址。探测与连通测试共用：两处都允许调用方填任意
  * baseUrl，不校验就等于送出一个可打内网的原语。
  * @param raw - 调用方给的地址。
+ * @returns 归一后的 URL 与已核验的解析地址（调用方应把 socket 钉在这个 IP 上）。
  * @throws ModelDiscoveryError 当 scheme 非法、带凭据或指向本机/内网。
  */
-export async function assertPublicEndpoint(raw: string): Promise<void> {
-  await validateTarget(raw, lookup);
+export async function assertPublicEndpoint(raw: string): Promise<ValidatedTarget> {
+  return validateTarget(raw, lookup);
 }
 
 /**
@@ -320,13 +399,21 @@ export async function discoverModels(
   const baseUrl = target.baseUrl.trim();
   if (!baseUrl) throw new ModelDiscoveryError("请先填写 API 端点");
   const url = discoveryUrl(baseUrl, protocol);
-  await validateTarget(baseUrl, options.resolve ?? lookup);
+  // 校验与请求必须落在同一个 IP 上：validateTarget 返回解析到的地址，下面用它钉住 socket。
+  const { pinned } = await validateTarget(baseUrl, options.resolve ?? lookup);
+  const pin = options.fetchImpl ? null : pinnedFetch(pinned);
+  const send = options.fetchImpl ?? pin!.fetch;
+  const fallbackPin = { ref: null as ReturnType<typeof pinnedFetch> | null };
+  const disposePins = () => {
+    pin?.dispose();
+    fallbackPin.ref?.dispose();
+  };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DISCOVERY_TIMEOUT_MS);
   try {
     let response: Response;
     try {
-      response = await (options.fetchImpl ?? fetch)(url, {
+      response = await send(url, {
         method: "GET",
         // 不跟随重定向：跨域跳转会把 x-api-key 一起带到第三方（undici 只剥 authorization）。
         redirect: "manual",
@@ -355,15 +442,25 @@ export async function discoverModels(
       const fallback = fallbackListingUrl(baseUrl);
       if (fallback !== url) {
         try {
-          const second = await (options.fetchImpl ?? fetch)(fallback, {
+          // 回落地址同样要先校验再请求：校验对象必须就是真正要连的地址，
+          // 否则「校验 base、请求另一个主机」就是绕过 SSRF 口径的缺口。
+          const { pinned: fallbackPinned } = await validateTarget(fallback, options.resolve ?? lookup);
+          if (!options.fetchImpl) fallbackPin.ref = pinnedFetch(fallbackPinned);
+          const fallbackSend = options.fetchImpl ?? fallbackPin.ref!.fetch;
+          const second = await fallbackSend(fallback, {
             method: "GET",
             redirect: "manual",
-            headers: { accept: "application/json", ...(target.apiKey ? { authorization: `Bearer ${target.apiKey}` } : {}) },
+            // 回落请求与主请求带同一套头：少了 anthropic-version，严格网关会 400/404。
+            headers: {
+              accept: "application/json",
+              "anthropic-version": ANTHROPIC_VERSION,
+              ...(target.apiKey ? { "x-api-key": target.apiKey, authorization: `Bearer ${target.apiKey}` } : {}),
+            },
             signal: controller.signal,
           });
           if (second.ok) {
             const raw = await readBounded(second, fallback);
-            return readModelListing(JSON.parse(raw) as unknown).slice(0, MAX_LISTED_MODELS);
+            return readModelListing(JSON.parse(raw) as unknown);
           }
         } catch {
           // 回落失败就按原始 404 报错，用户仍能手动填模型名。
@@ -388,9 +485,10 @@ export async function discoverModels(
     } catch (err) {
       throw new ModelDiscoveryError(`${url} 的回复不是 JSON`, { cause: err });
     }
-    // 列表条数封顶：4MB 的回复能塞进几万条模型，前端渲染不动。
-    return readModelListing(body).slice(0, MAX_LISTED_MODELS);
+    // 列表条数封顶在 readModelListing 内部完成，这里不再二次裁剪。
+    return readModelListing(body);
   } finally {
     clearTimeout(timer);
+    disposePins();
   }
 }

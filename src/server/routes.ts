@@ -114,6 +114,34 @@ import {
 } from "../shared/taxonomy.ts";
 
 /**
+ * 读一个 JSON 对象请求体。
+ *
+ * 这些接口的 body 是可选的（不传就用已保存的配置），但传了就必须是对象：
+ * JSON `null`、字符串、数组都是调用方写错了，回 400 比「当成空配置去真跑一次
+ * AI 请求」诚实，否则会悄悄消耗真实 token 或直接 500。
+ * @param c - Hono 上下文。
+ * @returns 解析出的对象；请求体不是对象时返回 `null`。
+ */
+async function readJsonObject(
+  c: { req: { text: () => Promise<string> } },
+  options: { allowEmpty?: boolean } = {},
+): Promise<Record<string, unknown> | null> {
+  const raw = await c.req.text().catch(() => "");
+  // 不带 body 的语义由路由自己定：有的接口「用已保存配置跑」是合法调用，
+  // 有的接口（探测）必须由调用方显式给出目标地址。
+  if (raw.trim() === "") return options.allowEmpty === false ? null : {};
+  let body: unknown;
+  try {
+    body = JSON.parse(raw) as unknown;
+  } catch {
+    return null;
+  }
+  // JSON null、字符串、数字、数组都是调用方写错了：回 400 比当成空配置去真跑一次 AI 请求诚实。
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return null;
+  return body as Record<string, unknown>;
+}
+
+/**
  * 校验数据源上的分类/形态兜底提示。
  * 以前这里是自由字符串，手写错一个字就会被静默忽略，主页与数据源口径逐渐漂移。
  */
@@ -1486,21 +1514,23 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.post("/api/ai/test", async (c) => {
-    const draft = (await c.req.json().catch(() => ({}))) as Partial<AiSettings>;
-    return c.json(await testAiConnection(draft));
+    // 不传 body 表示「用已保存的配置测一下」；传了却不是对象是调用方写错了。
+    const body = await readJsonObject(c);
+    if (body === null) return c.json({ error: "无效的请求体" }, 400);
+    return c.json(await testAiConnection(body as Partial<AiSettings>));
   });
 
   app.post("/api/ai/models", async (c) => {
-    const body = await c.req.json().catch(() => null);
-    // 非对象请求体是调用方写错了，明确 400，而不是当成空配置去外呼已保存的端点。
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return c.json({ error: "无效的请求体" }, 400);
-    }
+    // 探测必须由调用方显式给出目标地址：非对象乃至空 body 都回 400，
+    // 而不是当成空配置去外呼已保存的端点。
+    const body = await readJsonObject(c, { allowEmpty: false });
+    if (body === null) return c.json({ error: "无效的请求体" }, 400);
     return c.json(await listAvailableModels(body as Partial<AiSettings>));
   });
 
   app.post("/api/ai/backfill", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { limit?: number; mode?: string };
+    const body = await readJsonObject(c);
+    if (body === null) return c.json({ error: "无效的请求体" }, 400);
     const limit = Math.min(Math.max(Number(body.limit ?? 200), 1), 2000);
     const mode: BackfillMode =
       body.mode === "recent" || body.mode === "rejected" ? body.mode : "pending";
@@ -1508,7 +1538,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.post("/api/ai/reclassify", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { scope?: string };
+    const body = await readJsonObject(c);
+    if (body === null) return c.json({ error: "无效的请求体" }, 400);
     const scope = body.scope === "all" ? "all" : "other";
     return c.json(reclassifyStoredItems(scope));
   });
@@ -1541,7 +1572,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.post("/api/ai/dedup", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { limit?: number };
+    const body = await readJsonObject(c);
+    if (body === null) return c.json({ error: "无效的请求体" }, 400);
     const limit = Math.min(Math.max(Number(body.limit ?? 80), 10), 200);
     return c.json(await runAiDedupBackfill(limit));
   });

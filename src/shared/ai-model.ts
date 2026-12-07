@@ -114,7 +114,7 @@ export function normalizeModelProfile(raw: unknown): AiModelProfile {
   }
   if (Array.isArray(src.reasoningEfforts)) {
     const rows: AiReasoningEffort[] = [];
-    // 档位只有 7 个规范名，20 条足够；不设上限时 6 万条能让 getAiSettings 阻塞 9 秒以上。
+    // 档位只有 7 个规范名，20 条足够；不设上限时一条几万行的档案会整份进库、随每次读配置一起搬运。
     const seen = new Set<string>();
     for (const row of src.reasoningEfforts) {
       if (rows.length >= EFFORT_MAX_ROWS) break;

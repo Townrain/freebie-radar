@@ -2,7 +2,7 @@ import { config } from "../config.ts";
 import { normalizeAiProtocol, type AiProtocol } from "../../shared/ai-protocol.ts";
 import { normalizeModelProfile, type AiModelProfile } from "../../shared/ai-model.ts";
 import { requestAiText } from "./ai-client.ts";
-import { assertPublicEndpoint, discoverModels, ModelDiscoveryError, type DiscoveredModel } from "./model-catalog.ts";
+import { assertPublicEndpoint, discoverModels, pinnedFetch, ModelDiscoveryError, type DiscoveredModel } from "./model-catalog.ts";
 import { all, get, run } from "../db.ts";
 import type { RawItem } from "../collectors/types.ts";
 import { isNoiseTitle } from "./noise.ts";
@@ -356,6 +356,7 @@ type CallResult = { map: Map<number, AiVerdict>; ttfbMs: number };
 async function callOnce(
   payload: { index: number; title: string; summary: string }[],
   s: AiSettings,
+  fetchImpl?: typeof fetch,
 ): Promise<CallResult> {
   const timeoutMs = s.timeoutSec * 1000;
   const ac = new AbortController();
@@ -366,7 +367,7 @@ async function callOnce(
     const { content, ttfbMs: ttfb } = await requestAiText(
       { ...s, profile: s.profile, reasoningLevel: s.reasoningLevel },
       { system: buildSystemPrompt(s), user: JSON.stringify(payload) },
-      { signal: ac.signal },
+      { signal: ac.signal, fetchImpl },
     );
     console.log(`${tag} 完成 ${Date.now() - t0}ms（响应头 ${ttfb}ms）`);
     const jsonText = /\[[\s\S]*\]/.exec(content)?.[0];
@@ -430,7 +431,7 @@ function aiSummaryExcerpt(it: { summary?: string | null; content?: string | null
 export async function reviewItems(
   items: RawItem[],
   settings?: AiSettings,
-  hooks?: { onBatch?: (ev: ReviewBatchEvent) => void },
+  hooks?: { onBatch?: (ev: ReviewBatchEvent) => void; fetchImpl?: typeof fetch },
 ): Promise<Map<number, AiVerdict> | null> {
   const s = settings ?? getAiSettings();
   if (!aiReady(s) || !items.length) return null;
@@ -458,7 +459,7 @@ export async function reviewItems(
     let lastErr: string | undefined;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        const res = await callOnce(job.payload, s);
+        const res = await callOnce(job.payload, s, hooks?.fetchImpl);
         hooks?.onBatch?.({
           start: job.start,
           count: job.chunk.length,
@@ -520,8 +521,12 @@ export async function testAiConnection(draft?: Partial<AiSettings>): Promise<{
     return { ok: false, ms: 0, model: s.model, results: [], error: "请先填写 API 端点与模型名" };
   }
   // 连通测试同样会向调用方填的地址发真实请求，地址校验口径与探测保持一致。
+  // 校验通过后要用解析到的 IP 钉住 socket：只校验不钉住，两次解析之间的 DNS 变化
+  // （rebinding）就能把请求引到内网。
+  let pin: ReturnType<typeof pinnedFetch> | null = null;
   try {
-    await assertPublicEndpoint(s.baseUrl);
+    const { pinned } = await assertPublicEndpoint(s.baseUrl);
+    pin = pinnedFetch(pinned);
   } catch (err) {
     return {
       ok: false, ms: 0, model: s.model, results: [],
@@ -546,6 +551,7 @@ export async function testAiConnection(draft?: Partial<AiSettings>): Promise<{
   });
   try {
     const map = await reviewItems(samples, s, {
+      fetchImpl: pin.fetch,
       onBatch: (ev) => {
         let kept = 0;
         let rejected = 0;
@@ -610,6 +616,9 @@ export async function testAiConnection(draft?: Partial<AiSettings>): Promise<{
       results: [],
       error: msg,
     };
+  } finally {
+    // 连接池用完即销毁，Agent 留着会拖住进程退出。
+    pin?.dispose();
   }
 }
 

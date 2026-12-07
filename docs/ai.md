@@ -45,12 +45,13 @@
 | Chat Completions / Responses | `GET {baseUrl}/models` | `Authorization: Bearer` |
 | Anthropic Messages | `GET {baseUrl 去尾斜杠后补 /v1}/models` | `x-api-key` + `Authorization: Bearer` + `anthropic-version` |
 
-Anthropic 协议的列表接口若返回 404（DeepSeek 这类兼容层只在服务根暴露 `/models`），会自动回落到 `{服务根}/models` 再试一次，回落请求只带 `Authorization`。探测会一并读取端点自报的能力：`input_modalities` / `capabilities.image_input`（视觉）与 `effort.supported_levels`（思考档位），所以点选模型后这些字段通常不用再手填。
+Anthropic 协议的列表接口若返回 404（DeepSeek 这类兼容层只在服务根暴露 `/models`），会自动回落到 `{服务根}/models` 再试一次；回落地址同样先过一遍地址校验，请求头与主请求一致（`x-api-key` + `Authorization` + `anthropic-version`）。探测会一并读取端点自报的能力：`input_modalities` / `capabilities.image_input`（视觉）与 `effort.supported_levels`（思考档位），所以点选模型后这些字段通常不用再手填。列表条数封顶 500 条，且在读取循环里就停下，不会先把几万条展开再截断。
 
-**探测与连通测试**的三条安全口径（与 `webhook` 出站一致）：
+**探测、连通测试与审核请求**的安全口径（与 `webhook` 出站一致）：
 
 - **不跟随重定向**：跨域跳转会把 `x-api-key` 一起带到第三方，遇到 3xx 直接报错，让你填最终地址；
 - **默认禁止本机/内网/保留地址**：域名会解析一次再判，自建站需要打内网时设 `WEBHOOK_ALLOW_PRIVATE=1`；
+- **解析与连接用同一个 IP**：校验拿到的地址会钉进 socket 的 `lookup`，不做「校验时解析一次、连接时再解析一次」，因此 DNS rebinding 也绕不过去（与 `webhook` 的钉地址手法一致）；
 - **已保存的密钥只在主机相同时才带上**：换一个 `baseUrl` 做探测或连通测试，都不会把库里的 Key 连带发出去。
 
 档案字段与用途：
@@ -63,7 +64,7 @@ Anthropic 协议的列表接口若返回 404（DeepSeek 这类兼容层只在服
 | 思考强度 | 声明的档位逐个映射到各协议的线上写法 |
 | Anthropic 思考配置代际 | 只在 Anthropic 协议下出现，决定 `thinking` 发哪种形状 |
 
-思考档位留空时请求不带任何思考参数，由端点决定模型是否思考；所选档位若不在档案里，同样不发。`off` 在 Responses 上发 `reasoning: {effort: "none"}`，Chat Completions 没有通用的关闭写法因此不发。容量字段接受 `256K` / `1M` 这类十进制简写。
+不选档位（「按端点默认」）时请求不带任何思考参数，由端点决定模型是否思考；所选档位若不在档案里，同样不发。`off` 在 Responses 上发 `reasoning: {effort: "none"}`，Chat Completions 没有通用的关闭写法因此不发。容量字段接受 `256K` / `1M` 这类十进制简写。
 
 Anthropic 的 `thinking` 在不同代模型上要求不同，发错一代就是 400，所以档案里单独声明：
 

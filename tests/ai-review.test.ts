@@ -396,6 +396,53 @@ test("Chat 与 Responses 只在档案给了输出上限时才带 max_tokens/max_
   assert.equal(bodies.at(-1)!.body.max_output_tokens, 2048);
 });
 
+test("连通测试：拒绝本机/内网地址，且不会把已保存的密钥发出去", async (t) => {
+  const { getAiSettings, saveAiSettings, testAiConnection } = await import("../src/server/enrich/ai-settings.ts");
+  const saved = saveAiSettings({ baseUrl: "https://api.saved.invalid/v1", apiKey: "sk-saved-secret", model: "m" });
+  assert.equal(saved.apiKey, "sk-saved-secret");
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    calls.push(String(input));
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  });
+  // 表单里只改 baseUrl、密钥留空 -> 不能把库里的 key 发到新主机，也不该真的发出请求。
+  const blocked = await testAiConnection({ baseUrl: "http://127.0.0.1:9945", protocol: "anthropic", model: "m" });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error ?? "", /本机|内网|保留/);
+  assert.equal(calls.length, 0, "地址校验不通过时不该发出任何请求");
+  // 复原成文件级的基线配置：apiKey 传空串会回落到旧值，所以直接改库。
+  run("UPDATE settings SET value = ? WHERE key = 'ai'", JSON.stringify({ ...settings, apiKey: "" }));
+  saveAiSettings({ ...settings, profile: undefined, reasoningLevel: "" });
+  run("UPDATE settings SET value = ? WHERE key = 'ai'", JSON.stringify({ ...settings, apiKey: "" }));
+  assert.equal(getAiSettings().apiKey, "");
+});
+
+test("Responses 的 status 不是 completed 时判失败，不把半截结果当结论", async (t) => {
+  t.mock.method(globalThis, "fetch", async (_i: RequestInfo | URL, init?: RequestInit) => {
+    const payload = JSON.parse(String((JSON.parse(String(init?.body)) as { input: string }).input)) as PayloadItem[];
+    // 给出**完整合法**的结论：守卫若被删掉，这批会被采纳，断言才有判别力。
+    return new Response(JSON.stringify({
+      status: "incomplete",
+      output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(verdicts(payload)) }] }],
+    }), { headers: { "content-type": "application/json" } });
+  });
+  assert.equal(await reviewItems(items.slice(0, 2), { ...settings, protocol: "response" }), null, "incomplete 不能当结论");
+});
+
+test("Chat Completions 固定 temperature: 0", async (t) => {
+  const bodies: Record<string, unknown>[] = [];
+  t.mock.method(globalThis, "fetch", async (_i: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    bodies.push(body);
+    const payload = JSON.parse((body.messages as { content: string }[])[1]!.content) as PayloadItem[];
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(verdicts(payload)) } }] }), {
+      headers: { "content-type": "application/json" },
+    });
+  });
+  await reviewItems(items.slice(0, 2), settings);
+  assert.equal(bodies.at(-1)!.temperature, 0, "审核要求确定性输出");
+});
+
 test("pause_turn 与 tool_use 也判失败（未给出完整结论）", async (t) => {
   let stopReason = "";
   t.mock.method(globalThis, "fetch", async (_i: RequestInfo | URL, init?: RequestInit) => {

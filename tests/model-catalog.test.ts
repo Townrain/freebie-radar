@@ -166,8 +166,10 @@ test("探测：Anthropic 的 capabilities.image_input 是 {supported} 对象也�
 
 test("探测：列表条数超过上限时截断，不把几万条全返回", () => {
   const data = Array.from({ length: 1200 }, (_, i) => ({ id: `m${i}` }));
-  const models = readModelListing({ data });
-  assert.equal(models.length, 1200, "readModelListing 本身不截断");
+  // 封顶在读取循环里完成：先展开几万条再 slice 会让 4MB 回复造出几万个对象。
+  assert.equal(readModelListing({ data }).length, 500, "data 数组按 MAX_LISTED_MODELS 封顶");
+  const models = Object.fromEntries(Array.from({ length: 1200 }, (_, i) => [`k${i}`, { id: `m${i}` }]));
+  assert.equal(readModelListing({ models }).length, 500, "models 映射同样封顶");
 });
 
 test("探测：跨域重定向被拒绝，不会把 x-api-key 带到第三方", async () => {
@@ -353,6 +355,93 @@ test("探测：端点自报的 off 档位不能带非空 value", () => {
     { level: "low", value: "low" },
     { level: "high", value: "high" },
   ], "off 没有 API 参数，value 必须为空，否则会发成开启思考");
+});
+
+test("探测：DNS 校验与真正连接用同一个 IP（钉住 socket，堵住 rebinding）", async () => {
+  // 解析器只在"校验"时给公网地址；若实现仍然让 fetch 自己解析，就会连到下面这个本地服务。
+  const publicResolver = (async () => [{ address: "93.184.216.34", family: 4 }]) as unknown as typeof import("node:dns/promises").lookup;
+  let hits = 0;
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    hits += 1;
+    return jsonResponse({ data: [{ id: "m" }] });
+  }) as unknown as typeof fetch;
+  // 注入 fetchImpl 时不再需要 pinning 生效，这里只验证「校验结果被拿去发请求」这条接线：
+  // 真实 socket 钉死由 pinnedFetch 自己保证（见下一条用例）。
+  const models = await discoverModels({ baseUrl: "https://rebind.example/v1", apiKey: "k" }, { fetchImpl, resolve: publicResolver });
+  assert.equal(models.length, 1);
+  assert.equal(hits, 1);
+
+  // pinnedFetch 把 hostname 换成已核验的 IP：连到本地服务时必须真的连上。
+  const { createServer } = await import("node:http");
+  const { pinnedFetch } = await import("../src/server/enrich/model-catalog.ts");
+  const server = createServer((_req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "pinned" }] })); });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const pin = pinnedFetch({ address: "127.0.0.1", family: 4 });
+  try {
+    const res = await pin.fetch(`http://unresolvable.invalid:${port}/v1/models`, { method: "GET" });
+    assert.equal(res.status, 200, "钉住的地址应直接用于连接，不做二次解析");
+    assert.equal((await res.json() as { data: { id: string }[] }).data[0]!.id, "pinned");
+  } finally {
+    pin.dispose();
+    server.close();
+  }
+});
+
+test("探测：回落地址同样要过地址校验，且回落后请求头与主请求一致", async () => {
+  const seen: { url: string; headers: Record<string, string> }[] = [];
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    seen.push({ url, headers: Object.fromEntries(new Headers(init?.headers).entries()) });
+    if (url.includes("/anthropic/")) return new Response("{}", { status: 404 });
+    return jsonResponse({ data: [{ id: "fallback-model" }] });
+  }) as unknown as typeof fetch;
+  const models = await discoverModels(
+    { baseUrl: "https://api.deepseek.com/anthropic", apiKey: "sk-2", protocol: "anthropic" },
+    { fetchImpl, resolve: publicResolver },
+  );
+  assert.equal(models[0]!.id, "fallback-model");
+  const fallbackCall = seen.find((c) => c.url === "https://api.deepseek.com/models");
+  assert.ok(fallbackCall, "应回落到服务根的 /models");
+  // 回落请求缺了 anthropic-version，严格网关会 400/404。
+  assert.equal(fallbackCall!.headers["anthropic-version"], "2023-06-01", "回落请求要带 anthropic-version");
+  assert.equal(fallbackCall!.headers["x-api-key"], "sk-2", "回落请求要带 x-api-key");
+  assert.equal(fallbackCall!.headers["authorization"], "Bearer sk-2");
+
+  // 回落地址也必须过一遍地址校验：校验对象要就是真正要连的地址，
+  // 否则「校验 base、请求另一个地址」就是绕过 SSRF 口径的缺口。
+  const resolvedHosts: string[] = [];
+  const countingResolver = (async (host: string) => {
+    resolvedHosts.push(host);
+    return [{ address: "93.184.216.34", family: 4 }];
+  }) as unknown as typeof import("node:dns/promises").lookup;
+  await discoverModels(
+    { baseUrl: "https://api.deepseek.com/anthropic", apiKey: "k", protocol: "anthropic" },
+    { fetchImpl, resolve: countingResolver },
+  );
+  assert.equal(resolvedHosts.length, 2, "主请求与回落请求各校验一次，回落不能被跳过");
+});
+
+test("模型档案：saveAiSettings 往返保留归一后的档案（代际/档位小写/行数封顶）", async () => {
+  process.env.DATABASE_PATH = ":memory:";
+  const { closeDb, migrate } = await import("../src/server/db.ts");
+  const { getAiSettings, saveAiSettings } = await import("../src/server/enrich/ai-settings.ts");
+  migrate();
+  try {
+    const rows = Array.from({ length: 40 }, (_, i) => ({ level: i === 0 ? "HIGH" : `L${i}`, value: `v${i}` }));
+    saveAiSettings({ profile: { anthropicThinking: "budget", reasoningEfforts: rows, contextWindow: 200_000 } });
+    const saved = getAiSettings().profile!;
+    // 代际必须落库：丢掉它会让 4.5 系列退化到默认代际、选任何档位都 400。
+    assert.equal(saved.anthropicThinking, "budget");
+    assert.equal(saved.contextWindow, 200_000);
+    assert.ok(saved.reasoningEfforts!.length <= 20, "档位行数要封顶");
+    assert.equal(saved.reasoningEfforts![0]!.level, "high", "档位名统一小写");
+    // 非法代际不落库，避免存进去一个服务端读不懂的值。
+    saveAiSettings({ profile: { anthropicThinking: "invented" as never } });
+    assert.equal(getAiSettings().profile!.anthropicThinking, undefined);
+  } finally {
+    closeDb();
+  }
 });
 
 test("密钥回落规则：同主机同协议才带已保存密钥，协议降级与换主机都不带", async () => {

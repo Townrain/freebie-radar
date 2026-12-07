@@ -3,6 +3,37 @@
 
 ## 2026-12-07 · 未发布
 
+### 加固：AI 出站地址校验补上 DNS pinning，回落路径与请求体收口
+
+第二轮复审列为「非阻断」的几项，这一轮补完：
+
+- **探测与连通测试的 DNS rebinding 缺口**：原来 `validateTarget` 只解析一次就把域名
+  交给 `fetch`，第二次解析完全独立，控制一个「先回公网、后回 127.0.0.1」的域名即可穿过。
+  现在校验返回解析到的地址，并用 undici `Agent` 的 `lookup` 回调把 socket 钉在这个 IP 上
+  （与 `webhook.ts` 同一手法）。注意必须用包内 `undici` 的 `fetch`：与内置 fetch 混用会抛
+  `InvalidArgumentError: invalid onRequestStart method`
+- **404 回落的两个缺口**：回落地址改为 `new URL()` 改 `pathname` 派生（原先是字符串裁后缀，
+  存在「校验的是 A、请求的是 B」的结构性隐患），且回落前**重新过一遍地址校验**；
+  回落请求补齐 `anthropic-version` 与 `x-api-key`——原来只带 `authorization`，
+  严格的兼容网关会因此 400/404
+- **列表封顶下沉进读取循环**：原来是展开完再 `.slice(0, 500)`，4MB 的回复能先造出几万条
+  对象；现在读到 500 条就停（`data` 数组与 `models` 映射两条路径都是）
+- **AI 管理路由的请求体统一收口**：`/api/ai/test`、`/api/ai/backfill`、`/api/ai/reclassify`、
+  `/api/ai/dedup` 复用同一套判定。JSON `null`/字符串/数组一律 400，不再出现
+  「backfill 传 null 直接 500」或「test 传 `"abc"` 静默用库里配置真跑一次真实请求消耗 token」；
+  `/api/ai/models` 要求显式给出目标，空 body 也回 400
+
+测试：新增 7 条、改写 1 条（列表封顶原来只断言「不截断」，现在断言两条路径都封到 500）——
+pin 真的把连接钉到已核验 IP、回落地址重新校验且补齐 `anthropic-version`/`x-api-key`、
+档案 `saveAiSettings → getAiSettings` 往返保留代际与小写并封顶 20 行、连通测试拒绝内网
+且一个请求都不发、Responses `status=incomplete` 判失败、Chat 固定 `temperature: 0`。
+对新守卫做了 5 个变异验证（删 `validateTarget`、回落跳过校验、回落丢 `anthropic-version`、
+删封顶、`pinnedFetch` 忽略钉住地址）**全部变红**。
+
+另外修了测试在受限沙箱下的误报：`classification-evidence` 与 `security` 各有走
+`spawnSync` 子进程的端到端用例，沙箱禁止带管道的子进程时 `status` 是 `null`
+（`error.code = EPERM`），原来会把环境限制记成业务回归；现在显式 `skip` 并打印原因。
+
 ### 新增：Anthropic Messages 协议、模型档案与「获取可用模型」
 
 - 协议类型加第三档 `anthropic`（`POST {baseUrl}/messages`）：系统提示词走顶层 `system`，
@@ -56,7 +87,7 @@
 - **Anthropic 基础地址归一**：`endpointUrl` 与 `discoveryUrl` 共用 `anthropicApiRoot`，
   修掉「不带 /v1 时探测正常、审核请求 404」的内部矛盾
 - **Anthropic 视觉能力探测不到**：`capabilities.image_input` 是 `{supported}` 对象而非布尔，补上对象分支
-- 档案数值加上下界（防 1e21 与溢出）、档位行数封顶 20 行并改 Set 去重（6 万行会阻塞 `getAiSettings` 9 秒）、
+- 档案数值加上下界（防 1e21 与溢出）、档位行数封顶 20 行并改 Set 去重、
   档位名统一小写；探测列表封顶 500 条；请求体非对象时返回 400 而不是 500
 
 ## 2026-12-06 · v1.4.0
