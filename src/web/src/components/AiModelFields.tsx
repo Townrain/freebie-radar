@@ -341,12 +341,12 @@ export function ModelProfileFields({ profile, reasoningLevel, onReasoningLevel, 
 }
 
 /** 「获取可用模型」按钮；探测与展示由父组件持有，这里只管按钮态。 */
-export function FetchModelsButton({ busy, onClick }: { busy: boolean; onClick: () => void }) {
+export function FetchModelsButton({ busy, disabled, onClick }: { busy: boolean; disabled?: boolean; onClick: () => void }) {
   return (
     <button
       type="button"
       onClick={onClick}
-      disabled={busy}
+      disabled={busy || disabled}
       className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-ink-200 px-2 text-[11px] text-ink-700 hover:border-ink-300 disabled:opacity-60"
     >
       {busy ? <Loader2 size={11} className="animate-spin" /> : <Download size={11} />}

@@ -274,10 +274,10 @@ function allowPrivateTarget(): boolean {
  * 解析出一个可钉住的地址：校验与真正发请求必须用同一个 IP，否则两次解析之间的
  * DNS 记录一变，校验就白做了。字面量 IP 不需要解析。
  */
-async function pinOf(url: URL, resolver: typeof lookup, privateOk: boolean): Promise<ResolvedAddress> {
+async function pinOf(url: URL, resolver: typeof lookup, privateOk: boolean): Promise<ResolvedAddress[]> {
   const host = url.hostname.replace(/^\[|\]$/g, "");
   const family = isIP(host);
-  if (family) return { address: host, family };
+  if (family) return [{ address: host, family }];
   let found: ResolvedAddress[];
   try {
     found = (await resolver(host, { all: true, verbatim: true })) as ResolvedAddress[];
@@ -288,11 +288,13 @@ async function pinOf(url: URL, resolver: typeof lookup, privateOk: boolean): Pro
   if (!privateOk && found.some((a) => !isPublicAddress(a.address))) {
     throw new ModelDiscoveryError("端点不允许指向本机、内网或保留地址");
   }
-  return { address: found[0]!.address, family: found[0]!.family };
+  // 全部保留：只钉住第一条会让「A 记录有 IPv6 但服务只监听 IPv4」这类部署直接连不上，
+  // 而改前由 fetch 自己解析时是会自动回退的。
+  return found.map((a) => ({ address: a.address, family: a.family }));
 }
 
-/** 一次地址校验的结果：归一后的 URL + 已核验的解析地址（用于钉死 socket）。 */
-type ValidatedTarget = { url: URL; pinned: ResolvedAddress };
+/** 一次地址校验的结果：归一后的 URL + 已核验的全部解析地址（用于钉死 socket）。 */
+type ValidatedTarget = { url: URL; pinned: ResolvedAddress[] };
 
 /**
  * 造一个把连接钉在已核验 IP 上的 fetch。
@@ -304,14 +306,18 @@ type ValidatedTarget = { url: URL; pinned: ResolvedAddress };
  * @param pinned - 已核验的解析地址。
  * @returns 与该地址绑定的 fetch 实现。
  */
-export function pinnedFetch(pinned: ResolvedAddress): { fetch: typeof fetch; dispose: () => void } {
+export function pinnedFetch(pinned: ResolvedAddress | readonly ResolvedAddress[]): { fetch: typeof fetch; dispose: () => void } {
+  const list = Array.isArray(pinned) ? [...pinned] : [pinned as ResolvedAddress];
+  if (!list.length) throw new Error("pinnedFetch 需要至少一个已核验地址");
   const agent = new undici.Agent({
     connect: {
       lookup: (_hostname, options, callback) => {
+        // all:true 必须回全部地址：只回第一条会让「A 记录有 IPv6、服务只监听 IPv4」的
+        // 部署直接连不上（改前由 fetch 自己解析时是会自动回退的）。
         if (options.all) {
-          (callback as unknown as (err: null, addresses: ResolvedAddress[]) => void)(null, [pinned]);
+          (callback as unknown as (err: null, addresses: ResolvedAddress[]) => void)(null, list);
         } else {
-          (callback as unknown as (err: null, address: string, family: number) => void)(null, pinned.address, pinned.family);
+          (callback as unknown as (err: null, address: string, family: number) => void)(null, list[0]!.address, list[0]!.family);
         }
       },
     },
@@ -350,14 +356,20 @@ async function validateTarget(raw: string, resolver: typeof lookup): Promise<Val
   if (url.username || url.password) {
     throw new ModelDiscoveryError("端点地址不能带用户名或密码");
   }
-  if (allowPrivateTarget()) return { url, pinned: await pinOf(url, resolver, true) };
+  // `WEBHOOK_ALLOW_PRIVATE=1` 只放宽「保留/内网 IP」这一条，scheme 与凭据校验照旧；
+  // 与 webhook.ts 的放行口径一致（那边同样整体跳过 host 拦截）。
+  const allowPrivate = allowPrivateTarget();
   const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (allowPrivate) {
+    // 放行私网时也要解析出地址来钉住 socket —— 不解析就等于放弃 pinning。
+    return { url, pinned: await pinOf(url, resolver, true) };
+  }
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
     throw new ModelDiscoveryError("端点不允许指向本机或内网地址");
   }
   if (isIP(host)) {
     if (!isPublicAddress(host)) throw new ModelDiscoveryError("端点不允许指向本机、内网或保留地址");
-    return { url, pinned: { address: host, family: isIP(host) } };
+    return { url, pinned: [{ address: host, family: isIP(host) }] };
   }
   // 域名要解析一次：只在字面量上判 IP 挡不住指向 127.0.0.1 的域名。
   try {
@@ -366,7 +378,7 @@ async function validateTarget(raw: string, resolver: typeof lookup): Promise<Val
     if (found.some((a) => !isPublicAddress(a.address))) {
       throw new ModelDiscoveryError("端点不允许指向本机、内网或保留地址");
     }
-    return { url, pinned: { address: found[0]!.address, family: found[0]!.family } };
+    return { url, pinned: found.map((a) => ({ address: a.address, family: a.family })) };
   } catch (err) {
     if (err instanceof ModelDiscoveryError) throw err;
     throw new ModelDiscoveryError(`无法解析端点域名：${host}`, { cause: err });
@@ -377,11 +389,12 @@ async function validateTarget(raw: string, resolver: typeof lookup): Promise<Val
  * 校验一个出站请求目标地址。探测与连通测试共用：两处都允许调用方填任意
  * baseUrl，不校验就等于送出一个可打内网的原语。
  * @param raw - 调用方给的地址。
+ * @param resolver - 可注入的 DNS 解析器（测试用；生产用系统解析）。
  * @returns 归一后的 URL 与已核验的解析地址（调用方应把 socket 钉在这个 IP 上）。
  * @throws ModelDiscoveryError 当 scheme 非法、带凭据或指向本机/内网。
  */
-export async function assertPublicEndpoint(raw: string): Promise<ValidatedTarget> {
-  return validateTarget(raw, lookup);
+export async function assertPublicEndpoint(raw: string, resolver: typeof lookup = lookup): Promise<ValidatedTarget> {
+  return validateTarget(raw, resolver);
 }
 
 /**

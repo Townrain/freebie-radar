@@ -842,9 +842,19 @@ test("AI 管理路由：非对象请求体回 400，不静默当成空配置去�
       assert.match(((await res.json()) as { error: string }).error, /无效的请求体/);
     }
   }
-  // 不带 body 仍是合法调用（用已保存的配置），reclassify 是零 Token 的，不会真的发请求。
+  // 不带 body 的语义按路由区分：
+  // - 探测必须显式给出目标地址，空 body 也回 400（否则会拿库里已保存的端点去外呼）
+  const modelsNoBody = await app.request("/api/ai/models", { method: "POST" });
+  assert.equal(modelsNoBody.status, 400, "探测不允许空 body");
+  assert.match(((await modelsNoBody.json()) as { error: string }).error, /无效的请求体/);
+  // - 其余接口允许空 body（用已保存配置跑）。reclassify 是零 Token 的，不会真的发请求。
   const noBody = await app.request("/api/ai/reclassify", { method: "POST" });
   assert.equal(noBody.status, 200);
+  // test/backfill/dedup 空 body 会真的调 AI 或跑任务，这里只断言「不被 400 挡掉」，
+  // 用已保存配置为空来保证它立刻返回而不是外呼。
+  const testNoBody = await app.request("/api/ai/test", { method: "POST" });
+  assert.equal(testNoBody.status, 200, "连通测试允许空 body（用已保存配置）");
+  assert.equal(((await testNoBody.json()) as { ok: boolean }).ok, false);
 });
 
 test("细粒度分类扩展、分频道统计 /api/stats 与零Token重分类 /api/ai/reclassify", async () => {

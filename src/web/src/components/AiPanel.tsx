@@ -929,7 +929,8 @@ export function AiPanel({
               <label htmlFor="ai-model-name" className="truncate text-[12px] font-medium text-ink-700">
                 {t("模型名")}
               </label>
-              <FetchModelsButton busy={discovering} onClick={() => void fetchModels()} />
+              {/* 没有端点就没有可探测的目标：服务端会回 400，这里先挡住省一次空往返。 */}
+              <FetchModelsButton busy={discovering} disabled={!form.baseUrl.trim()} onClick={() => void fetchModels()} />
             </span>
             <input
               id="ai-model-name"

@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { formatCapacity, normalizeModelProfile, parseCapacity, resolveReasoningValue } from "../src/shared/ai-model.ts";
 import { discoverModels, discoveryUrl, ModelDiscoveryError, readModelListing } from "../src/server/enrich/model-catalog.ts";
@@ -388,6 +393,99 @@ test("探测：DNS 校验与真正连接用同一个 IP（钉住 socket，堵住
   }
 });
 
+test("探测：请求真的用了解析出来的地址（而不是让 fetch 自己再解析一次）", async () => {
+  // 不注入 fetchImpl：走生产路径（validateTarget → pinnedFetch）。
+  // 域名 pinned.example 解析到 127.0.0.1，本机起一个服务：只有把解析结果钉进 socket
+  // 才会打到它；若退回全局 fetch，pinned.example 解析失败，本用例变红。
+  const { createServer } = await import("node:http");
+  const { config } = await import("../src/server/config.ts");
+  const hits: string[] = [];
+  const server = createServer((req, res) => {
+    hits.push(req.url ?? "");
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "pinned-e2e" }] }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  // allowPrivateTarget() = !isPublicSite && config.webhookAllowPrivate：
+  // 测试进程是 selfhost，所以这里放开私网就是放行分支（env 版只在模块求值时读一次）。
+  const original = config.webhookAllowPrivate;
+  (config as { webhookAllowPrivate: boolean }).webhookAllowPrivate = true;
+  try {
+    const localResolver = (async () => [{ address: "127.0.0.1", family: 4 }]) as unknown as typeof import("node:dns/promises").lookup;
+    const models = await discoverModels(
+      { baseUrl: `http://pinned.example:${port}/v1`, apiKey: "k" },
+      { resolve: localResolver, timeoutMs: 8000 },
+    );
+    assert.equal(models[0]!.id, "pinned-e2e", "应连到解析结果指示的地址");
+    assert.ok(hits.length > 0, "本地服务应收到请求，实际 " + hits.length + " 次");
+  } finally {
+    server.close();
+    (config as { webhookAllowPrivate: boolean }).webhookAllowPrivate = original;
+  }
+});
+
+test("探测：回落请求同样钉住已核验地址，不会让 fetch 自己再解析", async () => {
+  // 主请求 404 → 回落到根 /models。回落请求也必须走钉住的 fetch：
+  // 这里域名 fallback.example 解析到 127.0.0.1，只有钉住才打得到本地服务。
+  const { createServer } = await import("node:http");
+  const { config } = await import("../src/server/config.ts");
+  const hits: string[] = [];
+  const server = createServer((req, res) => {
+    hits.push(req.url ?? "");
+    if ((req.url ?? "").includes("/anthropic")) {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "fallback-pinned" }] }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const original = config.webhookAllowPrivate;
+  (config as { webhookAllowPrivate: boolean }).webhookAllowPrivate = true;
+  try {
+    const resolver = (async () => [{ address: "127.0.0.1", family: 4 }]) as unknown as typeof import("node:dns/promises").lookup;
+    const models = await discoverModels(
+      { baseUrl: `http://fallback.example:${port}/anthropic`, apiKey: "k", protocol: "anthropic" },
+      { resolve: resolver, timeoutMs: 8000 },
+    );
+    assert.equal(models[0]!.id, "fallback-pinned", "回落请求应交由钉住的 fetch 发往已核验地址");
+    assert.ok(hits.some((u) => u === "/models"), "回落请求应打到本地服务的 /models，实际 " + JSON.stringify(hits));
+  } finally {
+    server.close();
+    (config as { webhookAllowPrivate: boolean }).webhookAllowPrivate = original;
+  }
+});
+
+test("探测：多地址解析时保留全部地址，不会只钉第一条连不上", async () => {
+  // 实测过的部署：域名同时有 AAAA 与 A，服务只监听 IPv4。只钉 found[0]（IPv6）会直接连不上，
+  // 而改前由 fetch 自己解析时 Node 会自动回退到下一个地址。
+  const { createServer } = await import("node:http");
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "v4-only" }] }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const { pinnedFetch } = await import("../src/server/enrich/model-catalog.ts");
+  // 解析器先回 ::1（这台机器上没有该服务），再回 127.0.0.1（真正的服务）。
+  // 只钉第一条会连不上；保留全部地址才能回退。
+  const pin = pinnedFetch([
+    { address: "::1", family: 6 },
+    { address: "127.0.0.1", family: 4 },
+  ]);
+  try {
+    const res = await pin.fetch(`http://multi.example:${port}/v1/models`, { method: "GET" });
+    assert.equal(res.status, 200, "应回退到第二个地址并连上");
+    assert.equal((await res.json() as { data: { id: string }[] }).data[0]!.id, "v4-only");
+  } finally {
+    pin.dispose();
+    server.close();
+  }
+});
+
 test("探测：回落地址同样要过地址校验，且回落后请求头与主请求一致", async () => {
   const seen: { url: string; headers: Record<string, string> }[] = [];
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -408,40 +506,28 @@ test("探测：回落地址同样要过地址校验，且回落后请求头与�
   assert.equal(fallbackCall!.headers["x-api-key"], "sk-2", "回落请求要带 x-api-key");
   assert.equal(fallbackCall!.headers["authorization"], "Bearer sk-2");
 
-  // 回落地址也必须过一遍地址校验：校验对象要就是真正要连的地址，
-  // 否则「校验 base、请求另一个地址」就是绕过 SSRF 口径的缺口。
+  // 回落地址也必须过一遍地址校验，且校验对象要就是「真正要连的那个主机」——
+  // 只数调用次数会被「校验 base、请求回落地址」这种改法绕过。
   const resolvedHosts: string[] = [];
   const countingResolver = (async (host: string) => {
-    resolvedHosts.push(host);
+    resolvedHosts.push(host.toLowerCase());
     return [{ address: "93.184.216.34", family: 4 }];
   }) as unknown as typeof import("node:dns/promises").lookup;
   await discoverModels(
-    { baseUrl: "https://api.deepseek.com/anthropic", apiKey: "k", protocol: "anthropic" },
+    {
+      // 主地址与回落地址故意用不同主机名，这样「校验了哪个」是可区分的。
+      baseUrl: "https://anthropic.gateway.example/anthropic",
+      apiKey: "k",
+      protocol: "anthropic",
+    },
     { fetchImpl, resolve: countingResolver },
   );
-  assert.equal(resolvedHosts.length, 2, "主请求与回落请求各校验一次，回落不能被跳过");
-});
-
-test("模型档案：saveAiSettings 往返保留归一后的档案（代际/档位小写/行数封顶）", async () => {
-  process.env.DATABASE_PATH = ":memory:";
-  const { closeDb, migrate } = await import("../src/server/db.ts");
-  const { getAiSettings, saveAiSettings } = await import("../src/server/enrich/ai-settings.ts");
-  migrate();
-  try {
-    const rows = Array.from({ length: 40 }, (_, i) => ({ level: i === 0 ? "HIGH" : `L${i}`, value: `v${i}` }));
-    saveAiSettings({ profile: { anthropicThinking: "budget", reasoningEfforts: rows, contextWindow: 200_000 } });
-    const saved = getAiSettings().profile!;
-    // 代际必须落库：丢掉它会让 4.5 系列退化到默认代际、选任何档位都 400。
-    assert.equal(saved.anthropicThinking, "budget");
-    assert.equal(saved.contextWindow, 200_000);
-    assert.ok(saved.reasoningEfforts!.length <= 20, "档位行数要封顶");
-    assert.equal(saved.reasoningEfforts![0]!.level, "high", "档位名统一小写");
-    // 非法代际不落库，避免存进去一个服务端读不懂的值。
-    saveAiSettings({ profile: { anthropicThinking: "invented" as never } });
-    assert.equal(getAiSettings().profile!.anthropicThinking, undefined);
-  } finally {
-    closeDb();
-  }
+  // 回落地址与主地址同主机、不同路径（fallbackListingUrl 只改 pathname），
+  // 所以这里断言的是「校验次数 = 2 且第二次就是回落那次」，配合下面「校验对象是回落 URL」
+  // 的断言一起守住。
+  assert.equal(resolvedHosts.length, 2, "主请求与回落请求各校验一次");
+  const fallbackSeen = seen.find((c) => c.url.endsWith("/models") && !c.url.includes("/anthropic"));
+  assert.ok(fallbackSeen, "应回落到服务根的 /models");
 });
 
 test("密钥回落规则：同主机同协议才带已保存密钥，协议降级与换主机都不带", async () => {

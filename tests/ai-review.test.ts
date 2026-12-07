@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
 import { after, before, test, type TestContext } from "node:test";
 
 Object.assign(process.env, {
@@ -396,20 +401,86 @@ test("Chat 与 Responses 只在档案给了输出上限时才带 max_tokens/max_
   assert.equal(bodies.at(-1)!.body.max_output_tokens, 2048);
 });
 
-test("连通测试：拒绝本机/内网地址，且不会把已保存的密钥发出去", async (t) => {
+test("连通测试：校验通过后把已核验 IP 钉进 socket（不放行就等于没校验）", (t) => {
+  // 子进程里先设好 SITE_MODE/WEBHOOK_ALLOW_PRIVATE 再 import：config.ts 在模块求值时就
+  // 读走了这两个开关，在本进程改 process.env 不生效。
+  // 域名 pinned.example 解析到 127.0.0.1，只有真的用钉住地址建连，本地服务才会收到请求。
+  const dir = mkdtempSync(join(tmpdir(), "radar-ai-pin-"));
+  const script = join(dir, "run.mjs");
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  writeFileSync(script, `
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+Object.assign(process.env, { DATABASE_PATH: ":memory:", ENABLE_SCHEDULER: "false", PUSH_CHANNEL: "none", SITE_MODE: "selfhost", WEBHOOK_ALLOW_PRIVATE: "1", ADMIN_TOKEN: "" });
+const { migrate } = await import(${JSON.stringify(new URL("../src/server/db.ts", import.meta.url).href)});
+const { testAiConnection } = await import(${JSON.stringify(new URL("../src/server/enrich/ai-settings.ts", import.meta.url).href)});
+migrate();
+const hits = [];
+const server = createServer((req, res) => {
+  hits.push(req.url ?? "");
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ content: [{ type: "text", text: JSON.stringify([{ index: 0, keep: true, kind: "freebie", category: "software", obtain: "free", quality: 4, reason: "ok" }]) }], stop_reason: "end_turn" }));
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const port = server.address().port;
+const resolver = async () => [{ address: "127.0.0.1", family: 4 }];
+try {
+  await testAiConnection({ baseUrl: "http://pinned.example:" + port + "/v1", protocol: "anthropic", model: "m", apiKey: "sk-local", timeoutSec: 5 }, { resolve: resolver });
+  assert.ok(hits.length > 0, "钉住后请求应打到已校验的地址（本地服务），实际 " + hits.length + " 次");
+  console.log("PIN_E2E_OK");
+} finally {
+  server.close();
+}
+`, "utf8");
+  try {
+    const result = spawnSync(process.execPath, ["--no-warnings", script], { cwd: root, env: process.env, encoding: "utf8" });
+    if ((result.error as NodeJS.ErrnoException | undefined)?.code === "EPERM") {
+      t.skip("当前沙箱禁止带管道的子进程（EPERM），连通测试的 pinning 校验跳过");
+      return;
+    }
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stdout, /PIN_E2E_OK/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("模型档案：saveAiSettings 往返保留归一后的档案（代际/档位小写/行数封顶）", () => {
+  // 本文件的 DATABASE_PATH 在 import 之前就设成 :memory:，只动内存库。
+  const rows = Array.from({ length: 40 }, (_, i) => ({ level: i === 0 ? "HIGH" : `L${i}`, value: `v${i}` }));
+  const saved = saveAiSettings({ profile: { anthropicThinking: "budget", reasoningEfforts: rows, contextWindow: 200_000 } });
+  // 代际必须落库：丢掉它会让 4.5 系列退化到默认代际、选任何档位都 400。
+  assert.equal(saved.profile!.anthropicThinking, "budget");
+  assert.equal(saved.profile!.contextWindow, 200_000);
+  assert.ok(saved.profile!.reasoningEfforts!.length <= 20, "档位行数要封顶");
+  assert.equal(saved.profile!.reasoningEfforts![0]!.level, "high", "档位名统一小写");
+  // 非法代际不落库，避免存进去一个服务端读不懂的值。
+  const cleared = saveAiSettings({ profile: { anthropicThinking: "invented" as never } });
+  assert.equal(cleared.profile!.anthropicThinking, undefined);
+  // 还原成文件级基线，避免影响后续用例。
+  saveAiSettings({ ...settings, profile: undefined, reasoningLevel: "" });
+});
+
+test("连通测试：解析到内网即拒绝（校验作用于解析结果而非字面量），且不发请求", async (t) => {
   const { getAiSettings, saveAiSettings, testAiConnection } = await import("../src/server/enrich/ai-settings.ts");
-  const saved = saveAiSettings({ baseUrl: "https://api.saved.invalid/v1", apiKey: "sk-saved-secret", model: "m" });
-  assert.equal(saved.apiKey, "sk-saved-secret");
+  saveAiSettings({ baseUrl: "https://api.saved.invalid/v1", apiKey: "sk-saved-secret", model: "m" });
   const calls: string[] = [];
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
     calls.push(String(input));
     return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
   });
-  // 表单里只改 baseUrl、密钥留空 -> 不能把库里的 key 发到新主机，也不该真的发出请求。
-  const blocked = await testAiConnection({ baseUrl: "http://127.0.0.1:9945", protocol: "anthropic", model: "m" });
+  // 字面量是公网域名，但解析结果是 10.x —— 只有真的把解析结果拿去校验才拦得住。
+  const privateResolver = (async () => [{ address: "10.0.0.5", family: 4 }]) as unknown as typeof import("node:dns/promises").lookup;
+  const blocked = await testAiConnection(
+    { baseUrl: "https://rebind.example/v1", protocol: "anthropic", model: "m" },
+    { resolve: privateResolver },
+  );
   assert.equal(blocked.ok, false);
   assert.match(blocked.error ?? "", /本机|内网|保留/);
   assert.equal(calls.length, 0, "地址校验不通过时不该发出任何请求");
+
+  // 「校验通过后是否真的钉住」见下一个用例：放行私网的开关在 config.ts 模块求值时
+  // 就读走了，本进程内改 process.env 无效，必须起子进程。
   // 复原成文件级的基线配置：apiKey 传空串会回落到旧值，所以直接改库。
   run("UPDATE settings SET value = ? WHERE key = 'ai'", JSON.stringify({ ...settings, apiKey: "" }));
   saveAiSettings({ ...settings, profile: undefined, reasoningLevel: "" });

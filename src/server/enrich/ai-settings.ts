@@ -2,6 +2,7 @@ import { config } from "../config.ts";
 import { normalizeAiProtocol, type AiProtocol } from "../../shared/ai-protocol.ts";
 import { normalizeModelProfile, type AiModelProfile } from "../../shared/ai-model.ts";
 import { requestAiText } from "./ai-client.ts";
+import { lookup } from "node:dns/promises";
 import { assertPublicEndpoint, discoverModels, pinnedFetch, ModelDiscoveryError, type DiscoveredModel } from "./model-catalog.ts";
 import { all, get, run } from "../db.ts";
 import type { RawItem } from "../collectors/types.ts";
@@ -503,7 +504,10 @@ export async function reviewItems(
 }
 
 /** 连通性测试：支持传入表单草稿直接测试（无需先保存），返回完整判定维度与耗时。 */
-export async function testAiConnection(draft?: Partial<AiSettings>): Promise<{
+export async function testAiConnection(
+  draft?: Partial<AiSettings>,
+  options: { resolve?: typeof lookup } = {},
+): Promise<{
   ok: boolean;
   ms: number;
   model: string;
@@ -525,7 +529,7 @@ export async function testAiConnection(draft?: Partial<AiSettings>): Promise<{
   // （rebinding）就能把请求引到内网。
   let pin: ReturnType<typeof pinnedFetch> | null = null;
   try {
-    const { pinned } = await assertPublicEndpoint(s.baseUrl);
+    const { pinned } = await assertPublicEndpoint(s.baseUrl, options.resolve);
     pin = pinnedFetch(pinned);
   } catch (err) {
     return {

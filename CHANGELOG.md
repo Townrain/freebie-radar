@@ -23,12 +23,23 @@
   「backfill 传 null 直接 500」或「test 传 `"abc"` 静默用库里配置真跑一次真实请求消耗 token」；
   `/api/ai/models` 要求显式给出目标，空 body 也回 400
 
-测试：新增 7 条、改写 1 条（列表封顶原来只断言「不截断」，现在断言两条路径都封到 500）——
-pin 真的把连接钉到已核验 IP、回落地址重新校验且补齐 `anthropic-version`/`x-api-key`、
-档案 `saveAiSettings → getAiSettings` 往返保留代际与小写并封顶 20 行、连通测试拒绝内网
-且一个请求都不发、Responses `status=incomplete` 判失败、Chat 固定 `temperature: 0`。
-对新守卫做了 5 个变异验证（删 `validateTarget`、回落跳过校验、回落丢 `anthropic-version`、
-删封顶、`pinnedFetch` 忽略钉住地址）**全部变红**。
+测试：新增 8 条、改写 2 条（列表封顶原来只断言「不截断」，与实际相反，现在断言两条路径
+都封到 500；回落断言从「resolver 被调用两次」改成有判别力的写法）——pin 真的把连接钉到
+已核验 IP（探测与回落两条路径各一条，不注入 `fetchImpl`，靠「本地服务收到请求」判定）、
+多地址解析保留全部地址不会只钉第一条、档案往返保留代际与小写并封顶 20 行、
+连通测试拒绝内网且一个请求都不发、Responses `status=incomplete` 判失败、
+Chat 固定 `temperature: 0`。变异验证 8 处（删 `validateTarget`、探测不钉住、
+回落不钉住、回落跳过校验、回落丢 `anthropic-version`、删封顶、`models` 允许空 body、
+`pinnedFetch` 只钉第一条）**全部变红**。
+
+**测试隔离修正**：`tests/model-catalog.test.ts` 里那条档案往返用例原本在 import 之后才设
+`DATABASE_PATH=:memory:`，而 `config.ts` 在模块求值时已读走路径，实际写的是真实
+`data/radar.db`（跑一次就把 `settings.ai` 的 `profile` 清空）。已挪到 `tests/ai-review.test.ts`
+（该文件在 import 前就设好 `:memory:`）。
+
+**已知边界（如实记录）**：审核与语义去重请求用的是**已保存**的 baseUrl，走全局 `fetch`，
+没有走这套地址校验与 pinning。它是管理员显式配置的出站目标（与 `webhook` 同级），
+本轮未改；如果以后要把它也纳入，需同时处理「自建站内网端点」这个合法用法。
 
 另外修了测试在受限沙箱下的误报：`classification-evidence` 与 `security` 各有走
 `spawnSync` 子进程的端到端用例，沙箱禁止带管道的子进程时 `status` 是 `null`
