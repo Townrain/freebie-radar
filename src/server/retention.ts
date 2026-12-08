@@ -7,7 +7,10 @@ import { all, get, run } from "./db.ts";
  * 原则：
  *  - 收藏的永不删
  *  - AI 判定是福利的多留一段时间
- *  - 手动关闭（ignored）的尽快清掉
+ *  - **用户手动关闭**（ignored 且写过 ignored_at）的走**软删**：从所有可见面消失但行还在，
+ *    可以恢复（审查 R3-P1-1：匿名者在自建站本来就能把条目改成 ignored，物理删除等于
+ *    任何人都有一个不可逆的删除按钮）
+ *  - AI 判定关闭（ignored 且 ignored_at 为空）的仍然硬删：那是机器判噪，不是用户痕迹
  *  - 推送日志、日报只留最近一段
  */
 export type RetentionSettings = {
@@ -15,7 +18,7 @@ export type RetentionSettings = {
   itemDays: number;
   /** AI 判定是福利的条目保留天数（通常比普通条目长） */
   keptDays: number;
-  /** 手动关闭（ignored）的保留天数 */
+  /** 手动关闭（ignored）的保留天数：超过后**软删**（deleted_at），行留在库里可恢复 */
   ignoredDays: number;
   /** 推送日志保留天数 */
   pushLogDays: number;
@@ -120,17 +123,38 @@ function deleteSliced(table: string, where: string, params: (string | number)[])
   return removed;
 }
 
-type CleanupPlan = { label: string; sql: string; params: (string | number)[]; slice?: boolean };
+/**
+ * 清理计划的两种形态：
+ *  - 默认（DELETE）：物理删除，dryRun 用 `SELECT COUNT(*) … FROM (SELECT 1 FROM …)` 统计；
+ *  - soft（UPDATE … SET deleted_at = ?）：软删，dryRun 要单独统计（见 runCleanup）。
+ */
+type CleanupPlan = {
+  label: string;
+  sql: string;
+  params: (string | number)[];
+  slice?: boolean;
+  /** true = 软删（UPDATE … SET deleted_at），dryRun 用 countSql 单独统计 */
+  soft?: boolean;
+  /** 预演统计用的 SELECT COUNT(*)：必须与 sql 的 WHERE 逐字一致，不靠正则改写 SQL（那样迟早对不上） */
+  countSql?: string;
+};
 
 /** 清理计划只此一份，runCleanup 与 cleanupTables 共用，避免清单视图漂移。 */
 function buildCleanupPlans(cfg: RetentionSettings, iso: (days: number) => string): CleanupPlan[] {
   // slice：天天涨的表按 rowid 分片删（见 deleteSliced），其它表一条 DELETE 就够
   return [
     {
+      // deleted_at IS NULL：软删的行**不出现在任何按时间清理的计划里**。
+      // 这是软删的核心语义 —— 行必须活到「用户点恢复」的那一刻，否则软删毫无意义。
       label: "过期非福利条目",
+      // status != 'ignored'：关闭态（无论用户关的还是 AI 判的）一律交给下面两条 ignored 计划处理。
+      // 不排除的话，老库的 itemDays=60 会先把这个条目物理删掉，ignoredDays 的软删根本没机会执行——
+      // 「软删可恢复」在「比 itemDays 还老」的条目上直接失效（审查 R3-P1-1 的实现陷阱）。
       sql: `DELETE FROM items
             WHERE starred = 0 AND NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.item_id = items.id AND uis.starred = 1)
               AND COALESCE(ai_keep, 0) != 1
+              AND status != 'ignored'
+              AND deleted_at IS NULL
               AND COALESCE(published_at, first_seen_at) < ?`,
       params: [iso(cfg.itemDays)],
     },
@@ -139,12 +163,39 @@ function buildCleanupPlans(cfg: RetentionSettings, iso: (days: number) => string
       sql: `DELETE FROM items
             WHERE starred = 0 AND NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.item_id = items.id AND uis.starred = 1)
               AND COALESCE(ai_keep, 0) = 1
+              AND status != 'ignored'
+              AND deleted_at IS NULL
               AND COALESCE(published_at, first_seen_at) < ?`,
       params: [iso(cfg.keptDays)],
     },
     {
-      label: "手动关闭的条目",
-      sql: `DELETE FROM items WHERE starred = 0 AND NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.item_id = items.id AND uis.starred = 1) AND status = 'ignored' AND COALESCE(published_at, first_seen_at) < ?`,
+      // 用户亲手关闭的：**软删**而不是 DELETE（审查 R3-P1-1）。
+      // 判据用 ignored_at 非空区分「用户关的」与「AI 判噪的」——与 personalize.ts 完全一致。
+      // UPDATE 而不是 DELETE，所以 dryRun 的统计写法也要跟着换（见 runCleanup 的 soft 分支）。
+      label: "手动关闭的条目（软删）",
+      sql: `UPDATE items SET deleted_at = ?
+            WHERE starred = 0 AND NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.item_id = items.id AND uis.starred = 1)
+              AND status = 'ignored' AND ignored_at IS NOT NULL
+              AND deleted_at IS NULL
+              AND COALESCE(published_at, first_seen_at) < ?`,
+      params: [iso(0), iso(cfg.ignoredDays)],
+      soft: true,
+      // 预演：只统计会被软删的行（第一个 ? 是 deleted_at 的赋值，不参与 WHERE）
+      countSql: `SELECT COUNT(*) AS n FROM items
+            WHERE starred = 0 AND NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.item_id = items.id AND uis.starred = 1)
+              AND status = 'ignored' AND ignored_at IS NOT NULL
+              AND deleted_at IS NULL
+              AND COALESCE(published_at, first_seen_at) < ?`,
+    },
+    {
+      // AI 判定关闭的（没写 ignored_at）：机器判噪、不是用户痕迹，仍然硬删。
+      // 留着的唯一代价是它们会一直在「已关闭」视图里，而它们的恢复路径是管理员重新判定，
+      // 不是让用户点「恢复」——所以不需要可逆。
+      label: "AI 判定关闭的条目",
+      sql: `DELETE FROM items
+            WHERE starred = 0 AND NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.item_id = items.id AND uis.starred = 1)
+              AND status = 'ignored' AND ignored_at IS NULL
+              AND COALESCE(published_at, first_seen_at) < ?`,
       params: [iso(cfg.ignoredDays)],
     },
     {
@@ -190,8 +241,10 @@ function buildCleanupPlans(cfg: RetentionSettings, iso: (days: number) => string
 /** 清理计划覆盖的表名（自检与测试用：从 SQL 里解析，不另存一份清单）。 */
 export function cleanupTables(cfg: RetentionSettings = getRetention()): string[] {
   const iso = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+  // 软删（UPDATE items SET deleted_at）也覆盖 items，正则要一并认，
+  // 否则「清理计划覆盖的表」会漏掉这条，自检与面板都会少一块（审查 R3-P1-1 的配套）。
   return buildCleanupPlans(cfg, iso)
-    .map((p) => /^DELETE FROM (\w+)/.exec(p.sql)?.[1] ?? "")
+    .map((p) => /^(?:DELETE FROM|UPDATE) (\w+)/.exec(p.sql)?.[1] ?? "")
     .filter((t) => t.length > 0);
 }
 
@@ -205,11 +258,17 @@ export function runCleanup(s?: RetentionSettings, dryRun = false): CleanupReport
 
   for (const p of plans) {
     if (dryRun) {
-      const n = get<{ n: number }>(
-        "SELECT COUNT(*) AS n FROM (" + p.sql.replace(/^DELETE FROM/, "SELECT 1 FROM") + ")",
-        ...p.params,
-      );
+      // 统计口径：DELETE 用「子查询里有多少行」，软删用「UPDATE 会命中多少行」。
+      // 两者都必须与真正执行时的 WHERE 完全一致，否则预演会骗人。
+      const n = p.soft
+        ? get<{ n: number }>(p.countSql!, ...p.params.slice(1)) // 第一个参数是 SET 的值，不参与 WHERE
+        : get<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM (" + p.sql.replace(/^DELETE FROM/, "SELECT 1 FROM") + ")",
+            ...p.params,
+          );
       deleted[p.label] = n?.n ?? 0;
+    } else if (p.soft) {
+      deleted[p.label] = Number(run(p.sql, ...p.params).changes);
     } else if (p.slice) {
       // DELETE FROM <表> WHERE <条件> → 拆成表名 + 条件，按 rowid 分片删
       const match = /^DELETE FROM (\w+) WHERE (.+)$/s.exec(p.sql);
@@ -220,7 +279,9 @@ export function runCleanup(s?: RetentionSettings, dryRun = false): CleanupReport
     }
   }
 
-  const remaining = get<{ n: number }>("SELECT COUNT(*) AS n FROM items")?.n ?? 0;
+  // remaining 用「未软删」的条数：面板上「在库」应当与用户可见面一致，
+  // 软删行仍占磁盘但不是内容，混进去会让清理效果看起来为零（审查 R3-P1-1 的配套）。
+  const remaining = get<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE deleted_at IS NULL")?.n ?? 0;
   return { deleted, remaining, at: new Date().toISOString() };
 }
 
@@ -234,13 +295,29 @@ export function dbSizeMb(path: string): number {
   }
 }
 
-export function itemCounts(): { total: number; active: number; ignored: number; starred: number } {
-  const r = get<{ total: number; active: number; ignored: number; starred: number }>(
-    `SELECT COUNT(*) AS total,
-            SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) AS active,
-            SUM(CASE WHEN status='ignored' THEN 1 ELSE 0 END) AS ignored,
-            SUM(CASE WHEN starred=1 THEN 1 ELSE 0 END) AS starred
+export function itemCounts(): {
+  total: number;
+  active: number;
+  ignored: number;
+  starred: number;
+  /** 已被 retention 软删（deleted_at 非空）的条数：面板上单独显示，提示「可恢复但不可见」 */
+  softDeleted: number;
+} {
+  // 口径：total/active/ignored 只算**未软删**的行（软删的从用户可见面消失了，
+  // 混进「在库 N 条」会让面板与实际内容对不上）；软删量单独报。
+  const r = get<{ total: number; active: number; ignored: number; starred: number; softDeleted: number }>(
+    `SELECT SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END) AS total,
+            SUM(CASE WHEN status='active' AND deleted_at IS NULL THEN 1 ELSE 0 END) AS active,
+            SUM(CASE WHEN status='ignored' AND deleted_at IS NULL THEN 1 ELSE 0 END) AS ignored,
+            SUM(CASE WHEN starred=1 AND deleted_at IS NULL THEN 1 ELSE 0 END) AS starred,
+            SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END) AS softDeleted
      FROM items`,
   );
-  return { total: r?.total ?? 0, active: r?.active ?? 0, ignored: r?.ignored ?? 0, starred: r?.starred ?? 0 };
+  return {
+    total: r?.total ?? 0,
+    active: r?.active ?? 0,
+    ignored: r?.ignored ?? 0,
+    starred: r?.starred ?? 0,
+    softDeleted: r?.softDeleted ?? 0,
+  };
 }

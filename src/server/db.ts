@@ -8,10 +8,40 @@ let dbGeneration = 0;
 
 const SCHEMA_VERSION = 1;
 
-/** 迁移既可以是 SQL 脚本，也可以是带守卫的函数（SQLite 没有 ADD COLUMN IF NOT EXISTS）。 */
+/**
+ * 迁移体：SQL 脚本，或带守卫的函数（SQLite 没有 ADD COLUMN IF NOT EXISTS）。
+ * 字符串脚本按历史口径逐条执行（见 applySqlMigration），函数迁移会被 migrate() 包进事务，
+ * 所以函数迁移体里**不要**写 BEGIN / COMMIT / ROLLBACK，也不要指望在迁移体里改
+ * `PRAGMA foreign_keys`（事务里它是空操作）——需要这两样的迁移必须声明成自管迁移。
+ */
 type Migration = string | ((conn: DatabaseSync) => void);
 
-const MIGRATIONS: Migration[] = [
+/**
+ * 自管事务的迁移：migrate() 不给它套外层事务，迁移体自己负责 BEGIN / COMMIT / ROLLBACK。
+ * 唯一需要它的是 users 重建：`PRAGMA foreign_keys = OFF` 只能在事务外执行。
+ */
+type SelfManagedMigration = { selfManaged: true; run: (conn: DatabaseSync) => void };
+
+const selfManaged = (run: (conn: DatabaseSync) => void): SelfManagedMigration => ({ selfManaged: true, run });
+
+/**
+ * 「纯守卫型」迁移：迁移体自己用 PRAGMA table_info 判断列是否已存在，追加的 DDL 全是幂等的
+ * （CREATE INDEX IF NOT EXISTS / DROP INDEX IF EXISTS），没有数据写入。
+ * 只有这类迁移允许把 duplicate column 当成「另一个进程已经做完同一段」继续推进版本号；
+ * 含数据写入的迁移一律抛出（见 applyMigration）。
+ */
+type GuardedMigration = { guarded: true; run: (conn: DatabaseSync) => void };
+
+const guarded = (run: (conn: DatabaseSync) => void): GuardedMigration => ({ guarded: true, run });
+
+/** MIGRATIONS 的元素：普通迁移体、纯守卫型迁移，或自管事务迁移。 */
+type MigrationEntry = Migration | GuardedMigration | SelfManagedMigration;
+
+function isSelfManaged(migration: MigrationEntry): migration is SelfManagedMigration {
+  return typeof migration === "object" && "selfManaged" in migration;
+}
+
+const MIGRATIONS: MigrationEntry[] = [
   /* v1 */ `
   CREATE TABLE IF NOT EXISTS sources (
     id           TEXT PRIMARY KEY,
@@ -340,10 +370,15 @@ const MIGRATIONS: Migration[] = [
      AND title NOT LIKE '%通报%' AND title NOT LIKE '%签署%' AND title NOT LIKE '%白皮书%'
      AND title NOT LIKE '%备忘录%';
   `,
-  /* v28：公开站多用户 —— 登录用户、会话、个人状态/规则/推送，以及邀请码与运营配置 */
+  /* v28：公开站多用户 —— 登录用户、会话、个人状态/规则/推送，以及邀请码与运营配置。
+     users.id 的 "CHECK (id > 0)" 不是装饰：personalize.ts 用 0 当「自建站哨兵 userId」，
+     真实用户 id 必须**物理上**取不到 0，否则哨兵会和某个真实用户撞键（审查 P2-d）。
+     AUTOINCREMENT 本来也不自增 0（从 1 起），但显式 INSERT ... id = 0
+     （测试夹具、导入工具）照样写得进去，所以约束要落在 DDL 上而不是靠约定。
+     注意：改这段 DDL 只影响**新库**；既有库要等 users 重建（v41/v44）才会带上这条约束。 */
   `
   CREATE TABLE IF NOT EXISTS users (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    id             INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id > 0),
     linuxdo_id     INTEGER NOT NULL UNIQUE,
     username       TEXT NOT NULL,
     name           TEXT,
@@ -646,75 +681,62 @@ const MIGRATIONS: Migration[] = [
   /* v40：点赞（个人信号，不参与全局排序）。
      SQLite 没有 ADD COLUMN IF NOT EXISTS，而测试会回拨 user_version 重跑迁移，
      直接 ALTER 第二次会撞 duplicate column；这里用函数守卫先查 PRAGMA table_info。 */
-  (conn) => {
-    const columns = conn.prepare("PRAGMA table_info(user_item_states)").all() as { name: string }[];
-    if (!columns.some((column) => column.name === "liked")) {
-      conn.exec("ALTER TABLE user_item_states ADD COLUMN liked INTEGER NOT NULL DEFAULT 0");
-    }
-    conn.exec("CREATE INDEX IF NOT EXISTS idx_uis_user_liked ON user_item_states(user_id, liked)");
-  },
-  /* v41：账号密码登录 —— 重建 users 表。
-     `linuxdo_id INTEGER NOT NULL UNIQUE` 挡住了本地账号（没有 OAuth id），SQLite 又不能用
-     ALTER 去掉 NOT NULL / 追加 UNIQUE，所以走「新建表 → 复制 → drop → rename」。
-     必须处理外键：sessions / user_item_states / invite_redemptions / user_push_* 都
-     REFERENCES users(id)，DROP 父表在 foreign_keys=ON 时会失败或把子表连带删掉。
-     因此先关 foreign_keys（PRAGMA 在事务里无效，migrate() 本身不开事务），复制时**保留 id**
-     （外键只认 id，重新分配等于把所有关联打断），rename 后 foreign_key_check 确认无悬空引用。
-     守卫查 password_hash 列：测试会回拨 user_version 重跑，重建只能发生一次。 */
-  (conn) => {
-    const columns = conn.prepare("PRAGMA table_info(users)").all() as { name: string }[];
-    if (columns.some((column) => column.name === "password_hash")) {
-      // 守卫分支也要补齐两条部分唯一索引：迁移可能只跑到一半（老库刚加完列），
-      // 索引不在这里补，就只能等下一次重建表。
-      conn.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_local_username ON users(LOWER(username)) WHERE linuxdo_id IS NULL");
-      conn.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_password_username ON users(LOWER(username)) WHERE password_hash IS NOT NULL");
-      return;
-    }
-    conn.exec("PRAGMA foreign_keys = OFF");
-    try {
-      conn.exec("BEGIN IMMEDIATE");
-      conn.exec(`
-        CREATE TABLE users_v41 (
-          id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-          linuxdo_id          INTEGER UNIQUE,
-          username            TEXT NOT NULL,
-          name                TEXT,
-          avatar_url          TEXT,
-          trust_level         INTEGER NOT NULL DEFAULT 0,
-          disabled            INTEGER NOT NULL DEFAULT 0,
-          rss_token           TEXT NOT NULL UNIQUE,
-          invited_by_id       INTEGER,
-          created_at          TEXT NOT NULL,
-          last_login_at       TEXT NOT NULL,
-          password_hash       TEXT,
-          password_updated_at TEXT
-        );
-        INSERT INTO users_v41 (id, linuxdo_id, username, name, avatar_url, trust_level, disabled, rss_token, invited_by_id, created_at, last_login_at)
-          SELECT id, linuxdo_id, username, name, avatar_url, trust_level, disabled, rss_token, invited_by_id, created_at, last_login_at
-            FROM users;
-        DROP TABLE users;
-        ALTER TABLE users_v41 RENAME TO users;
-        -- 本地账号（没有 OAuth id）之间用户名唯一
-        CREATE UNIQUE INDEX idx_users_local_username ON users(LOWER(username)) WHERE linuxdo_id IS NULL;
-        -- 能密码登录的账号之间用户名唯一：OAuth 账号后补密码后也进这个集合，
-        -- 与「先设密码者占用该用户名」的语义一致（同名时后设者 409，见 auth.ts）
-        CREATE UNIQUE INDEX idx_users_password_username ON users(LOWER(username)) WHERE password_hash IS NOT NULL;
-      `);
-      const dangling = conn.prepare("PRAGMA foreign_key_check").all();
-      if (dangling.length) throw new Error(`users 重建后出现 ${dangling.length} 条悬空外键引用`);
-      conn.exec("COMMIT");
-    } catch (err) {
-      try {
-        conn.exec("ROLLBACK");
-      } catch {
-        /* 事务可能已经提交或不处于事务中 */
-      }
-      throw err;
-    } finally {
-      conn.exec("PRAGMA foreign_keys = ON");
-    }
-  },
+  guarded(repairUserItemStatesLikedColumn),
+  /* v41：账号密码登录 —— 重建 users 表（实现见 rebuildUsersTable()，v44 复用同一段逻辑）。
+     这段必须在事务外关 foreign_keys、自己管事务，所以是「自管迁移」：
+     migrate() 不会给它套外层事务（否则 PRAGMA foreign_keys = OFF 会变成空操作）。 */
+  selfManaged(userTableRebuildMigration),
+  /* v42：自建模式（selfhost）没有登录用户，个人状态落在 items 全局列。
+     v40 只给 user_item_states 加了 liked，自建模式因此点不了赞；
+     这里补 items.liked，让两种站点形态的个性化信号一致。
+     迁移体是 repairItemsLikedColumn()，与 v44 的补列逻辑共用同一份实现。
+     不加索引：没有任何查询按 liked 过滤，items 又是采集期高频写入的表，
+     索引只会在每次写入时维护 B-Tree。等「我的点赞」列表真做了再加。 */
+  guarded(repairItemsLikedColumn),
+  /* v43：items 上的行为时间戳。
+     items 只有一行一状态，读/收藏/点赞/关闭各写在同一条记录上，
+     没有 per-action 时间就只能拿 first_seen_at 当行为时间——昨天点的赞会被
+     「条目 40 天前入库」衰减到 0.4 倍，信号被系统性压低。
+     ignored_at 同时给「关闭」提供负反馈的真实时间（此前只能靠 read_at 近似）。
+     迁移体是 repairItemsBehaviorColumns()，与 v44 共用同一份实现。 */
+  guarded((conn) => repairItemsBehaviorColumns(conn)),
+  /* v44：结构修复迁移 —— 「版本号已推进、修复体却没跑」的库都在这里收口。
+     历史上它只重建 users，于是留下两个洞（第二轮审查 P0-新-1 / P1-新-1 / P1-新-2）：
+       1. 只认 users，items 缺列时什么都不做；而自检在循环之后才跑、版本号已经推到 44，
+          下一次启动循环一次都不进 —— 缺列 → 抛错 → 永久 crash loop。
+       2. 362d12c 的 v41 已经重建过 users（13 列、**没有** CHECK），REQUIRED_COLUMNS 全满足，
+          于是 v44 直接 return，CHECK (id > 0) 永远不会落地（本仓库 dev DB 就是这个形态）。
+     现在它按结构逐项补齐，不信任版本号：
+       - users 缺列，或 DDL 里没有 CHECK (id > 0) → 重放 rebuildUsersTable()（幂等）；
+       - items 缺 liked / liked_at / starred_at / ignored_at → PRAGMA 守卫逐列补。
+     补齐后 migrate() 的结构自检必然通过，所以「uv 已是 44 但缺列」的库第一次启动就自愈。 */
+  selfManaged(structureRepairMigration),
+  /* v45：v44 的救援 —— 上一版 v44 只重建 users，留下两类**已经**停在 uv=44 的存量库：
+       1. 循环一次都不进、items 缺 starred_at/ignored_at（审查 P0-新-1 的 half-v43 库升级后就是它）；
+       2. 13 列 users（含 password_hash）但没有 CHECK (id > 0)，v44 旧判据看到「不缺列」直接 return
+          （审查 P1-新-1；本仓库 data/radar.db 实测就是这个形态）。
+     这两类库永远拿不到 v44 的重跑机会，所以在 44→45 这一跳上原样再执行一遍同一份幂等修复体。
+     修复体刻意与 v44 共用实现：单点逻辑，改一处两边都生效；重复执行安全（结构完整时只补索引）。 */
+  selfManaged(structureRepairMigration),
+  /* v46：items.deleted_at —— 「用户亲手关闭」的条目由 retention 做**软删**而不是物理删除。
+     为什么（审查 R3-P1-1）：ignoredDays（默认 14 天）此前是一条 DELETE，而匿名者在自建站上
+     本来就能把条目改成 ignored（/api/self 的个人通道）——等于任何人都能触发一次不可逆的物理删除。
+     改成软删后：条目从用户可见面消失（列表 / 详情 / 统计都不再出现），但行还在库里，
+     收藏关系、审计线索、标题都保留，管理入口 restore 即可原样恢复。
+     AI 判定关闭（status='ignored' 且 ignored_at IS NULL）的条目**仍然硬删**：
+     那是机器判噪、不是用户痕迹，留着只会污染库；它们的恢复路径是 admin 重新判定，不是软删。
+     注意：软删的行不会被后续任何保留策略再删（见 retention.ts 的 plan 顺序与 deleted_at 条件），
+     要真正清掉只能人工介入——这是「可逆」换来的空间代价，刻意为之。 */
+  guarded(repairItemsSoftDeleteColumn),
 ];
+
+/**
+ * 迁移链的段数 = 最新 user_version。
+ *
+ * 导出给测试用：回拨 user_version 再重放的老库用例需要断言「跑完停在最新一版」，
+ * 硬编码数字会在每次追加迁移时失效（而硬编码成「回拨值 + 1」又测不出整链真的跑完）。
+ */
+export const MIGRATION_VERSION = MIGRATIONS.length;
 
 export function dbPath(): string {
   const p = config.databasePath;
@@ -727,11 +749,20 @@ export function getDb(): DatabaseSync {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   db = new DatabaseSync(path);
   dbGeneration += 1;
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec("PRAGMA foreign_keys = ON;");
+  // busy_timeout 必须**先于**任何会抢写锁的 PRAGMA。journal_mode = WAL 切换本身要短暂拿写锁，
+  // 双进程同时首启时后到者以前会直接撞 "database is locked"（审查实测 17 组 stagger 里 4 次失败，
+  // 抛出栈指向本函数而不是迁移循环）——超时设晚了等于没设。
   // 调度器与手动 CLI 是两个进程共用一个 SQLite 文件，写锁竞争时多等一会儿，
   // 避免出现 "database is locked"（跑一次全量采集要几秒）。
   db.exec("PRAGMA busy_timeout = 20000;");
+  // WAL 是**持久属性**：第一个进程切过去之后其他进程读到的就是 wal，这里失败（并发切库、
+  // 文件系统不支持 WAL）不影响正确性，降级继续跑比启动失败好。所以不吞其它错误但要容错。
+  try {
+    db.exec("PRAGMA journal_mode = WAL;");
+  } catch (err) {
+    console.warn(`[db] journal_mode 切换到 WAL 失败，本次以默认日志模式运行：${err instanceof Error ? err.message : String(err)}`);
+  }
+  db.exec("PRAGMA foreign_keys = ON;");
   // 限制 SQLite 内存占用，适配 ≤512MB 低配 VPS
   db.exec("PRAGMA cache_size = -8000;");
   db.exec("PRAGMA mmap_size = 0;");
@@ -748,15 +779,437 @@ export function getDb(): DatabaseSync {
   return db;
 }
 
+/**
+ * 关键列的结构自检清单：migrate() 结束时逐项断言，缺任何一列都说明有迁移没真正跑完。
+ *
+ * 清单必须覆盖**每一条迁移新增的关键列**，不只是被 v44/v45 修复的那几列（审查 R3-P3-2）：
+ * 自检漏掉的列，一旦出现「版本号到了、列没到」的半完成状态，就没有任何机制发现它 ——
+ * 这正是 P0-新-1 的形态，只是换了几列而已。
+ * 反过来，列在清单里而修复体能补（items/users 的那几项由 structureRepairMigration 处理），
+ * 才叫「自愈」；清单之外的历史迁移（v1..v39）的列不在 self-heal 范围内，只做断言用。
+ */
+const REQUIRED_COLUMNS: { table: string; column: string }[] = [
+  { table: "users", column: "password_hash" },
+  { table: "users", column: "password_updated_at" },
+  // v40：u 侧点赞（user_item_states 由 v28 建表，liked 是 v40 补的）
+  { table: "user_item_states", column: "liked" },
+  // v42/v43：自建站个人状态与行为时间戳
+  { table: "items", column: "liked" },
+  { table: "items", column: "liked_at" },
+  { table: "items", column: "starred_at" },
+  { table: "items", column: "ignored_at" },
+  { table: "items", column: "deleted_at" },
+];
+
+function tableColumns(conn: DatabaseSync, table: string): string[] {
+  return (conn.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[]).map((column) => column.name);
+}
+
+function tableExists(conn: DatabaseSync, table: string): boolean {
+  return Boolean(conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table));
+}
+
+/** 结构自检：返回缺失的「表.列」清单，空数组表示结构完整。 */
+function missingRequiredColumns(conn: DatabaseSync): string[] {
+  return REQUIRED_COLUMNS.filter(({ table, column }) => !tableColumns(conn, table).includes(column)).map(
+    ({ table, column }) => `${table}.${column}`,
+  );
+}
+
+/**
+ * 重建 users 表（v41 的实现，v44 复用）。
+ *
+ * `linuxdo_id INTEGER NOT NULL UNIQUE` 挡住了本地账号（没有 OAuth id），SQLite 又不能用
+ * ALTER 去掉 NOT NULL / 追加 UNIQUE，所以走「新建表 → 复制 → drop → rename」。
+ * 必须处理外键：sessions / user_item_states / invite_redemptions / user_push_* 都
+ * REFERENCES users(id)，DROP 父表在 foreign_keys=ON 时会失败或把子表连带删掉。
+ * 因此先关 foreign_keys（PRAGMA 在事务里无效，只能在事务外关），复制时**保留 id**
+ * （外键只认 id，重新分配等于把所有关联打断），rename 后 foreign_key_check 确认无悬空引用。
+ *
+ * 幂等：结构已经完整（13 列 + CHECK (id > 0)）时只补两条部分唯一索引、不重建表
+ * （测试会回拨 user_version 重跑迁移，v44 也会对正常库执行一次）。判据是
+ * needsUsersRebuild()：只缺 CHECK 的老库（362d12c 的 v41 产物）也必须重建一次，
+ * 否则约束永远不落地（审查 P1-新-1）。
+ */
+function rebuildUsersTable(conn: DatabaseSync): void {
+  if (!needsUsersRebuild(conn)) {
+    // 守卫分支也要补齐两条部分唯一索引：迁移可能只跑到一半（老库刚加完列），
+    // 索引不在这里补，就只能等下一次重建表。
+    conn.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_local_username ON users(LOWER(username)) WHERE linuxdo_id IS NULL");
+    conn.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_password_username ON users(LOWER(username)) WHERE password_hash IS NOT NULL");
+    return;
+  }
+  // 复制列清单取决于老表有哪些密码列：只缺 CHECK 的 13 列老库两列都有，v41 之前的 11 列老库两列都没有，
+  // 还可能出现「半补」形态（只有 password_hash）。有就原样搬过去（否则重建一次等于静默重置所有人的密码），
+  // 没有的列用 NULL 顶上 —— 两列分别判断，不能共用一个布尔（否则 SELECT 会引用不存在的列直接报错）。
+  const oldUserColumns = tableColumns(conn, "users");
+  const passwordSelect = `${oldUserColumns.includes("password_hash") ? "password_hash" : "NULL"}, ${
+    oldUserColumns.includes("password_updated_at") ? "password_updated_at" : "NULL"
+  }`;
+  conn.exec("PRAGMA foreign_keys = OFF");
+  try {
+    conn.exec("BEGIN IMMEDIATE");
+    conn.exec(`
+      CREATE TABLE users_v41 (
+        -- CHECK (id > 0) 与 v28 的建表 DDL 必须一致（personalize.ts 的哨兵 0 靠它保证不可达）；
+        -- 老库只有经过这次重建才会带上它，见 v28 注释与审查 P2-d。
+        id                  INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id > 0),
+        linuxdo_id          INTEGER UNIQUE,
+        username            TEXT NOT NULL,
+        name                TEXT,
+        avatar_url          TEXT,
+        trust_level         INTEGER NOT NULL DEFAULT 0,
+        disabled            INTEGER NOT NULL DEFAULT 0,
+        rss_token           TEXT NOT NULL UNIQUE,
+        invited_by_id       INTEGER,
+        created_at          TEXT NOT NULL,
+        last_login_at       TEXT NOT NULL,
+        password_hash       TEXT,
+        password_updated_at TEXT
+      );
+      INSERT INTO users_v41 (id, linuxdo_id, username, name, avatar_url, trust_level, disabled, rss_token, invited_by_id, created_at, last_login_at, password_hash, password_updated_at)
+        SELECT id, linuxdo_id, username, name, avatar_url, trust_level, disabled, rss_token, invited_by_id, created_at, last_login_at,
+               ${passwordSelect}
+          FROM users;
+      DROP TABLE users;
+      ALTER TABLE users_v41 RENAME TO users;
+      -- 本地账号（没有 OAuth id）之间用户名唯一
+      CREATE UNIQUE INDEX idx_users_local_username ON users(LOWER(username)) WHERE linuxdo_id IS NULL;
+      -- 能密码登录的账号之间用户名唯一：OAuth 账号后补密码后也进这个集合，
+      -- 与「先设密码者占用该用户名」的语义一致（同名时后设者 409，见 auth.ts）
+      CREATE UNIQUE INDEX idx_users_password_username ON users(LOWER(username)) WHERE password_hash IS NOT NULL;
+    `);
+    const dangling = conn.prepare("PRAGMA foreign_key_check").all();
+    if (dangling.length) throw new Error(`users 重建后出现 ${dangling.length} 条悬空外键引用`);
+    conn.exec("COMMIT");
+  } catch (err) {
+    try {
+      conn.exec("ROLLBACK");
+    } catch {
+      /* 事务可能已经提交或不处于事务中 */
+    }
+    throw err;
+  } finally {
+    conn.exec("PRAGMA foreign_keys = ON");
+  }
+}
+
+/** v41 的迁移体（重建 users，自管事务）。 */
+function userTableRebuildMigration(conn: DatabaseSync): void {
+  rebuildUsersTable(conn);
+}
+
+/* ------------------------------------------------------------------ *
+ * items 的补列逻辑：v42 / v43 / v44 共用
+ * ------------------------------------------------------------------ */
+
+/** items.deleted_at —— 软删标记（v46；v44/v45 的结构修复也走这里，保证清单里的列一定能补上）。 */
+function repairItemsSoftDeleteColumn(conn: DatabaseSync): void {
+  if (!tableColumns(conn, "items").includes("deleted_at")) {
+    conn.exec("ALTER TABLE items ADD COLUMN deleted_at TEXT");
+  }
+  conn.exec("CREATE INDEX IF NOT EXISTS idx_items_deleted ON items(deleted_at) WHERE deleted_at IS NOT NULL");
+}
+
+/** items.liked —— 自建站点赞信号（v42；v44 补列时也走这里）。 */
+function repairItemsLikedColumn(conn: DatabaseSync): void {
+  if (!tableColumns(conn, "items").includes("liked")) {
+    conn.exec("ALTER TABLE items ADD COLUMN liked INTEGER NOT NULL DEFAULT 0");
+  }
+}
+
+/**
+ * user_item_states.liked —— 公开站点赞信号（v40；v44 补列时也走这里）。
+ *
+ * 与 items.liked 同属 REQUIRED_COLUMNS，所以修复体必须也在 v44/v45 里跑一遍：
+ * 只把列写进自检清单、不写修复体，等于把「能自愈」变成「必然 crash loop」——
+ * uv 已经越过 v40 的库拿不到 v40 的重跑机会（审查 R3-P3-2）。
+ */
+function repairUserItemStatesLikedColumn(conn: DatabaseSync): void {
+  const columns = tableColumns(conn, "user_item_states");
+  if (columns.length && !columns.includes("liked")) {
+    conn.exec("ALTER TABLE user_item_states ADD COLUMN liked INTEGER NOT NULL DEFAULT 0");
+  }
+  conn.exec("CREATE INDEX IF NOT EXISTS idx_uis_user_liked ON user_item_states(user_id, liked)");
+}
+
+/**
+ * items 的行为时间戳 liked_at / starred_at / ignored_at（v43；v44 补列时也走这里）。
+ * 三列名字互不相同、判定互不依赖，所以快照取一次就够；后续若要加「依赖前一次 add 结果」
+ * 的逻辑，必须重新查表。缺哪列补哪列，已存在的列原样不动（重放安全）。
+ * 顺带删掉旧分支遗留的 idx_items_liked（没有任何查询按 liked 过滤）。
+ */
+function repairItemsBehaviorColumns(conn: DatabaseSync): void {
+  const columns = tableColumns(conn, "items");
+  for (const name of ["liked_at", "starred_at", "ignored_at"]) {
+    if (!columns.includes(name)) conn.exec(`ALTER TABLE items ADD COLUMN ${name} TEXT`);
+  }
+  conn.exec("DROP INDEX IF EXISTS idx_items_liked");
+}
+
+/** users 的 DDL 里是否有 CHECK (id > 0)（personalize.ts 的哨兵 0 靠它保证不可达）。 */
+function usersHasIdCheck(conn: DatabaseSync): boolean {
+  const row = conn
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+    .get() as { sql?: string | null } | undefined;
+  return /CHECK\s*\(\s*(\w+\.)?\"?id\"?\s*>\s*0\s*\)/i.test(row?.sql ?? "");
+}
+
+/**
+ * users 是否需要重建：缺任一必需列，或**DDL 里没有 CHECK (id > 0)**。
+ *
+ * 后半条是审查 P1-新-1 的核心：362d12c 的 v41 已经把 users 重建成 13 列（含 password_hash）
+ * 却没有 CHECK，只看「缺不缺列」的话这种库永远判「不用修」，CHECK 就永远不落地，
+ * personalize.ts 的哨兵 userId=0 也就没有物理保证。本仓库 data/radar.db 实测就是这个形态。
+ * 判据用 sqlite_master.sql 的正则，因为 PRAGMA table_info 看不到表级约束。
+ */
+function needsUsersRebuild(conn: DatabaseSync): boolean {
+  const usersColumns = tableColumns(conn, "users");
+  if (!usersColumns.includes("password_hash")) return true;
+  if (!usersColumns.includes("password_updated_at")) return true;
+  return !usersHasIdCheck(conn);
+}
+
+/** v44 的迁移体：结构完好时什么都不做，否则按缺失清单逐项补齐。 */
+function structureRepairMigration(conn: DatabaseSync): void {
+  // 表都没建全（例如 v28 没跑完的半成品库）时什么都不做，把判断留给 migrate() 末尾的结构自检，
+  // 让它报出干净的「缺哪张表/哪一列」，而不是在这里撞 "no such table: users"。
+  if (!tableExists(conn, "users") || !tableExists(conn, "items")) return;
+  // users：缺列**或**缺 CHECK 都要重建（判据见 needsUsersRebuild）。
+  // rebuild 幂等：结构已完整时只补两条部分唯一索引，重复执行安全。
+  if (needsUsersRebuild(conn)) rebuildUsersTable(conn);
+  // user_item_states：liked 同样是 REQUIRED_COLUMNS 的一项，uv 越过 v40 的库只能从这里补。
+  repairUserItemStatesLikedColumn(conn);
+  // items：REQUIRED_COLUMNS 里的 4 项，缺哪个补哪个（两个迁移体各自带 PRAGMA 守卫，重放安全）。
+  repairItemsLikedColumn(conn);
+  repairItemsBehaviorColumns(conn);
+  repairItemsSoftDeleteColumn(conn);
+}
+
+/**
+ * 执行一段迁移体（普通迁移已在事务里；守卫型迁移的吞错粒度见下）。
+ *
+ * 容错只留给**纯守卫型**迁移（v40/v42/v43）：它们的迁移体是
+ * 「ALTER …（先查过 PRAGMA table_info）」+「CREATE INDEX IF NOT EXISTS / DROP INDEX IF EXISTS」，
+ * 撞到 duplicate column 时剩下的语句全是幂等 DDL，跳过它们不会留下半成品。
+ *
+ * 注意这个 catch 现在是**兜底**，不是并发的主要防线：每段迁移都包在 BEGIN IMMEDIATE 里，
+ * 写锁 + 事务内重读 PRAGMA 之后，两个进程同时首启读到旧快照、后到者撞 duplicate column
+ * 的窗口已经不存在（审查实测 17 组双进程 stagger 都没触发）。保留它是为了兜住
+ * 「守卫与实际结构不一致」这类意外，**不要**据此放宽别的迁移的容错——
+ * 历史上正是「吞掉 duplicate column 继续推进版本号」把半成品迁移永久固化（审查 P0-1）。
+ *
+ * 含数据写入的迁移（v1..v39 这类字符串脚本）**绝不吞错**：整段回滚并抛出。
+ */
+function applyMigration(conn: DatabaseSync, migration: Migration | GuardedMigration): void {
+  if (typeof migration === "string") {
+    conn.exec(migration);
+    return;
+  }
+  if (typeof migration === "function") {
+    migration(conn);
+    return;
+  }
+  try {
+    migration.run(conn);
+  } catch (err) {
+    if (!/duplicate column name/i.test(err instanceof Error ? err.message : String(err))) throw err;
+  }
+}
+
+/**
+ * 执行一段字符串迁移（v1..v39），调用方负责事务与 user_version 推进。
+ *
+ * 快路径：整段 `conn.exec(sql)`。SQLite 执行多语句脚本时中途任何一条失败都会整段回滚。
+ *
+ * 修复路径（前提与限制，别当成通用回放器）：
+ * - **触发条件**：整段撞 duplicate column。说明这个库是**旧版本留下的半完成状态**
+ *   （历史实现 autocommit 逐条执行：第一条 ALTER 已落库、后面全部跳过、版本号却照样推进），
+ *   或者测试把 user_version 回拨后重放。
+ * - **边界**：这里会先 ROLLBACK 掉**调用方刚开的事务**再自己 BEGIN IMMEDIATE / COMMIT，
+ *   即「修复路径自己接管事务」。因此调用方必须整段包事务、且之后不能再往里写东西——
+ *   migrate() 就是这么用的（它只看这段是否顺利返回，成功后再推进 user_version）。
+ * - **跳过判据只认语句开头的 ALTER ... ADD COLUMN**：
+ *   正则 `/^ALTER\s+TABLE\s+...` 要求 ALTER 是语句的第一个 token。当前 39 个迁移里的
+ *   ADD COLUMN 全都写在语句开头（块注释后置的 SQL 只有 2 处 INSERT），所以正确；
+ *   但若将来写成 `/* 注释 *\/ ALTER TABLE ... ADD COLUMN` 或带 schema 前缀（`main.items`），
+ *   这里就跳过不了 → 重放时撞 duplicate column → 整段回滚抛错（不会静默错，但会起不来）。
+ * - **只跳过 ADD COLUMN**：数据写入型语句真撞错依旧整段回滚并抛出，绝不把半成品当已完成。
+ *
+ * 导出说明：生产代码只在本文件内调用它；导出是为了让 tests/migration-safety.test.ts 能直接
+ * 构造「ADD COLUMN + 触发器」的半完成状态钉住重放路径（审查 P1-新-4 —— 修复路径此前零覆盖，
+ * 变异体关掉触发器切分时整套迁移测试仍全绿）。
+ */
+export function applySqlMigration(conn: DatabaseSync, sql: string): void {
+  try {
+    conn.exec(sql);
+    return;
+  } catch (err) {
+    if (!isDuplicateColumnError(err)) throw err;
+  }
+  // 回滚这次失败的整段（连同调用方刚开的事务），再按语句重放：已应用过的 ADD COLUMN 跳过，
+  // 剩下没做的一律补上。SQLite 对少数错误会自行回滚事务，所以 ROLLBACK 失败不是问题。
+  try {
+    conn.exec("ROLLBACK");
+  } catch {
+    /* 事务可能已被 SQLite 自动回滚 */
+  }
+  conn.exec("BEGIN IMMEDIATE");
+  for (const statement of splitSqlStatements(sql)) {
+    const addColumn = /^ALTER\s+TABLE\s+("?)(\w+)\1\s+ADD\s+COLUMN\s+("?)(\w+)\3/i.exec(statement);
+    if (addColumn) {
+      const [, , table, , column] = addColumn;
+      if (tableColumns(conn, table!).includes(column!)) continue; // 这一条历史上已经执行过
+    }
+    conn.exec(statement);
+  }
+}
+
+function isDuplicateColumnError(err: unknown): boolean {
+  return /duplicate column name/i.test(err instanceof Error ? err.message : String(err));
+}
+
+/**
+ * 把多语句脚本切成单条语句（只给修复路径用，见 applySqlMigration）。
+ *
+ * 只支持 SQLite 迁移脚本的**常见子集**，不是完整的 SQLite 词法器：
+ * - 支持：字符串/标识符引号里的分号（'…' / "…" / `…` / [bracket]）、行注释（-- …）、
+ *   以及 CREATE TRIGGER … BEGIN … END 触发器体里的分号（靠「语句以 CREATE TRIGGER 开头
+ *   且当前缓冲区不以 END 结尾」判断，遇到 END 后的那个分号才切）。
+ * - **不支持**（当前 39 个字符串迁移里均未出现，属于已知边界）：
+ *   1. 块注释（slash-star … star-slash）内含分号：这类脚本会被切成 3 段而不是 2 段；
+ *   2. 触发器体内带 CASE … END：END 会被误判成触发器结束，`BEGIN … CASE WHEN 1 THEN 2 END;` 提前切断；
+ *   3. 触发器体内任何以 END 结尾的中间语句都会被同样误判（不只 CASE）。
+ *   真要写这类迁移，请改写成不含分号块注释、触发器内不用 CASE 的形式，或先升级这个函数
+ *   （例如数 BEGIN/END 深度）。
+ *
+ * 导出说明：与 applySqlMigration 同因 —— 生产代码只在本文件内调用，导出给 migration 测试
+ * 直接断言切分结果（审查 P1-新-4：CREATE TRIGGER 分支此前零覆盖）。
+ */
+export function splitSqlStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let current = "";
+  let quote: string | null = null;
+  for (let i = 0; i < sql.length; i += 1) {
+    const char = sql[i]!;
+    if (quote) {
+      current += char;
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "'" || char === '"' || char === "\`" || char === "[") {
+      quote = char === "[" ? "]" : char;
+      current += char;
+      continue;
+    }
+    if (char === "-" && sql[i + 1] === "-") {
+      while (i < sql.length && sql[i] !== "\n") i += 1;
+      current += "\n";
+      continue;
+    }
+    if (char === ";") {
+      // CREATE TRIGGER … BEGIN … END; 里的分号不是语句边界
+      if (/^\s*CREATE\s+(TEMP\s+)?TRIGGER\b/i.test(current) && !/\bEND\s*$/i.test(current)) {
+        current += char;
+        continue;
+      }
+      statements.push(current);
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  if (current.trim()) statements.push(current);
+  return statements.map((statement) => statement.trim()).filter((statement) => statement.length > 0);
+}
+
+/** 迁移体是否是「纯字符串 SQL 脚本」（v1..v39）。 */
+function isSqlMigration(migration: MigrationEntry): migration is string {
+  return typeof migration === "string";
+}
+
+/**
+ * 跑一遍迁移链，返回版本号。
+ *
+ * 前置条件：**不能在事务里调用**（函数里第一句就断言 txDepth === 0）。原因是自管迁移要
+ * 自己 BEGIN/COMMIT、字符串迁移的重放路径会 ROLLBACK 调用方的事务（见 applySqlMigration），
+ * 那都会让 txDepth 与实际事务层数脱节。以前这个约束是隐性的，嵌进事务的调用方只会收到
+ * 一句裸的 "cannot start a transaction within a transaction"（审查 S1）。
+ *
+ * 事务边界（审查报告 P0-1 的修法）：
+ * - 字符串迁移（v1..v39）与函数迁移（v40、v42、v43）：整段 BEGIN IMMEDIATE，
+ *   并在**同一条事务里**推进 user_version —— 要么整段成功、版本号一起前进，
+ *   要么整段回滚、下次重跑，「半完成」物理上不存在。
+ *   字符串迁移撞 duplicate column 时会先回滚、再按语句重放并跳过已应用的 ADD COLUMN：
+ *   那是旧实现留下的半成品（已提交的语句回滚不掉），重放负责把它补完。
+ * - 自管迁移（v41/v44 users 重建）：它自己 BEGIN / COMMIT（必须在事务外关 foreign_keys），
+ *   外层不套事务；version 在它提交成功后推进。
+ *
+ * 删除的历史行为：以前 catch 到 /duplicate column name/ 就 continue、跳过本迁移剩余语句，
+ * 然后照样推进 user_version —— 半完成迁移因此被永久固化成「已完成」（审查报告 P0-1）。
+ */
 export function migrate(): number {
+  // 显式断言而不是让 SQLite 在深处的 BEGIN 里报一句看不懂的错（审查 S1）。
+  // 自管迁移（v41/v44）必须自己 BEGIN/COMMIT，字符串迁移的修复路径还会 ROLLBACK 调用方事务，
+  // 嵌进事务调用会让 txDepth 与实际层数脱节。
+  if (txDepth > 0) {
+    throw new Error(
+      "migrate() 不能在已有事务中调用：迁移链里含自管事务迁移（users 重建）与失败重放（会 ROLLBACK 调用方事务），" +
+        "请在事务之外调用 migrate()。",
+    );
+  }
   const conn = getDb();
   const row = conn.prepare("PRAGMA user_version").get() as { user_version: number } | undefined;
   const current = Number(row?.user_version ?? 0);
   for (let v = current; v < MIGRATIONS.length; v += 1) {
     const migration = MIGRATIONS[v]!;
-    if (typeof migration === "string") conn.exec(migration);
-    else migration(conn);
-    conn.exec(`PRAGMA user_version = ${v + 1}`);
+    if (isSelfManaged(migration)) {
+      // 自管迁移：自己 BEGIN / COMMIT，外层绝不能套事务（见 SelfManagedMigration 的说明）。
+      migration.run(conn);
+      conn.exec(`PRAGMA user_version = ${v + 1}`);
+      continue;
+    }
+    // 字符串迁移与函数迁移都整段包进一个事务，user_version 在同一事务里推进：
+    // 要么整段成功、版本号一起前进，要么整段回滚、下次重跑，「半完成」物理上不存在。
+    conn.exec("BEGIN IMMEDIATE");
+    try {
+      if (isSqlMigration(migration)) applySqlMigration(conn, migration);
+      else applyMigration(conn, migration);
+      conn.exec(`PRAGMA user_version = ${v + 1}`);
+      conn.exec("COMMIT");
+    } catch (err) {
+      try {
+        conn.exec("ROLLBACK");
+      } catch {
+        /* 事务可能已因错误自动回滚 */
+      }
+      throw err;
+    }
+  }
+
+  // 结构自检：版本号推进 ≠ 结构就位。P0-2 的「伪 v42/v43 库」就是这样：user_version 是 42/43，
+  // users 却是没有 password_hash 的旧表。缺列必须抛错，绝不静默返回一个看起来正常的版本号。
+  //
+  // 自愈（审查 P0-新-1）走的是**前向迁移**，不是这个自检分支：
+  // - uv < 44 的库：循环里 v44 的修复体按结构补齐 REQUIRED_COLUMNS 全部 6 项；
+  // - 已经被上一版修复体卡在 uv = 44 的存量库（循环一次都不进）：v45 接管，同一份修复体再补一次。
+  // 两者都幂等，所以「uv 到了、结构没到」的库第一次启动就自愈，不再需要手工回退 user_version。
+  // 自检留在最后做兜底：真修不了（例如表都建不全）必须抛错，绝不返回一个看起来正常的版本号。
+  const missing = missingRequiredColumns(conn);
+  if (missing.length > 0) {
+    // 文案必须真能执行（审查第二轮 P0-新-1：旧文案「备份后重试」什么都不会改变）。
+    // 注意「重启一次」只在版本号还落后时有效 —— 版本号已经是最新却仍缺列，说明结构被外部改坏，
+    // 唯一出口是把版本号回退到修复迁移之前整段重放，所以两条指引都写清楚。
+    const replayFrom = 41;
+    throw new Error(
+      `迁移完成但结构不完整：缺少 ${missing.join("、")}（当前 PRAGMA user_version = ${MIGRATIONS.length}）。` +
+        "这通常意味着某段迁移只执行了一半。排查步骤：" +
+        "① 先备份数据库文件。" +
+        "② 重启一次进程：版本号落后于最新时，启动会自动重放 v44/v45 的结构修复（幂等，能补的列会补上）。" +
+        `③ 版本号已经是最新却仍缺列（结构被外部改坏）时，执行 PRAGMA user_version = ${replayFrom} 再重启：` +
+        `v42..v45 会整段重放，把 users/items 的必需列补回来。` +
+        "④ 仍失败请提 issue，附上 PRAGMA user_version 与 users/items 的 PRAGMA table_info 输出。",
+    );
   }
   return Math.max(current, MIGRATIONS.length);
 }

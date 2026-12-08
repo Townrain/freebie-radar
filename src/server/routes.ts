@@ -1,4 +1,4 @@
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { catalogWithStatus, deleteProvider, exportAllProviders, exportProvider, importProviders, installCatalogEntry, listProviderRows, saveProvider, searchExternal, testProvider } from "./external/index.ts";
 import { all, get, run, tx, dbRevision, type SqlValue } from "./db.ts";
@@ -7,7 +7,7 @@ import { registerSecurity, registerPublicCache, limitUserAction, adminHostAllowe
 import { hashPassword, validateLocalUsername, validatePassword } from "./password.ts";
 import { reconcileSourceCategory, getSourceHints, getManualClassification } from "./source-settings.ts";
 import { getClassificationSettings, readClassificationAudit, saveClassificationSettings } from "./classification-settings.ts";
-import { buildCategoryMultipliers, reorderByPreference } from "./personalize.ts";
+import { buildCategoryMultipliers, reorderByPreference, SELFHOST_USER_ID } from "./personalize.ts";
 import { getChannels, getChannelsSnapshot, resetChannels, saveChannels } from "./channels.ts";
 import { DEFAULT_CHANNELS } from "../shared/channels.ts";
 import { contentSignals } from "./enrich/evidence.ts";
@@ -198,8 +198,14 @@ export type ItemRow = {
   content?: string | null;
   status: string;
   starred: number;
+  /** 自建模式的点赞信号；公开站该列由 user_item_states 覆盖 */
+  liked?: number;
   ai: string | null;
   read_at?: string | null;
+  /** 自建模式的行为时间戳（v42）：个性化按「命中哪一档」取对应时间做衰减 */
+  starred_at?: string | null;
+  liked_at?: string | null;
+  ignored_at?: string | null;
   pushed_at?: string | null;
   /** 获取方式：LIST_COLUMNS 选了这一列，日报正文重拼时要用 */
   obtain?: string | null;
@@ -209,7 +215,9 @@ export type ItemRow = {
 };
 
 // List payloads never select full snapshots. The drawer fetches content on demand.
-const LIST_COLUMNS = "id, source_id, external_id, url, url_key, title_key, title, SUBSTR(summary, 1, 1200) AS summary, author, category, image_url, kind, ai_quality, tags, codes, price, is_free, obtain, score, expires_at, published_at, status, starred, ai, read_at, pushed_at, first_seen_at, last_seen_at, canonical_id";
+// liked 也必须在列表里：自建模式的点赞状态就存在 items 上，没有 applyUserStates 覆盖层，
+// 少了这一列前端永远显示「未赞」，从列表点一次也取消不掉。
+const LIST_COLUMNS = "id, source_id, external_id, url, url_key, title_key, title, SUBSTR(summary, 1, 1200) AS summary, author, category, image_url, kind, ai_quality, tags, codes, price, is_free, obtain, score, expires_at, published_at, status, starred, liked, ai, read_at, pushed_at, first_seen_at, last_seen_at, canonical_id";
 
 /** 订阅命中的关键词（都转小写比较），用于前端高亮与筛选。 */
 function matchKeywords(row: ItemRow, keywords: string[]): string[] {
@@ -220,7 +228,258 @@ function matchKeywords(row: ItemRow, keywords: string[]): string[] {
 
 const likePattern = (text: string) => `%${text.replace(/[\\%_]/g, "\\$&")}%`;
 
-function shape(row: ItemRow, keywords: string[] = [], blockedBy: string | null = null) {
+/**
+ * 请求方视角：决定 items 上的全局个人状态「属于谁」。
+ *
+ * isPublic 只看站点形态，userId 是当前登录用户（游客 / 没开登录时是 null）。
+ * 之所以要两者而不是只看站点形态：自建站一旦开了登录，items 这几列仍然是站长的，
+ * 登录用户自己的状态在 user_item_states —— 判据必须是「状态属于谁」，不是「站点是什么」。
+ */
+type Viewer = {
+  isPublic: boolean;
+  userId: number | null;
+  /** items 上的全局个人列**不属于**当前访问者，必须清零（见 globalStateHidden）。 */
+  hideGlobalState: boolean;
+};
+
+/**
+ * items 上的全局个人列（starred / liked / read_at / *_at / ignored_at）属于谁。
+ *
+ * - 公开站：属于站长（管理员写、或从自建站切过来时带的历史数据）——任何人都不该在这里看到；
+ * - 有登录用户：属于该用户自己的状态在 user_item_states，items 这几列仍是站长的；
+ * - 自建站未登录：默认是**访问者本人**（单用户设定，没有账号体系）；
+ * - **自建站开了登录但访问者未登录**：访问者是外人，不是站长——清零（审查 R3-P2-1）。
+ *   以前只判「有没有 user」，于是开了登录的自建站上匿名访客能看到站长什么时候收藏/点赞/读过
+ *   哪些条目，并拿到按站长口味重排的列表。管理员（ADMIN_TOKEN）除外：他确实是站长本人。
+ */
+function globalStateHidden(id: ReturnType<typeof identityOf>): boolean {
+  if (id.siteMode === "public") return true;
+  if (id.user) return true;
+  return id.access.loginEnabled && !id.isAdmin;
+}
+
+/** 从中间件已解析的身份取 viewer（identityOf 读 context 缓存，不重复解析）。 */
+function viewerOf(c: Parameters<typeof identityOf>[0]): Viewer {
+  const id = identityOf(c);
+  return { isPublic: id.siteMode === "public", userId: id.user?.id ?? null, hideGlobalState: globalStateHidden(id) };
+}
+
+/**
+ * 请求体解析：只接受 JSON 对象，其余（解析失败 / 字面量 null / 数组 / 字符串）一律归一成 {}。
+ *
+ * `c.req.json().catch(() => ({}))` 只兜「解析失败」，兜不住 `JSON.parse("null")`——
+ * 它**解析成功**并返回 null，紧接着 `body.status` 就是 TypeError → 500（审查 R2-P2-2）。
+ * 写成 `body.ids.filter` 的地方同理：ids 不是数组时不该 500，该按「必填字段缺失」400。
+ */
+async function jsonObject<T extends object = Record<string, unknown>>(c: Context): Promise<T> {
+  try {
+    const value = (await c.req.json()) as unknown;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {} as T;
+    return value as T;
+  } catch {
+    return {} as T;
+  }
+}
+
+/**
+ * items 上的全局个人状态位。
+ *
+ * 判据只有一个：**这一行是不是当前访问者本人的状态**（viewer.hideGlobalState，见 globalStateHidden）。
+ *   自建站未登录（且没开登录）→ 是本人，直接映射（含 4 个行为时间戳）；
+ *   公开站 / 有登录用户 / 自建站开了登录的匿名访客 → 不是本人，全部清零。
+ *   applyUserStates 只覆盖布尔量，时间戳必须在这里连根清零，否则就是
+ *   「布尔修好了、站长什么时候看过/赞过这条还是漏出去」（审查 P1-1）。
+ * 两个分支必须返回同一组键：早退分支少返回一个键，shape() 的 ...row 就会把它原样透传出去。
+ */
+function itemStateFlags(row: ItemRow, viewer: Viewer) {
+  if (viewer.hideGlobalState) {
+    return { starred: false, liked: false, read: false, starred_at: null, liked_at: null, ignored_at: null, read_at: null };
+  }
+  return {
+    starred: row.starred === 1,
+    liked: row.liked === 1,
+    read: Boolean(row.read_at),
+    starred_at: row.starred_at ?? null,
+    liked_at: row.liked_at ?? null,
+    ignored_at: row.ignored_at ?? null,
+    read_at: row.read_at ?? null,
+  };
+}
+
+/** 个人状态写入口的请求体：/api/items/:id、/api/self/items/:id、/api/me/items/:id 共用同一口径。 */
+type ItemStateBody = { starred?: boolean; liked?: boolean; status?: string; read?: boolean };
+
+/**
+ * /api/self/* 的写集合：**只有纯个人列**。
+ *
+ * status 不是个人列：它同时是站点内容列（expired 到期下线、review 待复核、ignored 对访客隐藏），
+ * 而且 retention 对 status='ignored' 走 ignoredDays（默认 14 天）物理删除。
+ * 把它放进「匿名也能写」的通道 = 匿名者能把任意条目提前 46~166 天删掉（审查 R2-P0-1 实测）。
+ * 所以它不是「可直接执行的列」：/api/self 的 status 走 writePersonalVisibility 的受限转移，
+ * 个人列写入前也必须先剔除 status（pickPersonalColumns），否则共用片段会绕过受限校验。
+ */
+const SELF_WRITABLE_KEYS = ["starred", "liked", "read"] as const;
+
+/** 请求体里出现了 status（哪怕值非法）——用于给 /api/self 一个能看懂的 400，而不是静默丢弃。 */
+function hasStatusField(body: ItemStateBody): boolean {
+  return (body as Record<string, unknown>).status !== undefined;
+}
+
+/**
+ * 只保留**纯个人列**（starred / liked / read）的请求体副本。
+ *
+ * /api/self/* 的个人列写入必须走这个函数，不能把原始 body 直接交给 writeItemsState：
+ * writeItemsState 与 /api/items（管理写入口）共用 itemsStateAssignments，那份片段**含 status 分支**。
+ * 先写个人列时若把 status 一并带进去，就会在 writePersonalVisibility 校验之前
+ * 把 expired / review 先改成 active / ignored —— 「当前状态必须是 active/ignored」这条
+ * 转移限制会被自己的前置写入绕开（审查 R3-P0-1；实测 {status:"active", read:false}
+ * 能在 production 无 ADMIN_TOKEN 的自建站上复活 expired 条目）。
+ * 白名单是「按允许的键挑」而不是「按禁止的键删」：将来 itemsStateAssignments 再加列时，
+ * 默认不会漏进个人通道。
+ */
+function pickPersonalColumns(body: ItemStateBody): ItemStateBody {
+  const picked: ItemStateBody = {};
+  for (const key of SELF_WRITABLE_KEYS) {
+    if (typeof body[key] === "boolean") picked[key] = body[key];
+  }
+  return picked;
+}
+
+/**
+ * 「不想看 / 恢复到列表」在自建站个人通道上的**受限**写法（审查 R2-P0-1 的收口）。
+ *
+ * 为什么不能直接复用 itemsStateAssignments 的 status 分支：
+ * 那条分支能写任意「active / ignored / expired」，而这条通道对匿名者开放（未设密码的自建站）——
+ * 匿名者就能把 expired 复活、把 review 放出来、把整站标成 ignored 让 retention 按 14 天物理删除。
+ *
+ * 这里只允许一种状态转移：`active <-> ignored`，且**只对当前状态本来就是 active 或 ignored 的条目生效**。
+ *   - expired（到期下线）与 review（待复核）一律拒绝：那是站点内容状态，不是用户的「不想看」；
+ *   - 转移方向也被限定，不能借 ignored 当跳板把 expired 变成 active。
+ * 返回 false 表示「这条当前状态不允许由个人通道改」，调用方回 400 并给出可读原因。
+ */
+/**
+ * 受限可见性被拒（当前状态不是 active / ignored）。
+ *
+ * 用异常而不是返回值来拒绝，是为了让调用方的 `tx()` 把**同一请求里已经写下的个人列一起回滚**：
+ * 「收藏写成功、关闭被拒 → 400」会让调用方以为整条请求失败，实际却留下了半写（第三轮审查 P2-2）。
+ */
+class PersonalVisibilityRejected extends Error {}
+
+function writePersonalVisibility(itemId: number, next: "active" | "ignored", now = new Date().toISOString()): boolean {
+  const row = get<{ status: string }>("SELECT status FROM items WHERE id = ?", itemId);
+  if (!row) return false;
+  if (row.status !== "active" && row.status !== "ignored") return false;
+  run(
+    // 恢复（next=active）时清软删标记：retention 软删过的条目必须能从这里回到列表
+    // （审查 R3-P1-1：只改 status 不改 deleted_at 等于恢复失败）。
+    "UPDATE items SET status = ?, ignored_at = ?, deleted_at = CASE WHEN ? = 'active' THEN NULL ELSE deleted_at END WHERE id = ?",
+    next,
+    next === "ignored" ? now : null,
+    next,
+    itemId,
+  );
+  return true;
+}
+
+/**
+ * 拼「items 全局个人状态」的 UPDATE 片段 —— 自建站未登录时的唯一实现。
+ *
+ * PATCH /api/items/:id（管理写入口）与 PATCH /api/self/items/:id（个人状态写入口）
+ * 必须共用这一份：复制两份后只要一边多写一列，两条路径的状态就会永久分叉。
+ * 这里只许出现个人状态列。title / url / category / score / ai 这些条目内容**绝不能**进来。
+ * status 只认 active / ignored / expired（「待复核」之类的编辑动作是管理动作，只走管理接口）；
+ * ignored 同时落 ignored_at，个性化负反馈按这个时间做衰减；
+ * 恢复 active 时把 ignored_at 清成 NULL —— 不清的话，「关闭 → 恢复 → AI 复核再置 ignored」
+ * 会继承用户上一次关闭的时间戳，个性化把 AI 判定当成用户负反馈（审查 R2-P1-3 / F2 P1-E）。
+ */
+function itemsStateAssignments(body: ItemStateBody, now: string): { sets: string[]; params: SqlValue[] } {
+  const sets: string[] = [];
+  const params: SqlValue[] = [];
+  if (typeof body.starred === "boolean") {
+    sets.push("starred = ?", "starred_at = ?");
+    params.push(body.starred ? 1 : 0, body.starred ? now : null);
+  }
+  // 点赞：自建模式的个人信号落在 items 全局列，与公开站的 user_item_states.liked 对应。
+  // 时间戳一起写：个性化按行为发生时间做 30 天半衰期衰减，不能拿条目入库时间顶替。
+  if (typeof body.liked === "boolean") {
+    sets.push("liked = ?", "liked_at = ?");
+    params.push(body.liked ? 1 : 0, body.liked ? now : null);
+  }
+  if (body.status && ["active", "ignored", "expired"].includes(body.status)) {
+    sets.push("status = ?");
+    params.push(body.status);
+    // 关闭写行为时间；恢复必须清掉：残留的 ignored_at 会让下一次「AI 置 ignored」被当成用户负反馈。
+    sets.push("ignored_at = ?");
+    params.push(body.status === "ignored" ? now : null);
+    // 恢复上线必须一并清软删标记：retention 把「用户关闭」的条目软删（deleted_at 非空）后，
+    // 只改 status 而不清它，条目仍然不在任何列表里（审查 R3-P1-1）。
+    if (body.status === "active") sets.push("deleted_at = NULL");
+  }
+  if (typeof body.read === "boolean") {
+    sets.push("read_at = ?");
+    params.push(body.read ? now : null);
+  }
+  return { sets, params };
+}
+
+/** 把个人状态写进 items 全局列；返回 false 表示请求体没有任何可写字段（调用方回 400）。 */
+function writeItemsState(itemId: number, body: ItemStateBody, now = new Date().toISOString()): boolean {
+  const { sets, params } = itemsStateAssignments(body, now);
+  if (!sets.length) return false;
+  run(`UPDATE items SET ${sets.join(", ")} WHERE id = ?`, ...params, itemId);
+  return true;
+}
+
+/**
+ * 批量动作 → items 全局个人状态的 UPDATE 片段；返回 null 表示不支持的动作。
+ *
+ * /api/items/batch（管理写入口）与 /api/self/items/batch（个人状态写入口）共用这一份。
+ * restore 要重判屏蔽命中（条目在过期期间可能新增命中规则），所以单独标出来交给调用方做，
+ * 这里不直接引 registerApi 内部的 resyncBlockedForItem。
+ */
+function itemsBatchAssignments(action: string, now: string): { sets: string[]; params: SqlValue[]; resync: boolean } | null {
+  switch (action) {
+    case "read":
+      return { sets: ["read_at = ?"], params: [now], resync: false };
+    case "unread":
+      return { sets: ["read_at = NULL"], params: [], resync: false };
+    case "ignore":
+      // ignored_at 是「关闭」这一行为的发生时间，个性化负反馈按它做衰减。
+      return { sets: ["status = 'ignored'", "ignored_at = ?"], params: [now], resync: false };
+    case "restore":
+      // 恢复必须连带清掉 ignored_at：只写 status='active' 会把「用户关闭」的时间戳留在行上，
+      // 之后 AI 复核把同一条改回 ignored（不写 ignored_at）就被个性化误判成用户负反馈，
+      // 关闭方向整体反转（审查 R2-P1-3 证据、F2 的 P1-E）。
+      // deleted_at 同理：retention 软删过的条目不清它，恢复等于没恢复（审查 R3-P1-1）。
+      return { sets: ["status = 'active'", "ignored_at = NULL", "deleted_at = NULL"], params: [], resync: true };
+    case "like":
+      return { sets: ["liked = 1", "liked_at = ?"], params: [now], resync: false };
+    case "unlike":
+      return { sets: ["liked = 0", "liked_at = NULL"], params: [], resync: false };
+    default:
+      return null;
+  }
+}
+
+/** 批量写 items 全局个人状态；返回 false 表示动作不支持。`resync` 用于 restore 后重判屏蔽命中。 */
+function writeItemsStateBatch(
+  ids: number[],
+  action: string,
+  resync: (itemId: number) => void,
+  now = new Date().toISOString(),
+): boolean {
+  const plan = itemsBatchAssignments(action, now);
+  if (!plan) return false;
+  run(
+    `UPDATE items SET ${plan.sets.join(", ")} WHERE id IN (${ids.map(() => "?").join(",")})`,
+    ...plan.params,
+    ...ids,
+  );
+  if (plan.resync) for (const itemId of ids) resync(itemId);
+  return true;
+}
+
+function shape(row: ItemRow, keywords: string[] = [], blockedBy: string | null = null, viewer: Viewer) {
   let tags: string[] = [];
   try {
     tags = JSON.parse(row.tags) as string[];
@@ -247,9 +506,7 @@ function shape(row: ItemRow, keywords: string[] = [], blockedBy: string | null =
     tags,
     codes,
     ai,
-    starred: row.starred === 1,
-    read: Boolean(row.read_at),
-    liked: false,
+    ...itemStateFlags(row, viewer),
     raw: undefined,
     matched: matchKeywords(row, keywords),
     blockedBy,
@@ -544,22 +801,33 @@ function buildItemsQuery(
   const params: SqlValue[] = [];
 
   const status = q.status ?? "active";
+  // 软删（items.deleted_at 非空）的条目从**所有正常视图**消失：列表、统计、导出、RSS、日报。
+  // 这是软删的核心不变量 —— 少了它，被 retention 软删的「用户关闭」条目会继续出现在列表里，
+  // 软删就变成「既没删也没隐藏」（审查 R3-P1-1）。
+  // 唯一例外是 status=ignored（「已关闭」视图）：那是用户找回并「恢复」的唯一入口，
+  // 软删的条目必须还能在这里看到、还能点恢复；否则「软删可恢复」只是一句空话。
+  if (status !== "ignored") where.push("items.deleted_at IS NULL");
+  // 个人状态的落点只看「有没有登录用户」，不看站点形态：
+  // 有登录用户 → user_item_states（与 /api/me/* 的写入、与 applyUserStates 的展示完全一致）；
+  // 没登录的自建站 → items 全局列；公开站游客 → 状态在 localStorage，服务端不参与过滤。
+  const userScoped = scope.userId !== null;
   // 待复核/已关闭这类状态只对管理员开放：公开站访客与普通用户永远只看 active
   const adminStatusView = Boolean(scope.adminView) && status !== "active";
-  if (scope.publicMode && !adminStatusView) {
+  if ((scope.publicMode || userScoped) && !adminStatusView) {
     where.push("status = 'active'");
-    // 公开站：ignored 等价于「我关掉了这条」，active 等价于「我没关」
-    if (scope.userId !== null) {
+    // ignored 等价于「我关掉了这条」，active 等价于「我没关」
+    if (userScoped) {
+      const scopeId = scope.userId as number;
       if (status === "ignored") {
         where.push(
           "EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.user_id = ? AND uis.item_id = items.id AND uis.hidden = 1)",
         );
-        params.push(scope.userId);
+        params.push(scopeId);
       } else if (status === "active") {
         where.push(
           "NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.user_id = ? AND uis.item_id = items.id AND uis.hidden = 1)",
         );
-        params.push(scope.userId);
+        params.push(scopeId);
       }
       // status=all：不做个人过滤
     }
@@ -615,28 +883,25 @@ function buildItemsQuery(
   if (q.lang === "zh") where.push("is_zh(title) = 1");
   else if (q.lang === "en") where.push("is_zh(title) = 0");
   if (q.starred === "1") {
-    if (scope.publicMode) {
-      if (scope.userId !== null) {
-        where.push(
-          "EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.user_id = ? AND uis.item_id = items.id AND uis.starred = 1)",
-        );
-        params.push(scope.userId);
-      } else {
-        where.push("1 = 0");
-      }
+    if (userScoped) {
+      where.push(
+        "EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.user_id = ? AND uis.item_id = items.id AND uis.starred = 1)",
+      );
+      params.push(scope.userId as number);
+    } else if (scope.publicMode) {
+      // 公开站游客没有服务端个人状态：不能退化成读 items.starred（那是站长的收藏）
+      where.push("1 = 0");
     } else {
       where.push("starred = 1");
     }
   }
   if (q.unread === "1") {
-    if (scope.publicMode) {
-      if (scope.userId !== null) {
-        where.push(
-          "NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.user_id = ? AND uis.item_id = items.id AND uis.read_at IS NOT NULL)",
-        );
-        params.push(scope.userId);
-      }
-    } else {
+    if (userScoped) {
+      where.push(
+        "NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.user_id = ? AND uis.item_id = items.id AND uis.read_at IS NOT NULL)",
+      );
+      params.push(scope.userId as number);
+    } else if (!scope.publicMode) {
       where.push("read_at IS NULL");
     }
   }
@@ -821,6 +1086,36 @@ export function registerApi(app: Hono) {
       return next();
     }
 
+    // 自建站的个人状态写入口（/api/self/*）：与 /api/items/* 是两件事。
+    // 本分支让自建站的点赞/收藏/标已读按钮恒显示，但那批动作以前写 /api/items/*，
+    // 而后者在 Docker 默认的 production 部署下属于「管理写入口」（未配 ADMIN_TOKEN 时整个管理区锁死）
+    // ——结果就是按钮点了必然 403/401。这里给自建站开一条只写个人状态列的通道。
+    //
+    // 三道闸，缺一条就是审查 R2-P0-1：
+    //   1. 个人列走 SELF_WRITABLE_KEYS 白名单（starred / liked / read）；status 是**站点内容列**，
+    //      只允许 active<->ignored 的受限往返（writePersonalVisibility），且请求体必须先过
+    //      pickPersonalColumns 再交给共用的写入片段——否则「先写后校验」会让限制失效（审查 R3-P0-1）；
+    //   2. 站点配了 ADMIN_TOKEN 就要求 ADMIN_TOKEN（与 /api/items 的向后兼容口径一致：
+    //      没设密码的自建站保持开放）。Docker 默认模板就是配了 ADMIN_TOKEN 的；
+    //   3. 登录墙照旧生效：注意自建站 loginWallActive() 恒为 false，
+    //      「上面的 loginWallReject 会挡住匿名者」这句在 selfhost 上不成立，别指望它。
+    // 公开站一律 404（不是 403）：不暴露这条路径存在，也不提供跨站写个人状态的入口。
+    if (path.startsWith("/api/self/")) {
+      if (siteMode !== "selfhost") return c.json({ error: "not found" }, 404);
+      if (!(method === "PATCH" || method === "POST")) return c.json({ error: "not found" }, 404);
+      // 开了登录的自建站：已登录成员的状态在 user_item_states，items 全局列是「未登录的站长本人」。
+      // 前端 personalStateWritePath(Boolean(me)) 对已登录用户走 /api/me/*，这里挡住手工调用，
+      // 否则「站点配了 ADMIN_TOKEN 时成员改不了 items 全局列」这条管理边界会被这条新通道绕开。
+      if (identity.user) return c.json({ error: "已登录用户请用 /api/me/items/:id" }, 400);
+      // 与 /api/items 同一条向后兼容口径：没设密码的自建站保持开放，设了就必须带密码。
+      // 刻意不判 identity.adminLocked：production 且没配 ADMIN_TOKEN 的自建站仍然要能点收藏
+      // （P1-1 的原始诉求），这条通道现在只写个人列，status 已经不在这里了。
+      if (config.adminToken && !identity.isAdmin) {
+        return c.json({ error: "个人状态写入口需要管理密码（ADMIN_TOKEN）", needAuth: true }, 401);
+      }
+      return next();
+    }
+
     if (!adminHostAllowed(c)) return c.json({ error: "请从专用管理入口访问", needAuth: true }, 403);
     if (identity.isAdmin) return next();
 
@@ -858,21 +1153,46 @@ export function registerApi(app: Hono) {
       ? loadUserBlockRules(id.user.id, getUserPushConfig(id.user.id).useGlobalBlocks)
       : loadActiveBlockRules();
     const scope: QueryScope = { userId: id.user?.id ?? null, publicMode: id.siteMode === "public", adminView: id.isAdmin };
+    /** 同一份身份既用于可见性（scope），也用于个人状态脱敏（viewer）：两者都按「谁在看」分支 */
+    const viewer: Viewer = { isPublic: scope.publicMode, userId: scope.userId, hideGlobalState: globalStateHidden(id) };
     // 有效排序要在频道默认值补齐之后才算得准（preset 可能给默认 sort），不能只读 q.sort 的裸值。
     // 个性化重排只在「按分数」视图生效：newest / oldest / expiring / price_asc 一律与改动前逐条一致。
     const effectiveSort = applyChannelQuery(q, getChannels()).sort ?? "newest";
-    const personal = q.personal === "1" && effectiveSort === "score" && scope.userId
-      ? buildCategoryMultipliers(scope.userId)
+    // 有登录用户就用真实 userId（个人状态在 user_item_states、曝光在 user_push_logs），
+    // 与 applyUserStates 的展示口径一致；没登录的自建站才有「全局个人状态」这回事，
+    // 用 SELFHOST_USER_ID(0) 当哨兵，personalize 内部切到 items / digests。
+    // 公开站未登录访客仍然不参与个性化（个人状态在 localStorage）。
+    // 自建站开了登录时，匿名访客不是站长本人：用哨兵 0 会拿站长的收藏/关闭行为给他重排
+    // （审查 R3-P2-1），所以与 globalStateHidden 同一判据 —— 状态不属于他就不要个性化。
+    const personalKey = scope.userId ?? (id.siteMode === "selfhost" && !viewer.hideGlobalState ? SELFHOST_USER_ID : null);
+    // 曝光源跟着站点形态走：自建站跑全局日报、从不写 user_push_logs，
+    // 即使开了登录也必须从 digests 取曝光，否则「开关亮着、顺序不动」。
+    const personal = q.personal === "1" && effectiveSort === "score" && personalKey !== null
+      ? buildCategoryMultipliers(personalKey, Date.now(), id.siteMode === "selfhost")
       : null;
     // 公开站未登录访客：个人收藏/已关闭在 localStorage，前端带 ids 列表来查
     if (scope.publicMode && !scope.userId && q.ids) {
       const ids = q.ids.split(",").map((x) => Number(x.trim())).filter((n) => Number.isInteger(n) && n > 0).slice(0, 100);
       if (!ids.length) return c.json({ total: 0, limit, offset, items: [] });
+      // 裸 id 查询必须和列表主体过同一道可见性：否则详情 404 的 pan/course 条目，
+      // 用 ?ids= 一次就能拿到标题/摘要/链接（id 自增，枚举成本为零）。
+      // 这条也是「公开可取」的通道，guestHiddenClause 的既定不变量同样适用。
+      const guestHidden = guestHiddenClause(scope);
       const rows = all<ItemRow>(
-        `SELECT ${LIST_COLUMNS} FROM items WHERE status = 'active' AND id IN (` + ids.map(() => "?").join(",") + ")",
+        `SELECT ${LIST_COLUMNS} FROM items WHERE status = 'active' AND deleted_at IS NULL` +
+          (guestHidden ? ` AND ${guestHidden.clause}` : "") +
+          ` AND id IN (${ids.map(() => "?").join(",")})`,
+        ...(guestHidden?.params ?? []),
         ...ids,
       );
-      return c.json({ total: rows.length, limit, offset, items: rows.map((r) => ({ ...shape(r, [], null), dupCount: 1 })) });
+      // 这条路径不走 applyUserStates（游客的个人状态在 localStorage，服务端没有可覆盖的），
+      // 但 itemStateFlags 已经在公开站把全局状态清掉了，这里只需保持同一口径。
+      return c.json({
+        total: rows.length,
+        limit,
+        offset,
+        items: rows.map((r) => ({ ...shape(r, [], null, viewer), dupCount: 1 })),
+      });
     }
 
     const { where, params, subKeywords } = buildItemsQuery(q, rules, includeBlocked, scope);
@@ -918,7 +1238,7 @@ const keyOk = "LENGTH(CAST(title_key AS BLOB)) >= 6";
         items: applyUserStates(
           ordered.map((r) => {
             const hit = includeBlocked ? matchBlockRules(r, rules) : null;
-            return { ...shape(r, subKeywords, hit ? hit.pattern : null), dupCount: 1 };
+            return { ...shape(r, subKeywords, hit ? hit.pattern : null, viewer), dupCount: 1 };
           }),
           scope.userId,
         ),
@@ -960,7 +1280,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         orderedPage.map(({ row: r, dupCount }) => {
           const hit = includeBlocked ? matchBlockRules(r, rules) : null;
           return {
-            ...shape(r, subKeywords, hit ? hit.pattern : null),
+            ...shape(r, subKeywords, hit ? hit.pattern : null, viewer),
             dupCount,
           };
         }),
@@ -980,7 +1300,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const self = get<ItemRow & { source_name?: string }>(
       `SELECT items.*, s.name AS source_name
          FROM items LEFT JOIN sources s ON s.id = items.source_id
-        WHERE items.id = ?` + (guest ? ` AND ${guest.clause} AND items.status = 'active'` : ""),
+        WHERE items.id = ?` + (guest ? ` AND ${guest.clause} AND items.status = 'active'` : "") + " AND items.deleted_at IS NULL",
       id,
       ...(guest?.params ?? []),
     );
@@ -1011,8 +1331,16 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       ...memberIds,
       ...(guest?.params ?? []),
     );
+    // 与列表走同一条覆盖规则，而不是按「guest 条款是否非空」判断：
+    // guest 只表示「游客隐藏分类」，公开站登录用户和 GUEST_HIDDEN_CATEGORIES="" 的游客都是 null，
+    // 用它当身份判据会让这两类人拿到 items 上的全局个人状态。
+    // applyUserStates 一次覆盖三种身份：公开站游客清零、登录用户读 user_item_states、
+    // 自建站原样返回（全局列就是本人状态）。
     return c.json({
-      items: members.map((r) => ({ ...shape(r, [], null), sourceName: r.source_name ?? r.source_id })),
+      items: applyUserStates(
+        members.map((r) => ({ ...shape(r, [], null, viewerOf(c)), sourceName: r.source_name ?? r.source_id })),
+        viewer.user?.id ?? null,
+      ),
     });
   });
 
@@ -1025,14 +1353,16 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const { where, params, subKeywords } = buildItemsQuery(q, rules, false, { userId: viewer.user?.id ?? null, publicMode: viewer.siteMode === "public", adminView: viewer.isAdmin });
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const order = SORTS[q.sort ?? "newest"] ?? SORTS.newest;
-    const rows = all<ItemRow>(`SELECT * FROM items ${clause} ORDER BY ${order} LIMIT 300`, ...params);
+    // 用 LIST_COLUMNS 而不是 SELECT *：导出只需要列表字段（正文最多 12KB × 300 条纯属白读），
+    // 而且行为时间戳（*_at）不在列表列里，少一条可能泄漏全局个人状态的路径。
+    const rows = all<ItemRow>(`SELECT ${LIST_COLUMNS} FROM items ${clause} ORDER BY ${order} LIMIT 300`, ...params);
 
     if (format === "json") {
-      return c.json({ count: rows.length, items: applyUserStates(rows.map((r) => shape(r, subKeywords)), viewer.user?.id ?? null) });
+      return c.json({ count: rows.length, items: applyUserStates(rows.map((r) => shape(r, subKeywords, null, viewerOf(c))), viewer.user?.id ?? null) });
     }
     const lines = [`# 资源雷达导出 (${new Date().toISOString().slice(0, 10)}) · ${rows.length} 条`, ""];
     for (const r of rows) {
-      const s = shape(r, subKeywords);
+      const s = shape(r, subKeywords, null, viewerOf(c));
       const tags = [s.source_id, s.category, s.is_free === 1 ? "白嫖" : s.price ? `≤${Math.round(s.price)}元` : null]
         .filter(Boolean)
         .join(" · ");
@@ -1048,18 +1378,22 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     // 游客只想拦「隐藏分类」：命中隐藏分类按 404（id 自增可枚举，不能靠猜 id 拿到内容），
     // 其它分类的详情照旧返回全文——正文是公开站的产品功能，别被这次安全修复顺手砍掉。
     const guestHidden = guestHiddenClause({ publicMode: id.siteMode === "public", userId: id.user?.id ?? null });
+    // 软删的条目对非管理员一律 404：详情是最容易被直接枚举的入口（id 自增）
+    const softDeletedFilter = id.isAdmin ? "" : " AND deleted_at IS NULL";
     const row = get<ItemRow>(
-      "SELECT * FROM items WHERE id = ?" + (guestHidden ? ` AND ${guestHidden.clause}` : ""),
+      "SELECT * FROM items WHERE id = ?" + softDeletedFilter + (guestHidden ? ` AND ${guestHidden.clause}` : ""),
       Number(c.req.param("id")),
       ...(guestHidden?.params ?? []),
     );
     if (!row) return c.json({ error: "not found" }, 404);
     if (id.siteMode === "public" && !id.isAdmin && row.status !== "active") return c.json({ error: "not found" }, 404);
-    const pubUser = id.siteMode === "public" ? (id.user?.id ?? null) : null;
+    // 个人状态的读取口径与写入一致：有登录用户就读该用户的 user_item_states，
+    // 与站点形态无关（自建站开了登录时，写入也已经改成 /api/me/*）。
+    const pubUser = id.user?.id ?? null;
     const subKeywords =
       id.siteMode === "public" ? pubUser !== null ? loadUserSubscriptions(pubUser) : []
         : all<{ keyword: string }>("SELECT keyword FROM subscriptions").map((r) => r.keyword);
-    return c.json({ ...applyUserStates([shape(row, subKeywords)], pubUser)[0],
+    return c.json({ ...applyUserStates([shape(row, subKeywords, null, viewerOf(c))], pubUser)[0],
       ...(id.isAdmin ? { manualClassification: getManualClassification(row.id) } : {}),
     });
   });
@@ -1085,59 +1419,257 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         reclassifyStoredItems("all", { itemId: id });
       }
     });
-    return c.json({ ok: true, item: shape(get<ItemRow>("SELECT * FROM items WHERE id=?", id)!), manualClassification: getManualClassification(id) });
+    return c.json({ ok: true, item: shape(get<ItemRow>("SELECT * FROM items WHERE id=?", id)!, [], null, viewerOf(c)), manualClassification: getManualClassification(id) });
+  });
+
+  /**
+   * 从自建站切到公开站的数据清理通道（P2-5）。
+   *
+   * 背景：items 上的 starred/liked/read_at/starred_at/liked_at/ignored_at 本来是自建站的「站长个人状态」。
+   * 公开站把这些列判为「站长的历史个人状态」——不对任何非管理员展示（见 itemStateFlags），
+   * 同时也禁止管理员用 PATCH /api/items/:id 改 starred/liked（P2-4，那会被误当成管理动作写错语义）。
+   * 两条规则叠加的结果：从自建站切过来的人手里有一批 items.starred=1/liked=1 的历史数据，
+   * 却**没有任何合法接口能清掉它**（审查实测：DB 仍为 1）。
+   *
+   * 这条接口就是那个缺口：一次性把六列全部归零，返回受影响行数，供迁移后手动调用。
+   * - 仅管理员（现有管理区门禁：ADMIN_TOKEN；公开站未配 ADMIN_TOKEN 时管理区整体锁定）。
+   * - 仅公开站：自建站的 items 这几列就是「用户自己的状态」，清空等于删个人数据，
+   *   自建站要改状态请走管理入口 /api/items/* 或 /api/items/batch，所以这里 400 拒绝。
+   * - 只动这 6 个个人状态列与（可选的）status，条目的 category/score/内容一律不碰。
+   *
+   * R7 的缺口（审查 R2-P1-3）：只清 6 列不清 status 时，从自建站带过来的
+   * 「用户自己关掉」的条目 status 仍是 'ignored' —— 迁移后依然不可见，
+   * 而且 retention 对 status='ignored' 用 ignoredDays（默认 14 天）**物理删除**，
+   * 比正常条目（itemDays=60）和 AI 判定福利（keptDays=180）都早得多。
+   * 所以这里默认把「用户关闭过」的条目恢复成 active：判据是 ignored_at 非空
+   * （用户关闭写 ignored_at，AI 审核置 ignored 不写，与 personalize 的口径完全一致）。
+   * 恢复放在清列**之前**——清完 ignored_at 就分不出哪些是用户关的了。
+   * 传 { restoreIgnored: false } 可以只清列并保留 status（返回里仍会报 ignoredKept 供对账）。
+   * 幂等：没有历史数据时 cleared = 0，不会报错。
+   */
+  app.post("/api/admin/items/purge-global-state", async (c) => {
+    const id = identityOf(c);
+    // 管理区门禁已在中间件按 isAdmin 生效；这里再判一次是防「路由被挂到别的 app 实例上」时门禁缺失。
+    if (!id.isAdmin) return c.json({ error: "需要管理权限" }, 403);
+    if (siteMode !== "public") {
+      return c.json({ error: "自建站的 items 全局个人状态就是用户本人的状态，不能清空；请用 /api/items/* 修改" }, 400);
+    }
+    const body = await jsonObject<{ restoreIgnored?: unknown }>(c);
+    const restoreIgnored = body.restoreIgnored !== false;
+    // 统计不受本接口影响的「AI 判定关闭」条目：它们不是用户痕迹，恢复上线会放出被 AI 判为噪音的内容。
+    const aiIgnored = get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM items WHERE status = 'ignored' AND ignored_at IS NULL",
+    )?.n ?? 0;
+    const result = tx(() => {
+      let restored = 0;
+      if (restoreIgnored) {
+        // 同理清软删标记：被 retention 软删的用户关闭条目也要能被这条迁移通道放回列表（R3-P1-1）
+        const restoredRows = run(
+          "UPDATE items SET status = 'active', deleted_at = NULL WHERE status = 'ignored' AND ignored_at IS NOT NULL",
+        );
+        restored = Number(restoredRows.changes ?? 0);
+      }
+      // 只更新确实有值的行：不写全表，避免无意义的写放大和缓存失效。
+      const cleared = run(
+        `UPDATE items
+            SET starred = 0, liked = 0, read_at = NULL, starred_at = NULL, liked_at = NULL, ignored_at = NULL
+          WHERE starred != 0 OR liked != 0 OR read_at IS NOT NULL
+             OR starred_at IS NOT NULL OR liked_at IS NOT NULL OR ignored_at IS NOT NULL`,
+      );
+      return { cleared: Number(cleared.changes ?? 0), restoredIgnored: restored };
+    });
+    console.info("[admin] 已清理 items 全局个人状态：" + result.cleared + " 行；恢复用户关闭的条目：" + result.restoredIgnored + " 行");
+    return c.json({
+      ok: true,
+      cleared: result.cleared,
+      restoredIgnored: result.restoredIgnored,
+      // 仍处于 ignored 的 AI 判定条目数：不在本接口范围内，需要的话请用管理接口逐条处理。
+      ignoredKept: aiIgnored,
+    });
   });
 
   app.patch("/api/items/:id", async (c) => {
     const id = Number(c.req.param("id"));
-    const body = (await c.req.json().catch(() => ({}))) as { starred?: boolean; status?: string; read?: boolean };
-    const sets: string[] = [];
-    const params: SqlValue[] = [];
-    if (typeof body.starred === "boolean") {
-      sets.push("starred = ?");
-      params.push(body.starred ? 1 : 0);
+    const body = await jsonObject<ItemStateBody>(c);
+    // P2-4：双写入口必须封死。同时带 ADMIN_TOKEN 与登录 cookie 时，这个接口写 items 全局列，
+    // 而列表/详情/统计对有登录用户的请求一律读 user_item_states —— 写一处读另一处，
+    // 管理员点完收藏，自己刷新就「消失」（审查实测：PATCH 200、items 被改、user_item_states 无行、
+    // 随后详情 starred:false）。
+    //
+    // 判据必须是「有 user 会话**且不是管理员**」（审查 R2-P1-1）：
+    // 前端 installAuthFetch 对所有 /api/* 自动附 Bearer ADMIN_TOKEN，管理员在浏览器里登录过成员账号
+    // 就同时带 cookie + token；旧判据只看 user 会话，于是「管理员用管理面板点关闭」被 400 挡掉，
+    // 而错误文案让管理员改走 /api/me —— 那条只写个人视图、站点条目仍然是 active，照做也修不好。
+    // 管理员带不带 cookie 都该拿到管理语义；普通登录用户才必须走 /api/me/*。
+    const requester = identityOf(c);
+    if (requester.user && !requester.isAdmin) {
+      return c.json({ error: "已登录用户的个人状态请用 /api/me/items/:id；管理动作请用 /api/admin/items/:id/classification（需 ADMIN_TOKEN）" }, 400);
     }
-    if (body.status && ["active", "ignored", "expired"].includes(body.status)) {
-      sets.push("status = ?");
-      params.push(body.status);
+    // items 上的这几列是自建站的「全局个人状态」，而公开站把同一个接口当作管理写入口（管理员改条目标题/状态）。
+    // 公开站只有管理员能走到这里，但不能让管理操作顺手改掉站长的个人喜好：只放行 status / read。
+    if (isPublicSite && (typeof body.starred === "boolean" || typeof body.liked === "boolean")) {
+      return c.json({ error: "公开站的收藏与点赞请用 /api/me/items/:id" }, 400);
     }
-    if (typeof body.read === "boolean") {
-      sets.push("read_at = ?");
-      params.push(body.read ? new Date().toISOString() : null);
-    }
-    if (!sets.length) return c.json({ error: "nothing to update" }, 400);
-    params.push(id);
-    run(`UPDATE items SET ${sets.join(", ")} WHERE id = ?`, ...params);
+    // 写入片段与 /api/self/items/:id 共用同一份（见 itemsStateAssignments）：两条路径的状态永远同步。
+    if (!writeItemsState(id, body)) return c.json({ error: "nothing to update" }, 400);
     if (typeof body.status === "string") resyncBlockedForItem(id);
     const row = get<ItemRow>("SELECT * FROM items WHERE id = ?", id);
-    return row ? c.json(shape(row)) : c.json({ error: "not found" }, 404);
+    return row ? c.json(shape(row, [], null, viewerOf(c))) : c.json({ error: "not found" }, 404);
   });
 
   app.post("/api/items/batch", async (c) => {
-    const body = (await c.req.json().catch(() => null)) as { ids?: number[]; action?: string } | null;
-    if (!body?.ids?.length || !body.action) return c.json({ error: "ids 与 action 必填" }, 400);
-    const ids = body.ids.filter((n) => Number.isInteger(n)).slice(0, 200);
-    if (!ids.length) return c.json({ updated: 0 });
-    const ph = ids.map(() => "?").join(",");
-    const now = new Date().toISOString();
-    switch (body.action) {
-      case "read":
-        run(`UPDATE items SET read_at = ? WHERE id IN (${ph})`, now, ...ids);
-        break;
-      case "unread":
-        run(`UPDATE items SET read_at = NULL WHERE id IN (${ph})`, ...ids);
-        break;
-      case "ignore":
-        run(`UPDATE items SET status = 'ignored' WHERE id IN (${ph})`, ...ids);
-        break;
-      case "restore":
-        run(`UPDATE items SET status = 'active' WHERE id IN (${ph})`, ...ids);
-        // 恢复 active 时重判一次屏蔽命中：过期期间命中行保留着，但规则可能已经改过
-        for (const itemId of ids) resyncBlockedForItem(itemId);
-        break;
-      default:
-        return c.json({ error: "unsupported action" }, 400);
+    const body = await jsonObject<{ ids?: unknown; action?: unknown }>(c);
+    if (!Array.isArray(body.ids) || !body.ids.length || typeof body.action !== "string" || !body.action) {
+      return c.json({ error: "ids 与 action 必填" }, 400);
     }
+    // 与 PATCH /api/items/:id 同一条口径（P2-4 + R2-P1-1）：非管理员的登录用户只能写 user_item_states，
+    // 这条批量入口会把状态写进 items 全局列 —— 双写入口必须一起堵；管理员带 cookie 不受影响。
+    const requester = identityOf(c);
+    if (requester.user && !requester.isAdmin) {
+      return c.json({ error: "已登录用户的个人状态请用 /api/me/items/batch；管理动作请用统计/管理接口（需 ADMIN_TOKEN）" }, 400);
+    }
+    // 与 /api/me/items/batch 统一（审查 R2-P1-2）：超过 200 显式 400，不再 slice(0,200) 静默丢弃。
+    if (body.ids.length > 200) return c.json({ error: "单次最多 200 条" }, 400);
+    const ids = body.ids.filter((n): n is number => Number.isInteger(n) && (n as number) > 0);
+    if (!ids.length) return c.json({ updated: 0 });
+    // 与 /api/me/items/batch、/api/self/items/batch 统一（审查 R3-P2-3）：id 不存在必须显式 404，
+    // 而不是 UPDATE 命中 0 行后照常回 200 {"updated":N} —— 那个 N 是谎报，运维会误以为改成功了。
+    const unique = [...new Set(ids)];
+    const known = new Set(
+      all<{ id: number }>(`SELECT id FROM items WHERE id IN (${unique.map(() => "?").join(",")})`, ...unique).map((r) => r.id),
+    );
+    const missing = unique.filter((itemId) => !known.has(itemId));
+    if (missing.length) {
+      return c.json({ error: `条目不存在：${missing.slice(0, 5).join(", ")}${missing.length > 5 ? " 等" : ""}`, missing: missing.length }, 404);
+    }
+    // 与 PATCH /api/items/:id 同一条口径：公开站上 items.liked 是站长的个人喜好，管理动作不能顺手改。
+    const statusAction = body.action === "like" || body.action === "unlike";
+    if (isPublicSite && statusAction) return c.json({ error: "公开站的收藏与点赞请用 /api/me/items/:id" }, 400);
+    // 与 /api/self/items/batch 共用同一份动作表（见 itemsBatchAssignments）：两边不会写岔。
+    if (!writeItemsStateBatch(ids, body.action, resyncBlockedForItem)) {
+      return c.json({ error: "unsupported action" }, 400);
+    }
+    return c.json({ ok: true, updated: ids.length });
+  });
+
+  /* ================================================================== *
+   * 自建站：个人状态写入口（/api/self/*）
+   *
+   * 为什么需要它：自建站和公开站一样，个人状态只有一份（没登录时就是 items 上那几列），
+   * 但 /api/items/:id 在自建站属于「管理写入口」——production 部署且没配 ADMIN_TOKEN 时整个管理区锁死，
+   * 于是点赞/收藏/标已读全都写不进去。这里开一条对等的替代通道：
+   *   - 纯个人列（starred/starred_at、liked/liked_at、read_at）走 itemsStateAssignments，
+   *     但请求体必须先过 pickPersonalColumns —— 那份片段含 status 分支，原始 body 直接喂进去
+   *     会绕过下面的受限校验（审查 R3-P0-1）；
+   *   - status 是**受限**字段：只允许 active <-> ignored 的「不想看 / 恢复」往返，
+   *     且只对当前状态本来就是 active 或 ignored 的条目生效（见 writePersonalVisibility）；
+   *     expired（到期下线）与 review（待复核）一律 400 —— 那是站点内容状态，不是用户偏好。
+   *     这条限制不能靠「先写个人列」实现，必须先校验再写，两步同事务（否则校验前状态已被改写）；
+   *   - 站点配了 ADMIN_TOKEN 就必须带它（401），没设密码的自建站保持开放（向后兼容）；
+   *   - 鉴权位置在 loginWallReject 之后、管理区门禁之前；注意自建站 loginWallActive() 恒 false，
+   *     所以匿名者能走到这里，真正的闸是上面的 token 与受限 status；
+   *   - 只认 SITE_MODE=selfhost，公开站一律 404（不是 403：不暴露路径存在性）。
+   * 公开站已登录用户走 /api/me/*，URL 里带 me 才读得出「这是谁的数据」。
+   * 单条写入片段与 /api/items/* 共用 itemsStateAssignments（写入前先剔除 status）；
+   * 批量动作表**不共用**（itemsBatchAssignments 含 unrestricted 的 ignore/restore，
+   * 个人通道的 ignore/restore 走下面那段独立的受限实现）。
+   * ================================================================== */
+
+  app.patch("/api/self/items/:id", async (c) => {
+    const id = Number(c.req.param("id"));
+    if (!Number.isSafeInteger(id) || id < 1) return c.json({ error: "条目 ID 无效" }, 400);
+    const body = await jsonObject<ItemStateBody>(c);
+    // status 是**受限**字段：只允许 active <-> ignored 的「不想看 / 恢复」往返，
+    // expired / review 这类站点内容状态一律拒绝（见 writePersonalVisibility）。
+    // 静默丢弃会让前端以为「关闭成功」，所以显式 400 并说清原因。
+    const wantsStatus = hasStatusField(body);
+    if (wantsStatus && body.status !== "active" && body.status !== "ignored") {
+      return c.json({ error: "个人通道只能把条目标为 ignored 或恢复 active；expired / review 属于站点内容状态，请用管理入口" }, 400);
+    }
+    // 个人列必须是**剔除 status 的副本**：writeItemsState 与 /api/items 共用 itemsStateAssignments，
+    // 那份片段含 status 分支；直接喂原始 body 会先把 expired/review 改成 active/ignored，
+    // 让紧接着的受限校验形同虚设（审查 R3-P0-1，实测可复活 expired）。
+    const personal = pickPersonalColumns(body);
+    const writable = SELF_WRITABLE_KEYS.some((key) => typeof personal[key] === "boolean");
+    if (!writable && !wantsStatus) return c.json({ error: "nothing to update" }, 400);
+    if (!get("SELECT id FROM items WHERE id = ?", id)) return c.json({ error: "not found" }, 404);
+    // 两步放进同一个事务：受限可见性先做（被拒就一步都不写），再写个人列；
+    // 任何一步抛错整体回滚，不会留下「starred 已落库、status 被拒」的半写（审查 R3-P2-2）。
+    let statusBlocked = false;
+    tx(() => {
+      if (wantsStatus) {
+        if (!writePersonalVisibility(id, body.status as "active" | "ignored")) {
+          statusBlocked = true;
+          return;
+        }
+      }
+      if (writable) writeItemsState(id, personal);
+    });
+    if (statusBlocked) {
+      return c.json({ error: "这条当前的状态是 expired 或 review，不能从个人通道改；请用管理入口 /api/items/:id" }, 400);
+    }
+    const row = get<ItemRow>("SELECT * FROM items WHERE id = ?", id);
+    return row ? c.json(shape(row, [], null, viewerOf(c))) : c.json({ error: "not found" }, 404);
+  });
+
+  app.post("/api/self/items/batch", async (c) => {
+    const body = await jsonObject<{ ids?: unknown; action?: unknown }>(c);
+    if (!Array.isArray(body.ids) || !body.ids.length || typeof body.action !== "string" || !body.action) {
+      return c.json({ error: "ids 与 action 必填" }, 400);
+    }
+    // 与 /api/me/items/batch 同一套边界（审查 R2-P1-2）：超过 200 显式 400，不静默截断——
+    // 匿名通道返回 updated:200 而实际只写 200 条，会让「全部标为已读」的提示骗人。
+    if (body.ids.length > 200) return c.json({ error: "单次最多 200 条" }, 400);
+    const ids = body.ids.filter((n): n is number => Number.isInteger(n) && (n as number) > 0);
+    if (!ids.length) return c.json({ updated: 0 });
+    // 动作白名单：ignore/restore 走受限的「不想看」通道（只对 active<->ignored 生效，见 writePersonalVisibility），
+    // 其余是纯个人列动作。expired / review 的复活不在这条通道里。
+    const SELF_ACTIONS = ["read", "unread", "like", "unlike", "ignore", "restore"] as const;
+    if (!(SELF_ACTIONS as readonly string[]).includes(body.action)) {
+      return c.json({ error: "不支持的动作" }, 400);
+    }
+    const unique = [...new Set(ids)];
+    const known = new Set(
+      all<{ id: number }>(`SELECT id FROM items WHERE id IN (${unique.map(() => "?").join(",")})`, ...unique).map((r) => r.id),
+    );
+    const missing = unique.filter((itemId) => !known.has(itemId));
+    if (missing.length) {
+      return c.json({ error: `条目不存在：${missing.slice(0, 5).join(", ")}${missing.length > 5 ? " 等" : ""}`, missing: missing.length }, 404);
+    }
+    const now = new Date().toISOString();
+    // 受限动作先算好「哪些条目允许改」：expired / review 不参与 ignore/restore，
+    // 整批里只要有一条不允许就整批拒绝（与「缺失 id → 404 整批不写」同一套原子语义）。
+    if (body.action === "ignore" || body.action === "restore") {
+      const next = body.action === "ignore" ? "ignored" : "active";
+      const rows = all<{ id: number; status: string }>(
+        `SELECT id, status FROM items WHERE id IN (${unique.map(() => "?").join(",")})`,
+        ...unique,
+      );
+      const blocked = rows.filter((r) => r.status !== "active" && r.status !== "ignored");
+      if (blocked.length) {
+        return c.json({
+          error: `有 ${blocked.length} 条当前不是 active/ignored（expired 或 review），不能从个人通道改；请用管理入口`,
+          blocked: blocked.slice(0, 5).map((r) => r.id),
+        }, 400);
+      }
+      tx(() => {
+        for (const itemId of ids) {
+          // restore 必须同时清软删标记，否则 retention 软删过的条目恢复后仍然不可见（R3-P1-1）
+          run(
+            "UPDATE items SET status = ?, ignored_at = ?, deleted_at = CASE WHEN ? = 'active' THEN NULL ELSE deleted_at END WHERE id = ?",
+            next,
+            next === "ignored" ? now : null,
+            next,
+            itemId,
+          );
+        }
+      });
+      for (const itemId of ids) resyncBlockedForItem(itemId);
+      return c.json({ ok: true, updated: ids.length });
+    }
+    tx(() => {
+      for (const itemId of ids) writeItemsState(itemId, body.action === "read" ? { read: true } : body.action === "unread" ? { read: false } : body.action === "like" ? { liked: true } : { liked: false });
+    });
     return c.json({ ok: true, updated: ids.length });
   });
 
@@ -1507,6 +2039,20 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const viewer = identityOf(c);
     const queryScope: QueryScope = { userId: viewer.user?.id ?? null, publicMode: viewer.siteMode === "public" };
     const statsCutoff = new Date(Date.now() - 14 * 86_400_000).toISOString();
+    /**
+     * 游客个人口径（审查 R2-P1-4 / R8 的剩余部分）：
+     * 公开站未登录访客既看不到站长的全局个人列，也看不到隐藏分类。
+     * 列表 / 详情 / RSS / 日报 / 热点早已过 guestHiddenClause，只有 /api/stats 的聚合漏了 ——
+     * 无筛选时 byCategory 直接把 pan:6 给出去（列表里这些条目是藏的），
+     * unread 则读 items.read_at（站长读过几条能被反推）。
+     * 这里把「隐藏分类」下推到每一条聚合；unread 在游客分支改用「可见的 active 条数」
+     * （buildItemsQuery 里 q.unread 对游客本来就是 no-op，两侧口径要一致）。
+     * 自建站 / 已登录用户 guestHiddenClause 返回 null，聚合 SQL 与改动前逐字节一致。
+     */
+    const guestHidden = guestHiddenClause({ publicMode: queryScope.publicMode, userId: queryScope.userId });
+    const guestFilter = guestHidden ? guestHidden.clause : "";
+    const guestFilterSql = guestFilter ? ` AND ${guestFilter}` : "";
+    const guestParams = guestHidden?.params ?? [];
     const totals = get<{
       total: number;
       active: number;
@@ -1527,9 +2073,10 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
               SUM(CASE WHEN ai_keep = 0 THEN 1 ELSE 0 END) AS aiRejected,
               SUM(CASE WHEN ai_keep = 1 AND COALESCE(obtain,'free') = 'free' AND COALESCE(published_at, first_seen_at) >= ? THEN 1 ELSE 0 END) AS cleanFree,
               SUM(CASE WHEN status='active' AND read_at IS NULL THEN 1 ELSE 0 END) AS unread
-       FROM items`,
+       FROM items WHERE deleted_at IS NULL${guestFilterSql}`,
       new Date().toISOString(),
       statsCutoff,
+      ...guestParams,
     );
 
     const hasChannelFilter = Boolean(
@@ -1549,22 +2096,31 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         ...params,
       );
     } else {
+      // 无筛选分支：以前完全不过 guestHiddenClause，游客能拿到隐藏分类的名字与条数（R2-P1-4 证据 pan:6）。
       byCategory = all<{ category: string | null; n: number }>(
-        "SELECT category, COUNT(*) AS n FROM items WHERE status='active' GROUP BY category ORDER BY n DESC",
+        `SELECT category, COUNT(*) AS n FROM items WHERE status='active' AND deleted_at IS NULL${guestFilterSql} GROUP BY category ORDER BY n DESC`,
+        ...guestParams,
       );
     }
     const byKind = all<{ kind: string | null; n: number }>(
-      "SELECT COALESCE(kind, 'freebie') AS kind, COUNT(*) AS n FROM items WHERE status='active' GROUP BY kind ORDER BY n DESC",
+      `SELECT COALESCE(kind, 'freebie') AS kind, COUNT(*) AS n FROM items WHERE status='active' AND deleted_at IS NULL${guestFilterSql} GROUP BY kind ORDER BY n DESC`,
+      ...guestParams,
     );
     const bySource = all<{ source_id: string; n: number }>(
-      "SELECT source_id, COUNT(*) AS n FROM items WHERE status='active' GROUP BY source_id ORDER BY n DESC",
+      `SELECT source_id, COUNT(*) AS n FROM items WHERE status='active' AND deleted_at IS NULL${guestFilterSql} GROUP BY source_id ORDER BY n DESC`,
+      ...guestParams,
     );
+    // last24h 同样要过游客口径：它的语义是「最近一天新增多少条」，游客能看到的条目里
+    // 不该包含隐藏分类；不过滤就能用「总数 - 可见分类之和」反推出隐藏分类的日增量
+    // （审查 R3-P3-1：R8 声称「隐藏分类下推到每一条聚合」，而这里和下面的 price 都漏了）。
     const last24h = get<{ n: number }>(
-      "SELECT COUNT(*) AS n FROM items WHERE COALESCE(published_at, first_seen_at) >= ?",
+      `SELECT COUNT(*) AS n FROM items WHERE COALESCE(published_at, first_seen_at) >= ? AND deleted_at IS NULL${guestFilterSql}`,
       new Date(Date.now() - 86_400_000).toISOString(),
+      ...guestParams,
     );
     const id = identityOf(c);
-    const pubUser = id.siteMode === "public" ? (id.user?.id ?? null) : null;
+    // 与列表 / 详情同一口径：有登录用户就统计该用户的个人状态。
+    const pubUser = id.user?.id ?? null;
     const userTotals = pubUser
       ? get<{ starred: number; hidden: number; read: number }>(
           "SELECT SUM(starred) AS starred, SUM(hidden) AS hidden, SUM(CASE WHEN read_at IS NOT NULL THEN 1 ELSE 0 END) AS read FROM user_item_states WHERE user_id = ?",
@@ -1576,14 +2132,26 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         ? (get<{ n: number }>("SELECT COUNT(*) AS n FROM user_block_rules WHERE user_id = ? AND enabled = 1", pubUser)?.n ?? 0)
         : (get<{ n: number }>("SELECT COUNT(*) AS n FROM block_rules WHERE enabled = 1")?.n ?? 0);
 
+    // P3-2：当前访问者不是 items 全局个人列的主人时（公开站任何人 / 有登录用户 /
+    // 自建站开了登录的匿名访客，见 globalStateHidden），列表/详情/related 都已经清零，
+    // 统计聚合不能漏 —— 否则 tourists 能反推站长收藏/读过多少条。
+    // 只清 starred / unread 这两个个人口径字段：total/active/expired 等是站点内容量。
+    // 自建站未登录且没开登录时必须保持原样：那种形态下 items 这几列就是「本人」的状态。
+    const guestStarredHidden = !pubUser && globalStateHidden(viewer);
     return c.json({
       totals: {
         total: totals?.total ?? 0,
         active: totals?.active ?? 0,
-        starred: userTotals ? (userTotals.starred ?? 0) : (totals?.starred ?? 0),
+        starred: userTotals ? (userTotals.starred ?? 0) : guestStarredHidden ? 0 : (totals?.starred ?? 0),
         expired: totals?.expired ?? 0,
         withCodes: totals?.withCodes ?? 0,
-        unread: userTotals ? (totals?.active ?? 0) - (userTotals.read ?? 0) : (totals?.unread ?? 0),
+        // 不是本人时没有服务端已读状态：items.read_at 是站长的，直接返回会让「站长读过几条」被反推。
+        // 与 buildItemsQuery 里 q.unread 对游客是 no-op 的口径一致 → 恒返回可见的 active 条数。
+        unread: userTotals
+          ? (totals?.active ?? 0) - (userTotals.read ?? 0)
+          : guestStarredHidden
+            ? (totals?.active ?? 0)
+            : (totals?.unread ?? 0),
         last24h: last24h?.n ?? 0,
         blockRules,
         aiKept: totals?.aiKept ?? 0,
@@ -1593,12 +2161,14 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       byCategory,
       byKind,
       bySource,
+      // 价格分布同理：只统计当前访问者可见的条目，否则隐藏分类的价格结构也能被反推。
       price: get<{ free: number; under5: number; under10: number; known: number }>(
         `SELECT SUM(CASE WHEN is_free = 1 OR price = 0 THEN 1 ELSE 0 END) AS free,
                 SUM(CASE WHEN price IS NOT NULL AND price > 0 AND price <= 5 THEN 1 ELSE 0 END) AS under5,
                 SUM(CASE WHEN price IS NOT NULL AND price > 5 AND price <= 10 THEN 1 ELSE 0 END) AS under10,
                 SUM(CASE WHEN price IS NOT NULL OR is_free = 1 THEN 1 ELSE 0 END) AS known
-         FROM items WHERE status = 'active'`,
+         FROM items WHERE status = 'active' AND deleted_at IS NULL${guestFilterSql}`,
+        ...guestParams,
       ),
       features: { ai: aiEnabled, push: pushEnabled, pushChannel: config.pushChannel },
     });
@@ -1795,6 +2365,56 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     return c.json({ ...report, counts: itemCounts() });
   });
 
+  /* ---- 软删条目的找回（审查 R3-P1-1：ignoredDays 现在是软删，必须给出恢复通道） ---- */
+  /**
+   * 列出被 retention 软删的条目。
+   *
+   * 软删取代物理删除的前提是「能恢复」——没有这条查询，deleted_at 非空的行就是既
+   * 看不见也找不回的垃圾。列表按软删时间倒序，只给摘要字段（正文/原帖链接走详情）。
+   */
+  app.get("/api/retention/soft-deleted", (c) => {
+    const limit = Math.min(Math.max(Math.floor(Number(c.req.query("limit") ?? 50)), 1), 200);
+    const offset = Math.max(Math.floor(Number(c.req.query("offset") ?? 0)), 0);
+    const total = get<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE deleted_at IS NOT NULL")?.n ?? 0;
+    const items = all<{ id: number; title: string; category: string | null; source_id: string; deleted_at: string; published_at: string | null; first_seen_at: string }>(
+      `SELECT id, title, category, source_id, deleted_at, published_at, first_seen_at
+         FROM items WHERE deleted_at IS NOT NULL
+        ORDER BY deleted_at DESC, id DESC LIMIT ? OFFSET ?`,
+      limit,
+      offset,
+    );
+    return c.json({ total, limit, offset, items });
+  });
+
+  /**
+   * 恢复被软删的条目：清 deleted_at 并把 status 拉回 active。
+   *
+   * 为什么必须同时改 status：软删的对象是「用户亲手关闭」的条目（status='ignored'），
+   * 只清 deleted_at 会让它立刻以 ignored 的身份回到「已关闭」视图——对用户来说等于没恢复。
+   * 恢复是管理动作（需要管理员），与「用户自己点恢复」的 /api/items 路径语义一致。
+   */
+  app.post("/api/retention/restore", async (c) => {
+    const body = await jsonObject<{ ids?: unknown }>(c);
+    if (!Array.isArray(body.ids) || !body.ids.length) return c.json({ error: "ids 必填" }, 400);
+    if (body.ids.length > 200) return c.json({ error: "单次最多 200 条" }, 400);
+    const ids = [...new Set(body.ids.filter((n): n is number => Number.isInteger(n) && (n as number) > 0))];
+    if (!ids.length) return c.json({ updated: 0 });
+    const known = new Set(
+      all<{ id: number }>(`SELECT id FROM items WHERE id IN (${ids.map(() => "?").join(",")}) AND deleted_at IS NOT NULL`, ...ids).map((r) => r.id),
+    );
+    const missing = ids.filter((itemId) => !known.has(itemId));
+    if (missing.length) {
+      return c.json({ error: `${missing.length} 条不在软删列表中（可能已被恢复或从未软删）`, missing: missing.slice(0, 5) }, 404);
+    }
+    const info = run(
+      `UPDATE items SET deleted_at = NULL, status = 'active', ignored_at = NULL
+        WHERE id IN (${ids.map(() => "?").join(",")}) AND deleted_at IS NOT NULL`,
+      ...ids,
+    );
+    for (const itemId of ids) resyncBlockedForItem(itemId);
+    return c.json({ ok: true, restored: Number(info.changes ?? 0), counts: itemCounts() });
+  });
+
   app.get("/api/push/preview", (c) => {
     return c.json(previewPush(Math.min(Math.max(Number(c.req.query("limit") ?? 6), 1), 12)));
   });
@@ -1927,7 +2547,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     }
     const rawItems = ids.length
       ? all<ItemRow>(
-          `SELECT ${guestHidden ? LIST_COLUMNS : "*"} FROM items WHERE id IN (${ids.map(() => "?").join(",")})` +
+          `SELECT ${guestHidden ? LIST_COLUMNS : "*"} FROM items WHERE id IN (${ids.map(() => "?").join(",")}) AND deleted_at IS NULL` +
             (digestFilters.length ? ` AND ${digestFilters.join(" AND ")}` : ""),
           ...ids,
           ...digestParams,
@@ -1971,8 +2591,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       text,
       count: items.length,
       items: applyUserStates(
-        items.map((r) => shape(r, subKeywords)),
-        id.siteMode === "public" ? (id.user?.id ?? null) : null,
+        items.map((r) => shape(r, subKeywords, null, viewerOf(c))),
+        id.user?.id ?? null,
       ),
     });
   });
@@ -2022,7 +2642,11 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const userId = currentUserId(c);
     const itemId = Number(c.req.param("id"));
     if (!Number.isFinite(itemId)) return c.json({ error: "bad id" }, 400);
-    const body = (await c.req.json().catch(() => ({}))) as { starred?: boolean; liked?: boolean; status?: string; read?: boolean };
+    // P2-6：先确认条目存在，再写。upsertUserState 的 INSERT 带 item_id 外键，
+    // 以前是「先写后查」：不存在的 id 直接抛 FK 违例，未捕获就是 500，
+    // 调用方既不知道是「条目没了」还是「服务端炸了」。现在先查后写，稳定返回 404。
+    if (!get("SELECT id FROM items WHERE id = ?", itemId)) return c.json({ error: "not found" }, 404);
+    const body = await jsonObject<{ starred?: boolean; liked?: boolean; status?: string; read?: boolean }>(c);
     const patch: { hidden?: boolean; starred?: boolean; liked?: boolean; read?: boolean } = {};
     if (typeof body.starred === "boolean") patch.starred = body.starred;
     if (typeof body.liked === "boolean") patch.liked = body.liked;
@@ -2033,25 +2657,46 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     upsertUserState(userId, itemId, patch);
     const row = get<ItemRow>("SELECT * FROM items WHERE id = ?", itemId);
     if (!row) return c.json({ error: "not found" }, 404);
-    const shaped = shape(row, loadUserSubscriptions(userId));
+    const shaped = shape(row, loadUserSubscriptions(userId), null, viewerOf(c));
     return c.json(applyUserStates([shaped], userId)[0]);
   });
 
   app.post("/api/me/items/batch", async (c) => {
     const userId = currentUserId(c);
-    const body = (await c.req.json().catch(() => null)) as { ids?: number[]; action?: string } | null;
-    if (!body?.ids?.length || !body.action) return c.json({ error: "ids 与 action 必填" }, 400);
-    const ids = body.ids.filter((n) => Number.isInteger(n)).slice(0, 200);
-    if (!ids.length) return c.json({ updated: 0 });
-    for (const itemId of ids) {
-      if (body.action === "read") upsertUserState(userId, itemId, { read: true });
-      else if (body.action === "unread") upsertUserState(userId, itemId, { read: false });
-      else if (body.action === "like") upsertUserState(userId, itemId, { liked: true });
-      else if (body.action === "unlike") upsertUserState(userId, itemId, { liked: false });
-      else if (body.action === "ignore") upsertUserState(userId, itemId, { hidden: true });
-      else if (body.action === "restore") upsertUserState(userId, itemId, { hidden: false });
-      else return c.json({ error: "unsupported action" }, 400);
+    const body = await jsonObject<{ ids?: unknown; action?: unknown }>(c);
+    if (!Array.isArray(body.ids) || !body.ids.length || typeof body.action !== "string" || !body.action) {
+      return c.json({ error: "ids 与 action 必填" }, 400);
     }
+    // P2-6：以前超限是 `slice(0, 200)` 之后照常执行并回 updated:200 —— 调用方以为 250 条全生效，
+    // 实际后 50 条静默丢弃。上限本身保持 200（前端一页最多几十条，够用），但超限必须显式报错。
+    if (body.ids.length > 200) return c.json({ error: "单次最多 200 条" }, 400);
+    const ids = body.ids.filter((n) => Number.isInteger(n));
+    if (!ids.length) return c.json({ updated: 0 });
+    // 动作白名单先判，避免「非法动作也开了事务」；语义与以前逐条 if/else 完全一致。
+    const ACTIONS = ["read", "unread", "like", "unlike", "ignore", "restore"] as const;
+    if (!(ACTIONS as readonly string[]).includes(body.action)) return c.json({ error: "unsupported action" }, 400);
+    // P2-6：先做存在性检查，把「条目不存在」变成确定的 404，而不是写一半再抛 FK 违例 500。
+    // 去重后再比：重复 id 会被 UPSERT 幂等吃掉，不能因此误判成「缺条目」。
+    const unique = [...new Set(ids)];
+    const known = new Set(
+      all<{ id: number }>(`SELECT id FROM items WHERE id IN (${unique.map(() => "?").join(",")})`, ...unique).map((r) => r.id),
+    );
+    const missing = unique.filter((itemId) => !known.has(itemId));
+    if (missing.length) {
+      return c.json({ error: `条目不存在：${missing.slice(0, 5).join(", ")}${missing.length > 5 ? " 等" : ""}`, missing: missing.length }, 404);
+    }
+    // P2-6：整体包进 tx()。以前逐条 upsert，中途抛错时前面几条已写入、后面一条没写，
+    // 非原子且状态不可预测。现在要么全成，要么整体回滚。
+    tx(() => {
+      for (const itemId of ids) {
+        if (body.action === "read") upsertUserState(userId, itemId, { read: true });
+        else if (body.action === "unread") upsertUserState(userId, itemId, { read: false });
+        else if (body.action === "like") upsertUserState(userId, itemId, { liked: true });
+        else if (body.action === "unlike") upsertUserState(userId, itemId, { liked: false });
+        else if (body.action === "ignore") upsertUserState(userId, itemId, { hidden: true });
+        else if (body.action === "restore") upsertUserState(userId, itemId, { hidden: false });
+      }
+    });
     return c.json({ ok: true, updated: ids.length });
   });
 
@@ -2074,6 +2719,27 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     if (ownPatterns.size + patterns.filter((s) => !ownPatterns.has(s)).length > 100) return c.json({ error: "合并后屏蔽规则超过 100 条，请先整理规则" }, 400);
     const clean = (arr: unknown): number[] =>
       Array.isArray(arr) ? arr.filter((n): n is number => Number.isInteger(n) && n > 0).slice(0, 500) : [];
+    // 存在性检查（与 /api/me/items/batch 同口径）：upsertUserState 的 INSERT 带 item_id 外键，
+    // 客户端 localStorage 里的旧 id 早已被 retention 清掉时，以前会在 tx 里抛 FK 违例 →
+    // 未捕获的 500（审查 R3-probe：import-guest 含不存在 id 返回 500）。
+    // 这里去重后整批检查：本机数据只要有一条过期就明确 400 并说明，让前端提示「清理本机偏好后重试」，
+    // 而不是把 500 当网络错误、反复重试同一份脏数据。
+    const known = new Set(
+      all<{ id: number }>(
+        `SELECT id FROM items WHERE id IN (${[...new Set([...clean(body.hidden), ...clean(body.starred), ...clean(body.read)])].map(() => "?").join(",") || "NULL"})`,
+        ...[...new Set([...clean(body.hidden), ...clean(body.starred), ...clean(body.read)])],
+      ).map((r) => r.id),
+    );
+    const stale = [...new Set([...clean(body.hidden), ...clean(body.starred), ...clean(body.read)])].filter((id) => !known.has(id));
+    if (stale.length) {
+      return c.json(
+        {
+          error: `有 ${stale.length} 条本机偏好对应的条目已不存在（可能已被清理）：${stale.slice(0, 5).join(", ")}${stale.length > 5 ? " 等" : ""}。请清除本机偏好后重试`,
+          stale: stale.length,
+        },
+        400,
+      );
+    }
     let imported = 0;
     tx(() => {
       for (const id of clean(body.hidden)) { upsertUserState(userId, id, { hidden: true }); imported += 1; }
