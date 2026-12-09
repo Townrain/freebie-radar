@@ -36,6 +36,7 @@ async function runScenario(scenario: string): Promise<number> {
   const { config, adminLocked } = await import("../src/server/config.ts");
   const { getAccessControl } = await import("../src/server/access.ts");
   const { Hono } = await import("hono");
+  const { all } = db;
 
   const app = new Hono();
   db.migrate();
@@ -566,6 +567,66 @@ async function runScenario(scenario: string): Promise<number> {
       afterBlocked.totals.last24h === beforeBlocked.totals.last24h,
       "before=" + beforeBlocked.totals.last24h + " after=" + afterBlocked.totals.last24h,
     );
+    // ---- 终轮复验：管理员对 AI 关闭项再点一次「关闭」不得改写归因 ----
+    // 复现路径（真实后果链）：管理凭据单条 / 批量各关一次 → ignored_by 从 'ai' 变 'user'
+    // → 清理预演从「硬删」变「软删」→ 「清理全局个人状态」把它恢复成 active 上线，
+    // 也就是「AI 判定要丢的内容，管理员多点一次关闭反而复活」。
+    const adminPatch = async (path: string, payload: unknown) =>
+      app.request(path, {
+        method: path.endsWith("/batch") ? "POST" : "PATCH",
+        headers: { ...json, authorization: "Bearer " + config.adminToken },
+        body: JSON.stringify(payload),
+      });
+    seed(420, "software", "ignored", { ignoredAt: old, ignoredBy: "ai", publishedAt: old });
+    seed(421, "software", "ignored", { ignoredAt: old, ignoredBy: "ai", publishedAt: old });
+    const beforeIgnoredAt = db.get<{ ignored_at: string | null }>("SELECT ignored_at FROM items WHERE id = 420")?.ignored_at;
+    const singleTouch = await adminPatch("/api/items/420", { status: "ignored" });
+    check("终轮 管理单条重复关闭返回 2xx（幂等，不该报错）", singleTouch.status === 200, "status=" + singleTouch.status);
+    const batchTouch = await adminPatch("/api/items/batch", { ids: [421], action: "ignore" });
+    check("终轮 管理批量重复关闭返回 2xx", batchTouch.status === 200, "status=" + batchTouch.status);
+    const touchRows = all<{ id: number; status: string; ignored_by: string | null; ignored_at: string | null; deleted_at: string | null }>(
+      "SELECT id, status, ignored_by, ignored_at, deleted_at FROM items WHERE id IN (420, 421) ORDER BY id",
+    );
+    check(
+      "终轮 单条与批量都不得把 AI 归因改写成 'user'",
+      touchRows.every((r) => r.ignored_by === "ai"),
+      JSON.stringify(touchRows),
+    );
+    check(
+      "终轮 重复关闭不改行为时间（幂等）",
+      touchRows[0]?.ignored_at === beforeIgnoredAt,
+      "before=" + beforeIgnoredAt + " after=" + touchRows[0]?.ignored_at,
+    );
+    check("终轮 重复关闭不动 deleted_at", touchRows.every((r) => r.deleted_at === null), JSON.stringify(touchRows));
+    // 清理预演必须仍是「硬删」（读的是 ignored_by，不改写才成立）
+    const afterTouchPreview = runCleanup(getRetention(), true);
+    check(
+      "终轮 清理预演仍判为 AI 硬删，而不是人工软删",
+      (afterTouchPreview.deleted["AI 判定关闭的条目"] ?? 0) >= 2 && (afterTouchPreview.deleted["手动关闭的条目（软删）"] ?? 0) === 0,
+      JSON.stringify({ ai: afterTouchPreview.deleted["AI 判定关闭的条目"], soft: afterTouchPreview.deleted["手动关闭的条目（软删）"] }),
+    );
+    // 公开站默认的「清理全局个人状态」不得把它们恢复上线
+    const purgeAgain = await app.request("/api/admin/items/purge-global-state", {
+      method: "POST",
+      headers: { ...json, authorization: "Bearer " + config.adminToken },
+      body: JSON.stringify({}),
+    });
+    const touchPurgeBody = (await purgeAgain.json()) as { ok?: boolean; restoredIgnored?: number };
+    check("终轮 清理全局个人状态不恢复 AI 关闭项", touchPurgeBody.restoredIgnored === 0, JSON.stringify(touchPurgeBody));
+    check(
+      "终轮 重复关闭后条目仍是 ignored（没有被清理解锁上线）",
+      all<{ id: number; status: string }>("SELECT id, status FROM items WHERE id IN (420, 421)").every((r) => r.status === "ignored"),
+      JSON.stringify(all<{ id: number; status: string }>("SELECT id, status FROM items WHERE id IN (420, 421)")),
+    );
+    // 正向对照：active → ignored 仍然写人工来源（保留策略据此软删而不是硬删）
+    seed(422);
+    await adminPatch("/api/items/422", { status: "ignored" });
+    check(
+      "终轮 active → ignored 仍然落人工来源 'user'",
+      db.get<{ ignored_by: string | null }>("SELECT ignored_by FROM items WHERE id = 422")?.ignored_by === "user",
+      JSON.stringify(db.get<{ ignored_by: string | null }>("SELECT ignored_by FROM items WHERE id = 422")),
+    );
+    db.run("DELETE FROM block_rules WHERE pattern = ?", "屏蔽词样本");
   }
 
   if (scenario === "selfhost-dev-login") {

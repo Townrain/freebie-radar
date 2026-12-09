@@ -429,17 +429,23 @@ function itemsStateAssignments(body: ItemStateBody, now: string): { sets: string
   if (body.status && ["active", "ignored", "expired"].includes(body.status)) {
     sets.push("status = ?");
     params.push(body.status);
-    // 关闭写行为时间；恢复必须清掉：残留的 ignored_at 会让下一次「AI 置 ignored」被当成用户负反馈。
-    sets.push("ignored_at = ?");
-    params.push(body.status === "ignored" ? now : null);
-    // 关闭来源（审查必改第 1 条）：保留策略只对「能证明是 AI 关的」条目硬删，
-    // 所以人工关闭必须显式落 'user'，恢复/下线一律清空。少了这句，人工关闭的条目会以
-    // 「来源不明」落到软删分支（不会丢数据，但「哪些是用户痕迹」就无从判断了）。
-    sets.push("ignored_by = ?");
-    params.push(body.status === "ignored" ? "user" : null);
-    // 恢复上线必须一并清软删标记：retention 把「用户关闭」的条目软删（deleted_at 非空）后，
-    // 只改 status 而不清它，条目仍然不在任何列表里（审查 R3-P1-1）。
-    if (body.status === "active") sets.push("deleted_at = NULL");
+    if (body.status === "ignored") {
+      // 幂等关闭（终轮复验）：只有 **active → ignored** 这一跳才写「人工关闭」的行为时间与来源。
+      // 对已经 ignored 的条目再关一次（重复点击 / 批量重放 / 管理员接管后重试）必须原样保留：
+      // 以前无条件写 'user'，把 AI 判噪的 'ai' 洗成人工来源 → 清理预演从「硬删」变成「软删」→
+      // 公开站的「清理全局个人状态」随即把它恢复成 active 上线，AI 判定要丢的内容反而被放出来。
+      // SQLite 的 SET 表达式读到的是**更新前**的旧行，所以 CASE 判的就是原状态。
+      sets.push("ignored_at = CASE WHEN status = 'ignored' THEN ignored_at ELSE ? END");
+      params.push(now);
+      sets.push("ignored_by = CASE WHEN status = 'ignored' THEN ignored_by ELSE 'user' END");
+    } else {
+      // 恢复 / 下线：清行为时间与来源（溯源只在关闭态有意义）。
+      // 恢复必须一并清软删标记：retention 把「用户关闭」的条目软删（deleted_at 非空）后，
+      // 只改 status 而不清它，条目仍然不在任何列表里（审查 R3-P1-1）。
+      sets.push("ignored_at = ?", "ignored_by = ?");
+      params.push(null, null);
+      if (body.status === "active") sets.push("deleted_at = NULL");
+    }
   }
   if (typeof body.read === "boolean") {
     sets.push("read_at = ?");
@@ -470,9 +476,20 @@ function itemsBatchAssignments(action: string, now: string): { sets: string[]; p
     case "unread":
       return { sets: ["read_at = NULL"], params: [], resync: false };
     case "ignore":
-      // ignored_at 是「关闭」这一行为的发生时间，个性化负反馈按它做衰减。
+      // ignored_at 是「关闭」这一行为的发生时间，个性化负反馈按它做衰减；
       // ignored_by='user' 是关闭来源（审查必改第 1 条）：保留策略只对 'ai' 硬删。
-      return { sets: ["status = 'ignored'", "ignored_at = ?", "ignored_by = 'user'"], params: [now], resync: false };
+      // 幂等关闭（终轮复验）：对已经是 ignored 的行必须原样保留这两列 —— 单条入口
+      // （itemsStateAssignments）用同一套 CASE，两条通道的语义不能分叉：
+      // 覆盖成 'user' 会让 AI 判噪的条目从「硬删」掉进「软删」，随后被 purge-global-state 恢复上线。
+      return {
+        sets: [
+          "status = 'ignored'",
+          "ignored_at = CASE WHEN status = 'ignored' THEN ignored_at ELSE ? END",
+          "ignored_by = CASE WHEN status = 'ignored' THEN ignored_by ELSE 'user' END",
+        ],
+        params: [now],
+        resync: false,
+      };
     case "restore":
       // 恢复必须连带清掉 ignored_at：只写 status='active' 会把「用户关闭」的时间戳留在行上，
       // 之后 AI 复核把同一条改回 ignored（不写 ignored_at）就被个性化误判成用户负反馈，
