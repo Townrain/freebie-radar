@@ -18,12 +18,26 @@ type Migration = string | ((conn: DatabaseSync) => void);
 
 /**
  * 自管事务的迁移：migrate() 不给它套外层事务，迁移体自己负责 BEGIN / COMMIT / ROLLBACK。
- * 唯一需要它的是 users 重建：`PRAGMA foreign_keys = OFF` 只能在事务外执行。
+ * 需要它的有两种：`PRAGMA foreign_keys = OFF` 只能在事务外执行（users 重建）；
+ * 以及自带事务、但必须把 `PRAGMA user_version` 一起提交的迁移（v44/v45 的结构修复）。
+ *
+ * `managesVersion: true` 表示迁移体**自己**在同一事务里推进 user_version，migrate() 不再补一句
+ * （见 selfManagedAtomic 与审查必改第 3 条：结构修复与版本号必须同生共死）。
  */
-type SelfManagedMigration = { selfManaged: true; run: (conn: DatabaseSync) => void };
+type SelfManagedMigration = {
+  selfManaged: true;
+  managesVersion?: true;
+  run: (conn: DatabaseSync, version: number) => void;
+};
 
-const selfManaged = (run: (conn: DatabaseSync) => void): SelfManagedMigration => ({ selfManaged: true, run });
+const selfManaged = (run: (conn: DatabaseSync, version: number) => void): SelfManagedMigration => ({ selfManaged: true, run });
 
+/** 自带事务、并且把 user_version 一起提交的自管迁移（结构修复类必须用它）。 */
+const selfManagedAtomic = (run: (conn: DatabaseSync, version: number) => void): SelfManagedMigration => ({
+  selfManaged: true,
+  managesVersion: true,
+  run,
+});
 /**
  * 「纯守卫型」迁移：迁移体自己用 PRAGMA table_info 判断列是否已存在，追加的 DDL 全是幂等的
  * （CREATE INDEX IF NOT EXISTS / DROP INDEX IF EXISTS），没有数据写入。
@@ -708,26 +722,38 @@ const MIGRATIONS: MigrationEntry[] = [
           于是 v44 直接 return，CHECK (id > 0) 永远不会落地（本仓库 dev DB 就是这个形态）。
      现在它按结构逐项补齐，不信任版本号：
        - users 缺列，或 DDL 里没有 CHECK (id > 0) → 重放 rebuildUsersTable()（幂等）；
-       - items 缺 liked / liked_at / starred_at / ignored_at → PRAGMA 守卫逐列补。
-     补齐后 migrate() 的结构自检必然通过，所以「uv 已是 44 但缺列」的库第一次启动就自愈。 */
-  selfManaged(structureRepairMigration),
+       - items 缺 liked / liked_at / starred_at / ignored_at / ignored_by / deleted_at → PRAGMA 守卫逐列补。
+     补齐后 migrate() 的结构自检必然通过，所以「uv 已是 44 但缺列」的库第一次启动就自愈。
+     v44/v45 的结构修复与 user_version 推进在**同一个事务**里（见 atomicStructureRepair）：
+     修复体中途失败时 users 重建与已补的列一起回滚，不会留下「结构半成品 + 版本号已前进」。 */
+  selfManagedAtomic(atomicStructureRepair),
   /* v45：v44 的救援 —— 上一版 v44 只重建 users，留下两类**已经**停在 uv=44 的存量库：
        1. 循环一次都不进、items 缺 starred_at/ignored_at（审查 P0-新-1 的 half-v43 库升级后就是它）；
        2. 13 列 users（含 password_hash）但没有 CHECK (id > 0)，v44 旧判据看到「不缺列」直接 return
           （审查 P1-新-1；本仓库 data/radar.db 实测就是这个形态）。
      这两类库永远拿不到 v44 的重跑机会，所以在 44→45 这一跳上原样再执行一遍同一份幂等修复体。
      修复体刻意与 v44 共用实现：单点逻辑，改一处两边都生效；重复执行安全（结构完整时只补索引）。 */
-  selfManaged(structureRepairMigration),
+  selfManagedAtomic(atomicStructureRepair),
   /* v46：items.deleted_at —— 「用户亲手关闭」的条目由 retention 做**软删**而不是物理删除。
      为什么（审查 R3-P1-1）：ignoredDays（默认 14 天）此前是一条 DELETE，而匿名者在自建站上
      本来就能把条目改成 ignored（/api/self 的个人通道）——等于任何人都能触发一次不可逆的物理删除。
      改成软删后：条目从用户可见面消失（列表 / 详情 / 统计都不再出现），但行还在库里，
      收藏关系、审计线索、标题都保留，管理入口 restore 即可原样恢复。
-     AI 判定关闭（status='ignored' 且 ignored_at IS NULL）的条目**仍然硬删**：
+     AI 判定关闭（items.ignored_by = 'ai'）的条目**仍然硬删**：
      那是机器判噪、不是用户痕迹，留着只会污染库；它们的恢复路径是 admin 重新判定，不是软删。
+     判据必须是「能证明是 AI 关的」（ignored_by 溯源列），不能再用 ignored_at 为空去推 ——
+     老库里所有「不想看」的 ignored_at 都为空，那样等于把历史人工关闭项整批硬删（审查必改第 1 条）。
      注意：软删的行不会被后续任何保留策略再删（见 retention.ts 的 plan 顺序与 deleted_at 条件），
      要真正清掉只能人工介入——这是「可逆」换来的空间代价，刻意为之。 */
   guarded(repairItemsSoftDeleteColumn),
+  /* v47：items.ignored_by（关闭来源：'user' / 'ai'，老库历史行 NULL）。
+     为什么必须新开一段、而不是只补进 v43（本仓库唯一一次「已发布形态」的例外，理由如下）：
+     迁移链只会跑 `current <= v < MIGRATIONS.length` 的那几段。v43 的修复体补列之后，
+     任何**已经**停在 v46 的库（本轮评审期间跑过这个未发布分支的 dev/测试库、以及复审者的本地库）
+     循环一次都不进，而 REQUIRED_COLUMNS 新增的这一项只能靠前向迁移补 —— 缺列 → 结构自检抛错 →
+     起不来。v47 就是那个前向出口：迁移体与 v43 共用 repairItemsBehaviorColumns（幂等，已存在则只删旧索引）。
+     对 v42~v45 及更老的库没有影响：它们本来就会在 v43/v44/v45 里补到这一列，v47 再跑一次是空操作。 */
+  guarded((conn) => repairItemsBehaviorColumns(conn)),
 ];
 
 /**
@@ -798,6 +824,9 @@ const REQUIRED_COLUMNS: { table: string; column: string }[] = [
   { table: "items", column: "liked_at" },
   { table: "items", column: "starred_at" },
   { table: "items", column: "ignored_at" },
+  // v43：关闭来源（'user' / 'ai'，老库历史行为 NULL）。保留策略只对能证明是 AI 关的条目硬删，
+  // 少了它「历史人工关闭项」就会被当成 AI 判噪整批删掉（审查必改第 1 条）。
+  { table: "items", column: "ignored_by" },
   { table: "items", column: "deleted_at" },
 ];
 
@@ -832,6 +861,34 @@ function missingRequiredColumns(conn: DatabaseSync): string[] {
  * 否则约束永远不落地（审查 P1-新-1）。
  */
 function rebuildUsersTable(conn: DatabaseSync): void {
+  // v41 的形态：自己关外键、自己开/提交事务（调用方在事务外）。
+  conn.exec("PRAGMA foreign_keys = OFF");
+  try {
+    conn.exec("BEGIN IMMEDIATE");
+    try {
+      rebuildUsersTableInTransaction(conn);
+      conn.exec("COMMIT");
+    } catch (err) {
+      try {
+        conn.exec("ROLLBACK");
+      } catch {
+        /* 事务可能已经提交或不处于事务中 */
+      }
+      throw err;
+    }
+  } finally {
+    conn.exec("PRAGMA foreign_keys = ON");
+  }
+}
+
+/**
+ * 重建 users 的**表操作**部分：调用方负责「关掉 foreign_keys」与「开/提交事务」。
+ *
+ * 拆出来是为了 v44/v45（审查必改第 3 条）：结构修复必须与 `PRAGMA user_version` 推进在**同一个事务**里，
+ * 否则注入一次建索引失败就会留下「users 已重建、列已补一半、版本号却停在 43/44」的半迁移 ——
+ * 下次启动循环一次都不进，半成品被永久固化。而 v41 的形态（自己 BEGIN/COMMIT）没法被外层事务包住。
+ */
+function rebuildUsersTableInTransaction(conn: DatabaseSync): void {
   if (!needsUsersRebuild(conn)) {
     // 守卫分支也要补齐两条部分唯一索引：迁移可能只跑到一半（老库刚加完列），
     // 索引不在这里补，就只能等下一次重建表。
@@ -846,10 +903,7 @@ function rebuildUsersTable(conn: DatabaseSync): void {
   const passwordSelect = `${oldUserColumns.includes("password_hash") ? "password_hash" : "NULL"}, ${
     oldUserColumns.includes("password_updated_at") ? "password_updated_at" : "NULL"
   }`;
-  conn.exec("PRAGMA foreign_keys = OFF");
-  try {
-    conn.exec("BEGIN IMMEDIATE");
-    conn.exec(`
+  conn.exec(`
       CREATE TABLE users_v41 (
         -- CHECK (id > 0) 与 v28 的建表 DDL 必须一致（personalize.ts 的哨兵 0 靠它保证不可达）；
         -- 老库只有经过这次重建才会带上它，见 v28 注释与审查 P2-d。
@@ -879,19 +933,8 @@ function rebuildUsersTable(conn: DatabaseSync): void {
       -- 与「先设密码者占用该用户名」的语义一致（同名时后设者 409，见 auth.ts）
       CREATE UNIQUE INDEX idx_users_password_username ON users(LOWER(username)) WHERE password_hash IS NOT NULL;
     `);
-    const dangling = conn.prepare("PRAGMA foreign_key_check").all();
-    if (dangling.length) throw new Error(`users 重建后出现 ${dangling.length} 条悬空外键引用`);
-    conn.exec("COMMIT");
-  } catch (err) {
-    try {
-      conn.exec("ROLLBACK");
-    } catch {
-      /* 事务可能已经提交或不处于事务中 */
-    }
-    throw err;
-  } finally {
-    conn.exec("PRAGMA foreign_keys = ON");
-  }
+  const dangling = conn.prepare("PRAGMA foreign_key_check").all();
+  if (dangling.length) throw new Error(`users 重建后出现 ${dangling.length} 条悬空外键引用`);
 }
 
 /** v41 的迁移体（重建 users，自管事务）。 */
@@ -934,14 +977,25 @@ function repairUserItemStatesLikedColumn(conn: DatabaseSync): void {
 }
 
 /**
- * items 的行为时间戳 liked_at / starred_at / ignored_at（v43；v44 补列时也走这里）。
- * 三列名字互不相同、判定互不依赖，所以快照取一次就够；后续若要加「依赖前一次 add 结果」
+ * items 的行为时间戳 liked_at / starred_at / ignored_at，以及「关闭是谁做的」溯源列
+ * ignored_by（v43；v44/v45 补列时也走这里）。
+ * 列名字互不相同、判定互不依赖，所以快照取一次就够；后续若要加「依赖前一次 add 结果」
  * 的逻辑，必须重新查表。缺哪列补哪列，已存在的列原样不动（重放安全）。
+ *
+ * ignored_by 为什么必须有（审查必改第 1 条）：保留策略要区分「用户亲手关闭」（软删，可恢复）
+ * 与「AI 判噪」（硬删）。此前用 `ignored_at IS NULL` 推断后者，而 v43 加列时**不回填历史行** ——
+ * 老库里所有「不想看」都是 ignored_at 为空，升级后第一次清理会把它们整批物理删除。
+ * 现在把来源显式落库：'user' / 'ai'；老库的历史行保持 NULL（来源不明）。
+ * 判据一律「只有能证明是 AI 关的才硬删」，NULL 按人工处理 —— 见 retention.ts 的两条 ignored 计划。
+ *
+ * 列而不是从 ai_keep 推：ai_keep 只说明 AI 对内容的判断，不能说明这条是谁关的
+ * （用户可以在 AI 说 keep=1 的条目上点「不想看」，AI 也可以把用户关掉的条目复判成 keep=0）。
+ *
  * 顺带删掉旧分支遗留的 idx_items_liked（没有任何查询按 liked 过滤）。
  */
 function repairItemsBehaviorColumns(conn: DatabaseSync): void {
   const columns = tableColumns(conn, "items");
-  for (const name of ["liked_at", "starred_at", "ignored_at"]) {
+  for (const name of ["liked_at", "starred_at", "ignored_at", "ignored_by"]) {
     if (!columns.includes(name)) conn.exec(`ALTER TABLE items ADD COLUMN ${name} TEXT`);
   }
   conn.exec("DROP INDEX IF EXISTS idx_items_liked");
@@ -977,13 +1031,47 @@ function structureRepairMigration(conn: DatabaseSync): void {
   if (!tableExists(conn, "users") || !tableExists(conn, "items")) return;
   // users：缺列**或**缺 CHECK 都要重建（判据见 needsUsersRebuild）。
   // rebuild 幂等：结构已完整时只补两条部分唯一索引，重复执行安全。
-  if (needsUsersRebuild(conn)) rebuildUsersTable(conn);
+  // 走 InTransaction 版本 —— 外层（atomicStructureRepair）已经开好事务并关掉外键，
+  // 这里再 BEGIN 一次会直接抛 "cannot start a transaction within a transaction"。
+  if (needsUsersRebuild(conn)) rebuildUsersTableInTransaction(conn);
   // user_item_states：liked 同样是 REQUIRED_COLUMNS 的一项，uv 越过 v40 的库只能从这里补。
   repairUserItemStatesLikedColumn(conn);
-  // items：REQUIRED_COLUMNS 里的 4 项，缺哪个补哪个（两个迁移体各自带 PRAGMA 守卫，重放安全）。
+  // items：REQUIRED_COLUMNS 里的 5 项，缺哪个补哪个（各迁移体自带 PRAGMA 守卫，重放安全）。
   repairItemsLikedColumn(conn);
   repairItemsBehaviorColumns(conn);
   repairItemsSoftDeleteColumn(conn);
+}
+
+/**
+ * v44 / v45 的迁移体：**结构修复与 user_version 推进在同一个事务里**（审查必改第 3 条）。
+ *
+ * 修的是什么：以前 v44/v45 是普通自管迁移 —— 结构修复在 autocommit 下逐条执行，版本号在它返回后才推进。
+ * 中途任何一步失败（例如建索引时名字被一张同名的表占住），users 重建与已补的列都已提交，
+ * 版本号却停在 43/44，下次启动循环一次都不进，半成品就永久固化了。
+ * 现在整段（外键关闭 → BEGIN IMMEDIATE → 结构修复 → 版本号 → COMMIT）要么全成要么全退。
+ *
+ * 为什么自带事务而不是让 migrate() 包：`PRAGMA foreign_keys = OFF` 在事务里是空操作，
+ * users 重建必须在事务外关外键。
+ */
+function atomicStructureRepair(conn: DatabaseSync, version: number): void {
+  conn.exec("PRAGMA foreign_keys = OFF");
+  try {
+    conn.exec("BEGIN IMMEDIATE");
+    try {
+      structureRepairMigration(conn);
+      conn.exec(`PRAGMA user_version = ${version}`);
+      conn.exec("COMMIT");
+    } catch (err) {
+      try {
+        conn.exec("ROLLBACK");
+      } catch {
+        /* 事务可能已因错误自动回滚 */
+      }
+      throw err;
+    }
+  } finally {
+    conn.exec("PRAGMA foreign_keys = ON");
+  }
 }
 
 /**
@@ -1165,8 +1253,10 @@ export function migrate(): number {
     const migration = MIGRATIONS[v]!;
     if (isSelfManaged(migration)) {
       // 自管迁移：自己 BEGIN / COMMIT，外层绝不能套事务（见 SelfManagedMigration 的说明）。
-      migration.run(conn);
-      conn.exec(`PRAGMA user_version = ${v + 1}`);
+      // managesVersion 的迁移（v44/v45 结构修复）在**自己的事务里**推进版本号：结构没修完就不能留下
+      // 「版本号已前进」的半迁移，所以这里不再补那一句（审查必改第 3 条）。
+      migration.run(conn, v + 1);
+      if (!migration.managesVersion) conn.exec(`PRAGMA user_version = ${v + 1}`);
       continue;
     }
     // 字符串迁移与函数迁移都整段包进一个事务，user_version 在同一事务里推进：
