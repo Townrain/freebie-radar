@@ -107,20 +107,20 @@ test("保留期可以按配置放宽：不会误删窗口内的行", () => {
 
 test("R3-P1-1：用户关闭的条目软删而不是物理删除，AI 判噪的仍然硬删", () => {
   db.run("DELETE FROM items");
-  const newItem = (id: number, opts: { status?: string; ignoredAt?: string | null; starred?: number; aiKeep?: number } = {}) =>
+  const newItem = (id: number, opts: { status?: string; ignoredAt?: string | null; ignoredBy?: string | null; starred?: number; aiKeep?: number } = {}) =>
     db.run(
-      `INSERT INTO items(id, source_id, external_id, url, url_key, title, title_key, category, kind, score, is_free, obtain, status, ai_keep, starred, ignored_at, content, summary, first_seen_at, last_seen_at, published_at)
-       VALUES(?, 'test', ?, ?, ?, ?, ?, 'software', 'freebie', 80, 1, 'free', ?, ?, ?, ?, '', '', ?, ?, ?)`,
+      `INSERT INTO items(id, source_id, external_id, url, url_key, title, title_key, category, kind, score, is_free, obtain, status, ai_keep, starred, ignored_at, ignored_by, content, summary, first_seen_at, last_seen_at, published_at)
+       VALUES(?, 'test', ?, ?, ?, ?, ?, 'software', 'freebie', 80, 1, 'free', ?, ?, ?, ?, ?, '', '', ?, ?, ?)`,
       id, String(id), `https://e.com/${id}`, `e.com/${id}`, `T${id}`, `tk${id}`,
-      opts.status ?? "ignored", opts.aiKeep ?? 0, opts.starred ?? 0, opts.ignoredAt ?? null,
+      opts.status ?? "ignored", opts.aiKeep ?? 0, opts.starred ?? 0, opts.ignoredAt ?? null, opts.ignoredBy ?? null,
       iso(30 * DAY), iso(30 * DAY), iso(30 * DAY),
     );
-  // 1：用户亲手关闭（ignored_at 非空）→ 软删
-  newItem(1, { ignoredAt: iso(30 * DAY) });
-  // 2：AI 判噪（status=ignored 但没写 ignored_at）→ 硬删
-  newItem(2, { ignoredAt: null });
+  // 1：用户亲手关闭（ignored_by='user'）→ 软删
+  newItem(1, { ignoredAt: iso(30 * DAY), ignoredBy: "user" });
+  // 2：AI 判噪（ignored_by='ai'）→ 硬删
+  newItem(2, { ignoredBy: "ai" });
   // 3：用户关闭但被收藏了 → 两条清理都不动它
-  newItem(3, { ignoredAt: iso(30 * DAY), starred: 1 });
+  newItem(3, { ignoredAt: iso(30 * DAY), ignoredBy: "user", starred: 1 });
 
   const preview = runCleanup(DEFAULT_RETENTION, true);
   assert.equal(preview.deleted["手动关闭的条目（软删）"], 1, "预演统计必须与实际软删行数一致");
@@ -131,7 +131,7 @@ test("R3-P1-1：用户关闭的条目软删而不是物理删除，AI 判噪的�
   assert.equal(report.deleted["AI 判定关闭的条目"], 1);
 
   // 软删：行还在、deleted_at 非空
-  const soft = db.get<{ deleted_at: string | null; status: string }>("SELECT deleted_at, status FROM items WHERE id = 1")!;
+  const soft = db.get<{ deleted_at: string | null; status: string }>("SELECT deleted_at, status FROM items WHERE id = 1");
   assert.ok(soft, "用户关闭的条目必须留在库里（软删），不能物理删除");
   assert.ok(soft.deleted_at, "软删必须落 deleted_at 时间戳");
   assert.equal(soft.status, "ignored", "软删不改 status（恢复时才知道它原来是关闭状态）");
@@ -143,6 +143,43 @@ test("R3-P1-1：用户关闭的条目软删而不是物理删除，AI 判噪的�
   // 幂等：再跑一次不会再软删同一行（deleted_at IS NULL 条件）
   const again = runCleanup(DEFAULT_RETENTION, false);
   assert.equal(again.deleted["手动关闭的条目（软删）"], 0);
+});
+
+/* ------------------------------------------------------------------ *
+ * 审查必改第 1、2 条：来源不明的历史关闭项不能硬删；已软删的行不能再被硬删
+ * ------------------------------------------------------------------ */
+
+test("审查必改第 1 条：老库 ignored_at 为空的历史关闭项不会被当成 AI 判噪物理删除", () => {
+  db.run("DELETE FROM items");
+  // 老库形态（v43 之前）：status='ignored'、ignored_at 与 ignored_by 都是 NULL。
+  // 以前用「ignored_at IS NULL = AI 判噪」推断，升级后第一次清理会把整批历史人工关闭项删除。
+  db.run(
+    `INSERT INTO items(id, source_id, external_id, url, url_key, title, title_key, category, kind, score, is_free, obtain, status, ai_keep, starred, ignored_at, ignored_by, content, summary, first_seen_at, last_seen_at, published_at)
+     VALUES(11, 'test', '11', 'https://e.com/11', 'e.com/11', 'T11', 'tk11', 'software', 'freebie', 80, 1, 'free', 'ignored', 1, 0, NULL, NULL, '', '', ?, ?, ?)`,
+    iso(400 * DAY), iso(400 * DAY), iso(400 * DAY),
+  );
+
+  const report = runCleanup(DEFAULT_RETENTION, false);
+  assert.equal(report.deleted["AI 判定关闭的条目"], 0, "来源不明不能判成 AI 关闭（fail-safe）");
+  const row = db.get<{ deleted_at: string | null; status: string }>("SELECT deleted_at, status FROM items WHERE id = 11");
+  assert.ok(row, "历史人工关闭项必须还在库里，不能被物理删除");
+  assert.ok(row.deleted_at, "对来源不明的关闭项按人工处理：软删（可恢复），不是硬删");
+});
+
+test("审查必改第 2 条：清过个人状态的已软删行不会被 AI 硬删分支永久删除", () => {
+  db.run("DELETE FROM items");
+  // purge-global-state{restoreIgnored:false} 之后的行：status 仍是 ignored，
+  // 但个人列（ignored_at / ignored_by）已被清空 —— 以前会掉进「AI 判噪」硬删分支。
+  db.run(
+    `INSERT INTO items(id, source_id, external_id, url, url_key, title, title_key, category, kind, score, is_free, obtain, status, ai_keep, starred, ignored_at, ignored_by, deleted_at, content, summary, first_seen_at, last_seen_at, published_at)
+     VALUES(12, 'test', '12', 'https://e.com/12', 'e.com/12', 'T12', 'tk12', 'software', 'freebie', 80, 1, 'free', 'ignored', 0, 0, NULL, NULL, ?, '', '', ?, ?, ?)`,
+    iso(20 * DAY), iso(400 * DAY), iso(400 * DAY), iso(400 * DAY),
+  );
+
+  const report = runCleanup(DEFAULT_RETENTION, false);
+  assert.equal(report.deleted["AI 判定关闭的条目"], 0, "硬删分支必须显式排除 deleted_at 非空的行");
+  assert.equal(report.deleted["手动关闭的条目（软删）"], 0, "已经软删的行不再重复软删");
+  assert.ok(db.get<{ id: number }>("SELECT id FROM items WHERE id = 12"), "已软删的记录必须能恢复，不能被硬删");
 });
 
 test("R3-P1-1：软删的条目不会被后续任何保留计划再删（可恢复的前提）", () => {

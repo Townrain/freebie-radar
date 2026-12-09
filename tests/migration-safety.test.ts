@@ -807,3 +807,60 @@ test("P1-新-3：双进程首启不再撞 database is locked（busy_timeout 先�
   assert.ok(busyAt > 0 && walAt > 0, "getDb() 必须同时设置 busy_timeout 与 journal_mode");
   assert.ok(busyAt < walAt, "PRAGMA busy_timeout 必须先于 PRAGMA journal_mode = WAL（审查 P1-新-3）");
 });
+
+/* ================================================================== *
+ * 审查必改第 3 条：v44 / v45 的结构修复必须与 user_version 同生共死
+ * ================================================================== */
+
+/**
+ * 注入「建索引失败」并断言结构一起回滚。
+ *
+ * 形态：同一个库同时满足
+ *   - users 是 362d12c 的 13 列无 CHECK 形态 → needsUsersRebuild() 为真，修复体会重放 users 重建；
+ *   - items 缺 ignored_by → 修复体会先补这一列（ALTER 已执行，属于「半边结构」）；
+ *   - 有一张**同名的表**占住 idx_items_deleted → 修复体最后那句 CREATE INDEX 必然失败。
+ * 旧实现（结构修复在 autocommit 下逐条执行、版本号在它返回后才推进）会留下
+ * 「users 已重建 + ignored_by 已补 + user_version 停在原处」的半迁移，而且序号已经用过，
+ * 下次启动循环一次都不进 —— 半成品被永久固化。
+ */
+const assertStructureRepairIsAtomic = (name: string, startVersion: number): void => {
+  const scratch = useFileDb(name);
+  try {
+    db.migrate();
+    degradeUsersToV41Shape();
+    db.run("DROP INDEX IF EXISTS idx_items_deleted");
+    db.run("ALTER TABLE items DROP COLUMN ignored_by");
+    // 注入点：SQLite 建索引时撞上同名表会报 "there is already a table named …"，
+    // 与「生产上某个旧索引/表名占了位置」这类真实故障同形。
+    db.run("CREATE TABLE idx_items_deleted (x INTEGER)");
+    db.run(`PRAGMA user_version = ${startVersion}`);
+    assert.doesNotMatch(usersDdl(), /CHECK\s*\(\s*id\s*>\s*0\s*\)/i, "前置条件：users 需要重建（没有 CHECK）");
+    assert.ok(!columnsOf("items").includes("ignored_by"), "前置条件：items.ignored_by 缺失，修复体会去补它");
+
+    assert.throws(() => db.migrate(), /idx_items_deleted/, "注入的建索引失败必须真的让迁移抛错");
+
+    // 三条断言分别对应「版本号」「items 补列」「users 重建」：它们必须一起还在原处。
+    assert.equal(userVersion(), startVersion, "迁移失败时 user_version 不能前进（否则半迁移被固化成已完成）");
+    assert.ok(!columnsOf("items").includes("ignored_by"), "items 的补列必须随事务一起回滚");
+    assert.doesNotMatch(usersDdl(), /CHECK\s*\(\s*id\s*>\s*0\s*\)/i, "users 重建必须随事务一起回滚，不能留下半成品");
+
+    // 对照：解除注入后同一段迁移能整体成功 —— 证明上面失败的是注入点，不是迁移本身坏了。
+    db.run("DROP TABLE idx_items_deleted");
+    db.closeDb();
+    assert.equal(db.migrate(), db.MIGRATION_VERSION, "解除注入后必须能跑完");
+    assert.ok(columnsOf("items").includes("ignored_by"), "正常路径仍然要把列补上");
+    assert.ok(indexExists("idx_items_deleted"), "正常路径仍然要建出软删索引");
+    assert.match(usersDdl(), /CHECK\s*\(\s*id\s*>\s*0\s*\)/i, "正常路径仍然要让 users 的 CHECK 落地");
+  } finally {
+    scratch.close();
+  }
+};
+
+test("审查必改第 3 条：v44 结构修复失败时，users 重建/补列/user_version 一起回滚", () => {
+  assertStructureRepairIsAtomic("atomic-v44", 43);
+});
+
+test("审查必改第 3 条：v45 结构修复失败时，users 重建/补列/user_version 一起回滚", () => {
+  // 停在 44 的存量库走的是 v45 那一跳，同一份修复体、同一套事务语义。
+  assertStructureRepairIsAtomic("atomic-v45", 44);
+});

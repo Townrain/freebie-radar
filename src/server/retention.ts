@@ -7,10 +7,13 @@ import { all, get, run } from "./db.ts";
  * 原则：
  *  - 收藏的永不删
  *  - AI 判定是福利的多留一段时间
- *  - **用户手动关闭**（ignored 且写过 ignored_at）的走**软删**：从所有可见面消失但行还在，
- *    可以恢复（审查 R3-P1-1：匿名者在自建站本来就能把条目改成 ignored，物理删除等于
- *    任何人都有一个不可逆的删除按钮）
- *  - AI 判定关闭（ignored 且 ignored_at 为空）的仍然硬删：那是机器判噪，不是用户痕迹
+ *  - **用户手动关闭**（items.ignored_by 不是 'ai'：'user' 或老库的 NULL）走**软删**：
+ *    从所有可见面消失但行还在，可以恢复（审查 R3-P1-1：匿名者在自建站本来就能把条目改成
+ *    ignored，物理删除等于任何人都有一个不可逆的删除按钮）
+ *  - **AI 判定关闭**（items.ignored_by = 'ai'）的仍然硬删：那是机器判噪，不是用户痕迹
+ *  - 判据必须是溯源列而不是 `ignored_at` 是否为空（审查必改第 1 条）：v43 加 ignored_at 时
+ *    **不回填历史行**，老库所有「不想看」都是 ignored_at = NULL，用它推 AI 等于升级后
+ *    第一次清理就把历史人工关闭项整批物理删除。来源不明（NULL）一律按人工处理。
  *  - 推送日志、日报只留最近一段
  */
 export type RetentionSettings = {
@@ -169,13 +172,18 @@ function buildCleanupPlans(cfg: RetentionSettings, iso: (days: number) => string
       params: [iso(cfg.keptDays)],
     },
     {
-      // 用户亲手关闭的：**软删**而不是 DELETE（审查 R3-P1-1）。
-      // 判据用 ignored_at 非空区分「用户关的」与「AI 判噪的」——与 personalize.ts 完全一致。
+      // 「人工关闭 / 来源不明」的：**软删**而不是 DELETE（审查 R3-P1-1、必改第 1、2 条）。
+      // 判据 = 「不是能证明由 AI 关闭的」。ignored_by 是 v43 加的溯源列：
+      //   'user'  → 用户亲手关的；
+      //   'ai'    → AI 判噪（走下面那条硬删）；
+      //   NULL    → **老库的历史行**（v43 加列时不回填），来源不明 → 一律按人工处理（软删、可恢复）。
+      // 绝不能反过来写成「ignored_at IS NULL 就是 AI」：老库所有「不想看」都是这个形态，
+      // 升级后第一次清理会把整批历史条目物理删除，且不可恢复。
       // UPDATE 而不是 DELETE，所以 dryRun 的统计写法也要跟着换（见 runCleanup 的 soft 分支）。
       label: "手动关闭的条目（软删）",
       sql: `UPDATE items SET deleted_at = ?
             WHERE starred = 0 AND NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.item_id = items.id AND uis.starred = 1)
-              AND status = 'ignored' AND ignored_at IS NOT NULL
+              AND status = 'ignored' AND ignored_by IS NOT 'ai'
               AND deleted_at IS NULL
               AND COALESCE(published_at, first_seen_at) < ?`,
       params: [iso(0), iso(cfg.ignoredDays)],
@@ -183,18 +191,25 @@ function buildCleanupPlans(cfg: RetentionSettings, iso: (days: number) => string
       // 预演：只统计会被软删的行（第一个 ? 是 deleted_at 的赋值，不参与 WHERE）
       countSql: `SELECT COUNT(*) AS n FROM items
             WHERE starred = 0 AND NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.item_id = items.id AND uis.starred = 1)
-              AND status = 'ignored' AND ignored_at IS NOT NULL
+              AND status = 'ignored' AND ignored_by IS NOT 'ai'
               AND deleted_at IS NULL
               AND COALESCE(published_at, first_seen_at) < ?`,
     },
     {
-      // AI 判定关闭的（没写 ignored_at）：机器判噪、不是用户痕迹，仍然硬删。
+      // AI 判定关闭的（ignored_by = 'ai'）：机器判噪、不是用户痕迹，仍然硬删。
       // 留着的唯一代价是它们会一直在「已关闭」视图里，而它们的恢复路径是管理员重新判定，
       // 不是让用户点「恢复」——所以不需要可逆。
+      //
+      // deleted_at IS NULL 是**显式**条件，不是冗余（审查必改第 2 条）：公开站的
+      // POST /api/admin/items/purge-global-state 在 restoreIgnored:false 时会清掉个人列
+      // （ignored_at / *_at），把 status 留在 ignored —— 那些行如果已经被 retention 软删过，
+      // 少了这句就会被这条硬删分支当成「AI 判噪」永久删除。硬删分支永远不能碰已软删的行，
+      // 否则「软删可恢复」在切换站点形态的那一刻失效。
       label: "AI 判定关闭的条目",
       sql: `DELETE FROM items
             WHERE starred = 0 AND NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.item_id = items.id AND uis.starred = 1)
-              AND status = 'ignored' AND ignored_at IS NULL
+              AND status = 'ignored' AND ignored_by = 'ai'
+              AND deleted_at IS NULL
               AND COALESCE(published_at, first_seen_at) < ?`,
       params: [iso(cfg.ignoredDays)],
     },
