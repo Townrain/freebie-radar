@@ -196,6 +196,7 @@ export const EN_APP: Record<string, string> = {
   "把当前列表里的未读条目一次性标为已读": "Mark every unread item in the current list as read",
   "标已读": "Mark read",
   "个人功能需要解锁管理区后才能使用（本站在自建模式下配置了管理员密码）": "Personal actions require unlocking the admin area first (this self-hosted site has an admin password configured)",
+  "本站已开启登录：请先登录再使用个人功能": "Sign-in is enabled on this site: log in to use personal actions",
   "重置 ({n})": "Reset ({n})",
   "加载中…": "Loading…",
   "紧凑列表，适合快速扫读": "Compact list, good for quick scanning",

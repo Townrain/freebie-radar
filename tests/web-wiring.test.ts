@@ -223,11 +223,12 @@ test("canLike / canPersonalize 的定义来自 personalStateAvailable（不是�
   const ready = topLevelConsts.get("personalStateReady");
   assert.ok(ready, "App.tsx 里找不到 const personalStateReady —— 接线测试已失效，请同步更新本测试");
   // 第一参必须是 isPublicSite、第二参必须是 Boolean(me)；第三参是自建站的管理门禁
-  // （配了 ADMIN_TOKEN 且未解锁时为真，见 R3-P2-4），允许出现但必须是 adminGateActive。
+  // （配了 ADMIN_TOKEN 且未解锁时为真，见 R3-P2-4），第四参是「站点是否开启登录」——
+  // 开了登录的自建站上匿名访客不是站长本人，个人状态写了也读不回（必改第 6 条），所以必须置灰。
   assert.match(
     ready.init,
-    /^personalStateAvailable\(isPublicSite, Boolean\(me\)(, adminGateActive)?\)$/,
-    `personalStateReady 必须等于 personalStateAvailable(isPublicSite, Boolean(me)[, adminGateActive])（实际 "${ready.init}"）→ 自建站又会被登录态关掉点赞与个性化`,
+    /^personalStateAvailable\(isPublicSite, Boolean\(me\), adminGateActive, Boolean\(bootData\?\.loginEnabled\)\)$/,
+    `personalStateReady 必须等于 personalStateAvailable(isPublicSite, Boolean(me), adminGateActive, Boolean(bootData?.loginEnabled))（实际 "${ready.init}"）→ 要么自建站被登录态关掉点赞，要么开了登录的匿名访客点了必失败`,
   );
   for (const name of ["canLike", "canPersonalize"]) {
     const decl = topLevelConsts.get(name);

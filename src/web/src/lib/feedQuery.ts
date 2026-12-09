@@ -197,12 +197,24 @@ export function personalizeQueryFlag(sort: string, enabled: boolean, personaliza
  *   见 routes.ts 的 /api/self 分支）。此时不能声称「可用」——按钮亮着但点了必失败，
  *   比直接置灰更糟（审查 R3-P2-4）。解锁管理区（带上 Bearer）后 identity.isAdmin 为真，
  *   这里自然恢复可用。
+ * - **自建站但开了登录、当前又是匿名访客**：服务端会拒绝 /api/self/*（审查必改第 6 条）。
+ *   这条必须与读侧一致 —— 读侧（globalStateHidden）把 items 全局个人列整体清零，所以写入
+ *   即使 200 也「刷新就消失」。要么登录走后 /api/me/*，要么把站点登录开关关掉。
  *
  * @param adminGate selfhost 上「配了 ADMIN_TOKEN 但当前请求不带管理员凭据」。
  *   公开站的写入口是 /api/me（登录即可），与此无关，传 false。
+ * @param loginEnabled 站点是否开启了登录（selfhost 可从管理面板打开）。开了之后匿名访客
+ *   不再是「站长本人」，个人状态既写不进也读不回。
  */
-export function personalStateAvailable(isPublicSite: boolean, loggedIn: boolean, adminGate = false): boolean {
+export function personalStateAvailable(
+  isPublicSite: boolean,
+  loggedIn: boolean,
+  adminGate = false,
+  loginEnabled = false,
+): boolean {
   if (isPublicSite) return loggedIn;
+  // 开了登录的自建站：匿名访客没有可读回的个人状态，按钮一律置灰（与 /api/self 的 401 同源）。
+  if (loginEnabled && !loggedIn) return false;
   return !adminGate;
 }
 

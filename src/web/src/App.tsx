@@ -461,8 +461,10 @@ export function App() {
   // 公开站要求登录，自建站未配密码时恒可用（个人状态就存在 items 全局列上）；
   // 自建站**配了 ADMIN_TOKEN 但还没解锁**时 /api/self 会 401，此时置灰并给提示，
   // 而不是让按钮亮着、点了必然失败（审查 R3-P2-4）。
+  // 开了登录的自建站上，匿名访客的个人状态「写了也读不回」（服务端 401，见 routes.ts 的 /api/self 分支），
+  // 所以同样置灰 —— 写和读必须是同一个身份（审查必改第 6 条）。
   const adminGateActive = !isPublicSite && Boolean(bootData?.adminConfigured) && !adminReady && !me;
-  const personalStateReady = personalStateAvailable(isPublicSite, Boolean(me), adminGateActive);
+  const personalStateReady = personalStateAvailable(isPublicSite, Boolean(me), adminGateActive, Boolean(bootData?.loginEnabled));
   const canLike = personalStateReady;
   const canPersonalize = personalStateReady;
   const syncGuest = useCallback(() => setGuest(readGuest()), []);
@@ -941,6 +943,12 @@ export function App() {
         notify(t("个人功能需要解锁管理区后才能使用（本站在自建模式下配置了管理员密码）"));
         return;
       }
+      // 必改第 6 条：开了登录的自建站上匿名访客不是站长本人 —— 服务端会 401，读侧也会清零。
+      // 这里先拦一句（而不是发出一次注定失败的请求），提示必须能执行：登录或关掉登录开关。
+      if (!personalStateReady) {
+        notify(t("本站已开启登录：请先登录再使用个人功能"));
+        return;
+      }
       // 写入落点必须与「读」一致，规则收在 lib/feedQuery.ts 里以便测试。
       const url = personalStateWritePath(Boolean(me)).item(id);
       const res = await fetch(url, {
@@ -964,7 +972,7 @@ export function App() {
         setDetail((current) => current?.id === id ? next as Item : current);
       }
     },
-    [items, stats, detail, guestMode, me, syncGuest, notify, bootData, digestDetail, tab, adminGateActive],
+    [items, stats, detail, guestMode, me, syncGuest, notify, bootData, digestDetail, tab, adminGateActive, personalStateReady],
   );
 
   const addRule = useCallback(
@@ -1059,6 +1067,11 @@ export function App() {
       notify(t("个人功能需要解锁管理区后才能使用（本站在自建模式下配置了管理员密码）"));
       return;
     }
+    // 同 patch：开了登录的自建站上匿名访客的个人状态写不进也读不回（必改第 6 条）。
+    if (!personalStateReady) {
+      notify(t("本站已开启登录：请先登录再使用个人功能"));
+      return;
+    }
     // 同 patch：有登录态写个人状态表，没登录的自建站写 items 全局列。
     const res = await fetch(personalStateWritePath(Boolean(me)).batch, {
       method: "POST",
@@ -1069,7 +1082,7 @@ export function App() {
     notify(t("已将本页 {n} 条标为已读", { n: unreadIds.length }));
     items.reload();
     stats.reload();
-  }, [items, stats, notify, guestMode, me, syncGuest, guest, preset, unreadOnly, adminGateActive]);
+  }, [items, stats, notify, guestMode, me, syncGuest, guest, preset, unreadOnly, adminGateActive, personalStateReady]);
 
 // 访客本地隐藏 / 收藏 / 已读与本地屏蔽词在客户端生效；登录用户由服务端按 user_item_states 过滤
   const visible = guestMode ? selectGuestItems(items.data?.items ?? [], guest, preset, unreadOnly) : items.data?.items ?? [];
@@ -1599,7 +1612,7 @@ export function App() {
                 showSummary={showRowSummary}
                 canToggleSummary={viewMode === "compact"}
                 onToggleSummary={toggleRowSummary}
-                canMarkRead={!adminGateActive && visible.some((item) => !item.read)}
+                canMarkRead={personalStateReady && visible.some((item) => !item.read)}
                 onMarkRead={() => void markVisibleRead()}
                 canPersonalize={canPersonalize}
                 personalAvailable={sort === "score"}
