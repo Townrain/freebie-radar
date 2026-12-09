@@ -250,12 +250,17 @@ type Viewer = {
  * - 自建站未登录：默认是**访问者本人**（单用户设定，没有账号体系）；
  * - **自建站开了登录但访问者未登录**：访问者是外人，不是站长——清零（审查 R3-P2-1）。
  *   以前只判「有没有 user」，于是开了登录的自建站上匿名访客能看到站长什么时候收藏/点赞/读过
- *   哪些条目，并拿到按站长口味重排的列表。管理员（ADMIN_TOKEN）除外：他确实是站长本人。
+ *   哪些条目，并拿到按站长口味重排的列表。
+ * - 例外只给**通过管理凭据认证**的站长（adminVerified）——复验第 6 条：`isAdmin` 里有一支是
+ *   「无密码开发模式的隐式管理员」（selfhost 没配 ADMIN_TOKEN 时向后兼容旧部署），
+ *   它不证明请求方就是站长本人。开了登录之后隐式管理员同样算外人，否则
+ *   `development + ADMIN_TOKEN 为空 + loginEnabled=true` 的部署会让任何匿名访客读写站长状态。
  */
 function globalStateHidden(id: ReturnType<typeof identityOf>): boolean {
   if (id.siteMode === "public") return true;
   if (id.user) return true;
-  return id.access.loginEnabled && !id.isAdmin;
+  if (!id.access.loginEnabled) return false;
+  return !id.adminVerified;
 }
 
 /** 从中间件已解析的身份取 viewer（identityOf 读 context 缓存，不重复解析）。 */
@@ -356,8 +361,9 @@ function pickPersonalColumns(body: ItemStateBody): ItemStateBody {
  *   - expired（到期下线）与 review（待复核）一律拒绝：那是站点内容状态，不是用户的「不想看」；
  *   - 转移方向也被限定，不能借 ignored 当跳板把 expired 变成 active。
  * 恢复方向还多一条限制（审查必改第 7 条）：**AI 判噪关闭的条目不能从个人通道恢复**。
- * ai_keep=0 的条目对访客本来看不见，让它走「恢复」等于给任何匿名访客一个把机器判噪内容顶回
- * 公开列表的按钮。人工关闭（ignored_by='user'）与来源不明的老库行仍然可以恢复。
+ * 判据只认显式溯源（ignored_by='ai'）——**绝不用 ai_keep 反推关闭者**（复验第 1 条）：
+ * 老库历史行的 ignored_by 是 NULL，按约定「来源不明 = 人工」必须可恢复；用 ai_keep=0 反推
+ * 会把「AI 曾判噪、但用户自己关掉」的老记录也挡在外面。
  *
  * 返回值是拒绝原因（以前是布尔 + 一句笼统的 400 文案）：调用方据此区分
  * 「当前状态是 expired/review」与「这是 AI 关闭项」，给出可读提示。
@@ -369,27 +375,28 @@ function writePersonalVisibility(
   next: "active" | "ignored",
   now = new Date().toISOString(),
 ): PersonalVisibilityResult {
-  const row = get<{ status: string; ignored_by: string | null; ai_keep: number | null }>(
-    "SELECT status, ignored_by, ai_keep FROM items WHERE id = ?",
+  const row = get<{ status: string; ignored_by: string | null }>(
+    "SELECT status, ignored_by FROM items WHERE id = ?",
     itemId,
   );
   if (!row) return "not-allowed-status";
   if (row.status !== "active" && row.status !== "ignored") return "not-allowed-status";
-  // 恢复方向：只允许「确定不是 AI 关的」。ignored_by 为 NULL 只会出现在老库历史行上，
-  // 这时退回 ai_keep 判据 —— AI 说 keep=0 的条目不给个人通道复活。
-  if (next === "active" && (row.ignored_by === "ai" || (row.ignored_by === null && row.ai_keep === 0))) {
-    return "ai-closed";
+  // 恢复方向：只有能证明是 AI 关的才拒绝；来源不明（老库 NULL）就是人工关闭，必须能恢复。
+  if (next === "active" && row.ignored_by === "ai") return "ai-closed";
+  if (next === "active") {
+    // 恢复要一并清软删标记：retention 软删过的条目只改 status 仍然不在任何列表里（R3-P1-1）。
+    // ignored_by 也清空 —— 来源只在关闭态有意义。
+    run("UPDATE items SET status = 'active', ignored_at = NULL, ignored_by = NULL, deleted_at = NULL WHERE id = ?", itemId);
+    return "ok";
   }
+  // 关闭方向：只有 active → ignored 这一跳才算「用户亲手关的」（复验第 7 条）。
+  // 对已经 ignored 的条目再关一次（重试 / 双击）**不能改写原归因**，否则「AI 关闭项不能个人恢复」
+  // 可以用一次重复关闭绕过去（AI 的 'ai' 被改成 'user'，随后 restore 就放行）。
+  // COALESCE(?, ignored_by) 正是「只有本次是新的关闭才落 'user'」。
   run(
-    // 恢复（next=active）时清软删标记：retention 软删过的条目必须能从这里回到列表
-    // （审查 R3-P1-1：只改 status 不改 deleted_at 等于恢复失败）。
-    // ignored_by 落 'user'（审查必改第 1 条）：这条通道写下的是用户行为，保留策略据此软删而不是硬删；
-    // 恢复时清空 —— 来源只在关闭态有意义。
-    "UPDATE items SET status = ?, ignored_at = ?, ignored_by = ?, deleted_at = CASE WHEN ? = 'active' THEN NULL ELSE deleted_at END WHERE id = ?",
-    next,
-    next === "ignored" ? now : null,
-    next === "ignored" ? "user" : null,
-    next,
+    "UPDATE items SET status = 'ignored', ignored_at = ?, ignored_by = COALESCE(?, ignored_by) WHERE id = ?",
+    now,
+    row.status === "ignored" ? null : "user",
     itemId,
   );
   return "ok";
@@ -797,7 +804,17 @@ export function blockRuleStats(): BlockRuleStats {
  * 必须用自包含 EXISTS 子查询过滤 —— merge=1 时的窗口函数子查询只查 items 单表，
  * 拿不到外层 JOIN 别名，写成 JOIN 会在 merge 模式下直接报错。
  */
-type QueryScope = { userId: number | null; publicMode: boolean; /** 管理员可在公开站查看 review/ignored 等非 active 状态 */ adminView?: boolean };
+type QueryScope = {
+  userId: number | null;
+  publicMode: boolean;
+  /** 管理员可在公开站查看 review/ignored 等非 active 状态 */
+  adminView?: boolean;
+  /**
+   * items 全局个人状态**不属于**当前访问者（见 globalStateHidden）。
+   * 省略时按 publicMode 推断：公开站任何人的个人状态都在自己身上，自建站默认就是站长本人。
+   */
+  hideGlobalState?: boolean;
+};
 
 /**
  * 游客口径的唯一入口：公开站未登录访客看不到 `GUEST_HIDDEN_CATEGORIES`（默认 pan/course，版权敏感）。
@@ -819,18 +836,26 @@ function guestHiddenClause(scope: { publicMode: boolean; userId: number | null }
  * 统计把 ignored/expired/隐藏分类一并算进去（游客 last24h 比列表里看到的多两条）。
  * 凡是「聚合 / 归档 / 二次拼接」的地方都必须走这里，不要再手写一段 WHERE。
  *
- * 口径（与 buildItemsQuery 的默认视图逐条对齐）：
+ * 口径（与 buildItemsQuery 的默认视图逐条对齐，复验第 4、5 条）：
  *   - `deleted_at IS NULL`：软删的条目对任何人都不可见（管理员也只走 /api/retention/* 专用入口）；
- *   - 公开站的非管理员只能看到 `status='active'`：ignored / expired / review 是站点内部状态；
+ *   - **站长本人之外的人只能看到 `status='active'`**：ignored / expired / review 是站点内部状态。
+ *     「站长本人」= hideGlobalState 为假（自建站未开登录，或用管理凭据认证过的站长）；
+ *     公开站的普通成员、开了登录的自建站上任何人（含匿名与隐式管理员）都不是。
+ *     这条以前只判 publicMode，于是开了登录的自建站上游客 / 成员的 last24h 与已读扣减
+ *     都把 expired / ignored 算了进去（复验第 5 条实测 4 vs 2、unread 少算）。
  *   - 有登录用户时，排除他自己关掉的条目（user_item_states.hidden = 1），与列表的 q.status 判据一致；
- *   - 隐藏分类走 guestHiddenClause（唯一入口，不在各处复制）。
+ *   - 隐藏分类走 guestHiddenClause（唯一入口，不在各处复制）；
+ *   - **已启用的屏蔽规则一并下推**（复验第 4 条：列表排除了，归档还在返回它的 ID）——
+ *     与 buildItemsQuery 共用 blockRuleWhere，keyword 走 NOT LIKE、regex 走 blocked_items。
  *
- * 自建站未登录的访问者就是站长本人：不加 status 限制，运维面板的「已过期 / AI 拒绝」计数才有意义。
+ * 站长本人保留全状态视图：运维面板的「已过期 / AI 拒绝」计数才有意义。
  */
-function visibleItemsWhere(scope: QueryScope): { where: string[]; params: SqlValue[] } {
+function visibleItemsWhere(scope: QueryScope, rules: BlockRule[] = []): { where: string[]; params: SqlValue[] } {
   const where: string[] = ["items.deleted_at IS NULL"];
   const params: SqlValue[] = [];
-  if (!scope.adminView && scope.publicMode) where.push("items.status = 'active'");
+  const hideGlobalState = scopeHideGlobalState(scope);
+  const ownerView = !hideGlobalState && scope.userId === null;
+  if (!ownerView && !scope.adminView) where.push("items.status = 'active'");
   if (scope.userId !== null) {
     where.push(
       "NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.user_id = ? AND uis.item_id = items.id AND uis.hidden = 1)",
@@ -842,6 +867,9 @@ function visibleItemsWhere(scope: QueryScope): { where: string[]; params: SqlVal
     where.push(guestHidden.clause);
     params.push(...guestHidden.params);
   }
+  const blocked = blockRuleWhere(rules, "items.");
+  where.push(...blocked.where);
+  params.push(...blocked.params);
   return { where, params };
 }
 
@@ -856,14 +884,70 @@ function digestItemIds(raw: string): number[] {
 }
 
 /**
- * 「关注词」属于谁（审查必改第 4 条：日报的 matched 以前给游客算的是站长的全局关注词）。
- *   公开站 → 只有登录用户有自己的关注词；游客一个都没有（读到站长的词等于泄漏他的偏好）；
- *   自建站 → 未登录的访问者就是站长本人，那批词是他的。
+ * 「关注词」属于谁（审查必改第 4 条 / 复验第 4 条）。
+ *
+ * 判据只有一个：**那批词是不是当前访问者自己的**。
+ *   - 有登录用户 → 他自己的个人关注词（user_subscriptions）；
+ *   - 没有登录用户、且 items 全局状态不属于他（hideGlobalState）→ 一条都没有：
+ *     公开站游客、以及**开了登录的自建站上任何人**（复验第 4 条：匿名和会员都收到了站长的关注词）；
+ *   - 没有登录用户、全局状态就是他的（自建站未开登录的匿名访问者，或持凭据认证的站长）→ 全局关注词。
  * 列表 / 详情 / 日报必须共用这一份，否则同一份 items 在三个入口上的 matched 会不一样。
  */
-function subKeywordsFor(scope: { userId: number | null; publicMode: boolean }): string[] {
-  if (scope.publicMode) return scope.userId === null ? [] : loadUserSubscriptions(scope.userId);
+function subKeywordsFor(scope: { userId: number | null; hideGlobalState: boolean }): string[] {
+  if (scope.userId !== null) return loadUserSubscriptions(scope.userId);
+  if (scope.hideGlobalState) return [];
   return all<{ keyword: string }>("SELECT keyword FROM subscriptions ORDER BY keyword").map((r) => r.keyword);
+}
+
+/** 从 QueryScope 推 hideGlobalState（省略时与 publicMode 同义，见类型注释）。 */
+function scopeHideGlobalState(scope: QueryScope): boolean {
+  return scope.hideGlobalState ?? scope.publicMode;
+}
+
+/**
+ * 屏蔽规则 → WHERE 片段（keyword 走 SQL NOT LIKE，regex 走已持久化的 blocked_items）。
+ *
+ * 抽出来是因为「默认列表」与「聚合 / 归档的可见集合」必须**用同一份屏蔽口径**（复验第 4、5 条）：
+ * 以前只有 buildItemsQuery 里下推这些规则，日报归档与统计各写一段 WHERE，于是
+ * 「列表里已经被屏蔽词挡掉的条目」在归档 ID、归档正文、last24h 里照样存在。
+ *
+ * `prefix` 只在查询里用了别名/需要消歧时传（列表不用，保持 14 条出厂频道的 SQL 逐字节不变）。
+ */
+function blockRuleWhere(rules: BlockRule[], prefix = ""): { where: string[]; params: SqlValue[] } {
+  const where: string[] = [];
+  const params: SqlValue[] = [];
+  const regexRules: BlockRule[] = [];
+  for (const r of rules) {
+    if (r.mode === "regex") {
+      regexRules.push(r);
+      continue;
+    }
+    const pat = likePattern(r.pattern.toLowerCase());
+    if (r.scope === "all") {
+      where.push(`LOWER(${prefix}title || ' ' || COALESCE(${prefix}summary,'')) NOT LIKE ? ESCAPE '\\'`);
+      params.push(pat);
+    } else {
+      where.push(`(${prefix}source_id != ? OR LOWER(${prefix}title || ' ' || COALESCE(${prefix}summary,'')) NOT LIKE ? ESCAPE '\\')`);
+      params.push(r.scope, pat);
+    }
+  }
+  if (regexRules.length) {
+    // 正则没法下推成 SQL，但命中结果已经持久化在 blocked_items（见 enrich/blocked-store.ts）：
+    // 这里只做一次 NOT IN 子查询。以前是「拉全表跑 JS 正则 + 按 (规则签名, active 条数, maxId) 缓存」，
+    // 插入任意一条 active 条目就让缓存失效，下一次请求要重算 5-6 秒。
+    where.push(`${prefix}id NOT IN (SELECT item_id FROM blocked_items)`);
+  }
+  return { where, params };
+}
+
+/**
+ * 「默认列表」用的屏蔽规则：登录用户取个人规则（是否叠加全局由他自己设置），其余取站点全局规则。
+ * 列表、归档、统计必须共用这一份，否则「列表里被屏蔽词挡掉的条目」会从归档 / 统计漏出来（复验第 4、5 条）。
+ */
+function blockRulesFor(id: ReturnType<typeof identityOf>): BlockRule[] {
+  return id.siteMode === "public" && id.user
+    ? loadUserBlockRules(id.user.id, getUserPushConfig(id.user.id).useGlobalBlocks)
+    : loadActiveBlockRules();
 }
 
 function buildItemsQuery(
@@ -1038,7 +1122,8 @@ function buildItemsQuery(
     }
   }
 
-  const subKeywords = subKeywordsFor(scope);
+  // 关注词按「是不是他自己的」取：登录用户取个人词，开了登录的自建站游客取不到站长的词（复验第 4 条）。
+  const subKeywords = subKeywordsFor({ userId: scope.userId, hideGlobalState: scopeHideGlobalState(scope) });
   if (q.subscribed === "1") {
     if (subKeywords.length) {
       const likes = subKeywords.map(() => "(title LIKE ? ESCAPE '\\' OR COALESCE(summary,'') LIKE ? ESCAPE '\\')").join(" OR ");
@@ -1056,27 +1141,9 @@ function buildItemsQuery(
 
   // 屏蔽词下推：keyword 规则走 SQL NOT LIKE，regex 规则精确排除 id
   if (!includeBlocked && rules.length) {
-    const regexRules: BlockRule[] = [];
-    for (const r of rules) {
-      if (r.mode === "regex") {
-        regexRules.push(r);
-        continue;
-      }
-      const pat = likePattern(r.pattern.toLowerCase());
-      if (r.scope === "all") {
-        where.push("LOWER(title || ' ' || COALESCE(summary,'')) NOT LIKE ? ESCAPE '\\'");
-        params.push(pat);
-      } else {
-        where.push("(source_id != ? OR LOWER(title || ' ' || COALESCE(summary,'')) NOT LIKE ? ESCAPE '\\')");
-        params.push(r.scope, pat);
-      }
-    }
-    if (regexRules.length) {
-      // 正则没法下推成 SQL，但命中结果已经持久化在 blocked_items（见 enrich/blocked-store.ts）：
-      // 这里只做一次 NOT IN 子查询。以前是「拉全表跑 JS 正则 + 按 (规则签名, active 条数, maxId) 缓存」，
-      // 插入任意一条 active 条目就让缓存失效，下一次请求要重算 5-6 秒。
-      where.push("id NOT IN (SELECT item_id FROM blocked_items)");
-    }
+    const blockedWhere = blockRuleWhere(rules);
+    where.push(...blockedWhere.where);
+    params.push(...blockedWhere.params);
   }
 
   return { where, params, subKeywords };
@@ -1231,10 +1298,14 @@ export function registerApi(app: Hono) {
     const offset = Math.max(Math.floor(Number(q.offset ?? 0)), 0);
     const id = identityOf(c);
     const includeBlocked = q.includeBlocked === "1" && (id.isAdmin || Boolean(id.user));
-    const rules = id.siteMode === "public" && id.user
-      ? loadUserBlockRules(id.user.id, getUserPushConfig(id.user.id).useGlobalBlocks)
-      : loadActiveBlockRules();
-    const scope: QueryScope = { userId: id.user?.id ?? null, publicMode: id.siteMode === "public", adminView: id.isAdmin };
+    const rules = blockRulesFor(id);
+    // hideGlobalState 一并带上：关注词与统计口径都按「那批状态是不是他自己的」分支（复验第 4、5 条）。
+    const scope: QueryScope = {
+      userId: id.user?.id ?? null,
+      publicMode: id.siteMode === "public",
+      adminView: id.isAdmin,
+      hideGlobalState: globalStateHidden(id),
+    };
     /** 同一份身份既用于可见性（scope），也用于个人状态脱敏（viewer）：两者都按「谁在看」分支 */
     const viewer: Viewer = { isPublic: scope.publicMode, userId: scope.userId, hideGlobalState: globalStateHidden(id) };
     // 有效排序要在频道默认值补齐之后才算得准（preset 可能给默认 sort），不能只读 q.sort 的裸值。
@@ -1472,7 +1543,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     // 个人状态的读取口径与写入一致：有登录用户就读该用户的 user_item_states，
     // 与站点形态无关（自建站开了登录时，写入也已经改成 /api/me/*）。
     const pubUser = id.user?.id ?? null;
-    const subKeywords = subKeywordsFor({ userId: pubUser, publicMode: id.siteMode === "public" });
+    const subKeywords = subKeywordsFor({ userId: pubUser, hideGlobalState: globalStateHidden(id) });
     return c.json({ ...applyUserStates([shape(row, subKeywords, null, viewerOf(c))], pubUser)[0],
       ...(id.isAdmin ? { manualClassification: getManualClassification(row.id) } : {}),
     });
@@ -1740,8 +1811,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     // 整批里只要有一条不允许就整批拒绝（与「缺失 id → 404 整批不写」同一套原子语义）。
     if (body.action === "ignore" || body.action === "restore") {
       const next = body.action === "ignore" ? "ignored" : "active";
-      const rows = all<{ id: number; status: string; ignored_by: string | null; ai_keep: number | null }>(
-        `SELECT id, status, ignored_by, ai_keep FROM items WHERE id IN (${unique.map(() => "?").join(",")})`,
+      const rows = all<{ id: number; status: string; ignored_by: string | null }>(
+        `SELECT id, status, ignored_by FROM items WHERE id IN (${unique.map(() => "?").join(",")})`,
         ...unique,
       );
       const blocked = rows.filter((r) => r.status !== "active" && r.status !== "ignored");
@@ -1752,9 +1823,10 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         }, 400);
       }
       // 审查必改第 7 条：AI 判噪关闭的条目不能从个人通道恢复（私人批量入口也一样）。
-      // 判据与 writePersonalVisibility 保持一致：ignored_by='ai'，或老库行（ignored_by 为空）里 ai_keep=0 的。
+      // 判据与 writePersonalVisibility 逐字一致：只认 ignored_by='ai'，**不用 ai_keep 反推**
+      // （复验第 1 条：老库历史行 ignored_by 为 NULL，属于「来源不明 = 人工」，必须可恢复）。
       if (next === "active") {
-        const aiClosed = rows.filter((r) => r.ignored_by === "ai" || (r.ignored_by === null && r.ai_keep === 0));
+        const aiClosed = rows.filter((r) => r.ignored_by === "ai");
         if (aiClosed.length) {
           return c.json({
             error: `有 ${aiClosed.length} 条是 AI 判定关闭的（不是你自己关掉的），不能从个人通道恢复；请用管理入口`,
@@ -1762,16 +1834,20 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
           }, 400);
         }
       }
+      // 关闭方向：只有 active → ignored 这一跳写人工来源（复验第 7 条），
+      // 已经 ignored 的行保持原归因（COALESCE），否则 AI 的 'ai' 会被一次重复关闭洗成 'user'。
+      const previous = new Map(rows.map((r) => [r.id, r.status]));
       tx(() => {
         for (const itemId of ids) {
-          // restore 必须同时清软删标记，否则 retention 软删过的条目恢复后仍然不可见（R3-P1-1）；
-          // ignored_by 落 'user'（审查必改第 1 条）：保留策略据此走软删而不是硬删。
+          if (next === "active") {
+            // restore 必须同时清软删标记，否则 retention 软删过的条目恢复后仍然不可见（R3-P1-1）。
+            run("UPDATE items SET status = 'active', ignored_at = NULL, ignored_by = NULL, deleted_at = NULL WHERE id = ?", itemId);
+            continue;
+          }
           run(
-            "UPDATE items SET status = ?, ignored_at = ?, ignored_by = ?, deleted_at = CASE WHEN ? = 'active' THEN NULL ELSE deleted_at END WHERE id = ?",
-            next,
-            next === "ignored" ? now : null,
-            next === "ignored" ? "user" : null,
-            next,
+            "UPDATE items SET status = 'ignored', ignored_at = ?, ignored_by = COALESCE(?, ignored_by) WHERE id = ?",
+            now,
+            previous.get(itemId) === "ignored" ? null : "user",
             itemId,
           );
         }
@@ -2149,7 +2225,14 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.get("/api/stats", (c) => {
     const q = c.req.query();
     const viewer = identityOf(c);
-    const queryScope: QueryScope = { userId: viewer.user?.id ?? null, publicMode: viewer.siteMode === "public", adminView: viewer.isAdmin };
+    const queryScope: QueryScope = {
+      userId: viewer.user?.id ?? null,
+      publicMode: viewer.siteMode === "public",
+      // 「能看到全状态」只给**通过管理凭据认证**的站长（复验第 6 条：隐式管理员不算）。
+      adminView: viewer.isAdmin && viewer.adminVerified,
+      hideGlobalState: globalStateHidden(viewer),
+    };
+    const statsRules = blockRulesFor(viewer);
     /**
      * 统计口径 = 可见性口径（审查必改第 5 条）。
      *
@@ -2159,7 +2242,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
      *   - 公开站游客 / 普通成员：只能是 active（且不含自己关掉的、不含隐藏分类）；
      *   - 管理员：全部未软删行（与改动前一致，运维面板要能看到 expired/ignored 的量）。
      */
-    const visible = visibleItemsWhere(queryScope);
+    const visible = visibleItemsWhere(queryScope, statsRules);
     const statsCutoff = new Date(Date.now() - 14 * 86_400_000).toISOString();
     /**
      * 游客个人口径（审查 R2-P1-4 / R8 的剩余部分）：
@@ -2209,8 +2292,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     let byCategory: { category: string | null; n: number }[];
     if (hasChannelFilter) {
       const { category: _omit, ...restQ } = q;
-      const rules = queryScope.publicMode && queryScope.userId
-        ? loadUserBlockRules(queryScope.userId, getUserPushConfig(queryScope.userId).useGlobalBlocks) : loadActiveBlockRules();
+      const rules = statsRules;
       const { where, params } = buildItemsQuery(restQ, rules, false, queryScope);
       const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
       byCategory = all<{ category: string | null; n: number }>(
@@ -2624,7 +2706,16 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     // 隐藏分类的条目 ID 都能被游客直接拿到，再拿去 /api/items/:id 逐条试探。
     // 现在按当前访问者可见的条目过滤一遍，count 跟着重算 —— 与 /api/digests/:date 同一套判据。
     const id = identityOf(c);
-    const visible = visibleItemsWhere({ userId: id.user?.id ?? null, publicMode: id.siteMode === "public", adminView: id.isAdmin });
+    // 口径与默认列表完全一致：身份（hideGlobalState）+ 已启用屏蔽规则（复验第 4 条）。
+    const visible = visibleItemsWhere(
+      {
+        userId: id.user?.id ?? null,
+        publicMode: id.siteMode === "public",
+        adminView: id.isAdmin && id.adminVerified,
+        hideGlobalState: globalStateHidden(id),
+      },
+      blockRulesFor(id),
+    );
     const rows = lastDigests(30);
     const allIds = [...new Set(rows.flatMap((row) => digestItemIds(row.item_ids)))];
     const visibleIds = allIds.length
@@ -2686,8 +2777,14 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     //   - 游客不能靠「按日期取日报」拿到隐藏分类，也不能看到非 active 的条目；
     //   - 登录成员看不到自己关掉的条目；软删的条目对任何人都不出现。
     // 判据只有 visibleItemsWhere 一份，别在这里再手写一段 WHERE（历史漂移就是这么来的）。
-    const scope: QueryScope = { userId: id.user?.id ?? null, publicMode: id.siteMode === "public", adminView: id.isAdmin };
-    const visible = visibleItemsWhere(scope);
+    const scope: QueryScope = {
+      userId: id.user?.id ?? null,
+      publicMode: id.siteMode === "public",
+      adminView: id.isAdmin && id.adminVerified,
+      hideGlobalState: globalStateHidden(id),
+    };
+    // 屏蔽规则一并下推（复验第 4 条）：列表里被屏蔽词挡掉的条目，归档正文与 ID 里也不能有。
+    const visible = visibleItemsWhere(scope, blockRulesFor(id));
     const guestHidden = guestHiddenClause(scope);
     const rawItems = ids.length
       ? all<ItemRow>(
@@ -2729,7 +2826,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         { range: archiveRange, hotWords: archiveHotWords },
       );
     }
-    const subKeywords = subKeywordsFor(scope);
+    const subKeywords = subKeywordsFor({ userId: scope.userId, hideGlobalState: scopeHideGlobalState(scope) });
     return c.json({
       date: row.date,
       created_at: row.created_at,

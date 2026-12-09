@@ -34,6 +34,7 @@ async function runScenario(scenario: string): Promise<number> {
   const { ensureSources } = await import("../src/server/collectors/index.ts");
   const { runCleanup, getRetention } = await import("../src/server/retention.ts");
   const { config, adminLocked } = await import("../src/server/config.ts");
+  const { getAccessControl } = await import("../src/server/access.ts");
   const { Hono } = await import("hono");
 
   const app = new Hono();
@@ -55,7 +56,8 @@ async function runScenario(scenario: string): Promise<number> {
         "VALUES(?,'test',?,'https://e.com/'||?,'e.com/'||?,?,?,?,'freebie',80,1,'free',?,'','',?,?,?,?,?,?,?,?,?)",
       id, String(id), id, id, "T" + id, "tk" + id, category, status,
       extra.publishedAt ?? stamp, extra.publishedAt ?? stamp, extra.publishedAt ?? stamp,
-      extra.aiKeep ?? 0, extra.starred ?? 0, extra.liked ?? 0, extra.readAt ?? null, extra.ignoredAt ?? null, extra.ignoredBy ?? null,
+      extra.aiKeep ?? 0, extra.starred ?? 0, extra.liked ?? 0, extra.readAt ?? null, extra.ignoredAt ?? null,
+      extra.ignoredBy === undefined ? null : extra.ignoredBy,
     );
   };
 
@@ -204,6 +206,53 @@ async function runScenario(scenario: string): Promise<number> {
         !("title" in softBody) && !("url" in softBody) && !("content" in softBody) && !("summary" in softBody) && !("deleted_at" in softBody),
       "status=" + softPatch.status + " keys=" + JSON.stringify(Object.keys(softBody)));
     check("必改8 但状态字段仍然要给（调用方据此更新按钮）", softBody.ok === true && softBody.id === 23 && typeof softBody.starred === "boolean", JSON.stringify(softBody));
+
+    // ---- 复验第 1 条：老库历史关闭项（ignored_by 为 NULL）必须能从个人通道恢复 ----
+    // 复现路径：v41 时代手动关闭 → 升级后 ignored_by=NULL，而这条的 ai_keep 恰好是 0
+    // （AI 曾判噪、之后用户自己关掉）。旧实现用 ai_keep=0 反推「这是 AI 关的」，个人恢复直接 400。
+    seed(24, "software", "ignored", { aiKeep: 0, ignoredAt: old });
+    check("复验1 前提：老库形态 ignored_by 为空", db.get<{ ignored_by: string | null }>("SELECT ignored_by FROM items WHERE id = 24")?.ignored_by === null, "");
+    const legacyOne = await patch("/api/self/items/24", { status: "active" });
+    check("复验1 老库人工关闭项单条恢复必须 2xx", legacyOne.status === 200, "status=" + legacyOne.status);
+    check("复验1 单条恢复后回到 active", rowOf(24)?.status === "active", JSON.stringify(rowOf(24)));
+    seed(25, "software", "ignored", { aiKeep: 0, ignoredAt: old });
+    const legacyBatch = await post("/api/self/items/batch", { ids: [25], action: "restore" });
+    check("复验1 老库人工关闭项批量恢复必须 2xx", legacyBatch.status === 200, "status=" + legacyBatch.status);
+    check("复验1 批量恢复后回到 active", rowOf(25)?.status === "active", JSON.stringify(rowOf(25)));
+
+    // ---- 复验第 7 条：已关闭项不能被二次关闭改写归因 ----
+    // 复现路径：AI 关闭（ignored_by='ai'）→ 再点一次「不想看」→ 归因被洗成 'user' → 恢复 200 → 变 active。
+    seed(26, "software", "ignored", { ignoredAt: old, ignoredBy: "ai" });
+    const reclose = await patch("/api/self/items/26", { status: "ignored" });
+    check("复验7 对已关闭项再次关闭仍返回 2xx（幂等，不该 400）", reclose.status === 200, "status=" + reclose.status);
+    check(
+      "复验7 二次关闭不得把 AI 归因改写成 'user'",
+      db.get<{ ignored_by: string | null }>("SELECT ignored_by FROM items WHERE id = 26")?.ignored_by === "ai",
+      JSON.stringify(db.get<{ ignored_by: string | null }>("SELECT ignored_by FROM items WHERE id = 26")),
+    );
+    const recloseRestore = await patch("/api/self/items/26", { status: "active" });
+    check("复验7 二次关闭后仍然不能个人恢复 AI 关闭项", recloseRestore.status === 400, "status=" + recloseRestore.status);
+    check("复验7 AI 关闭项仍是 ignored", rowOf(26)?.status === "ignored", JSON.stringify(rowOf(26)));
+    // 批量入口同一条复现路径
+    seed(27, "software", "ignored", { ignoredAt: old, ignoredBy: "ai" });
+    const batchReclose = await post("/api/self/items/batch", { ids: [27], action: "ignore" });
+    check("复验7 批量二次关闭 2xx", batchReclose.status === 200, "status=" + batchReclose.status);
+    check(
+      "复验7 批量二次关闭同样不得改写归因",
+      db.get<{ ignored_by: string | null }>("SELECT ignored_by FROM items WHERE id = 27")?.ignored_by === "ai",
+      JSON.stringify(db.get<{ ignored_by: string | null }>("SELECT ignored_by FROM items WHERE id = 27")),
+    );
+    const batchRestore27 = await post("/api/self/items/batch", { ids: [27], action: "restore" });
+    check("复验7 批量二次关闭后仍不能恢复 AI 关闭项", batchRestore27.status === 400, "status=" + batchRestore27.status);
+
+    // 正向对照：active → ignored 这一跳仍然必须写 'user'（否则保留策略会把它当 AI 判噪硬删）
+    seed(28);
+    await patch("/api/self/items/28", { status: "ignored" });
+    check(
+      "复验7 active → ignored 仍然落人工来源 'user'",
+      db.get<{ ignored_by: string | null }>("SELECT ignored_by FROM items WHERE id = 28")?.ignored_by === "user",
+      JSON.stringify(db.get<{ ignored_by: string | null }>("SELECT ignored_by FROM items WHERE id = 28")),
+    );
   }
 
   if (scenario === "selfhost-prod-no-token") {
@@ -481,6 +530,42 @@ async function runScenario(scenario: string): Promise<number> {
       "unread=" + readerStats.totals.unread + " active=" + readerStats.totals.active,
     );
     db.run("DELETE FROM user_item_states WHERE user_id = ?", reader.userId);
+
+    // ---- 复验第 4 条（c）：已启用的屏蔽规则必须同时作用于列表与日报归档 ----
+    // 复现路径：公开站加一条屏蔽词 → 列表排除该项 → 归档仍然返回它的 ID。
+    db.run(
+      "INSERT INTO block_rules(pattern, mode, scope, enabled, created_at) VALUES(?, 'keyword', 'all', 1, ?)",
+      "屏蔽词样本",
+      stamp,
+    );
+    seed(410, "software", "active", { publishedAt: stamp });
+    db.run("UPDATE items SET title = ? WHERE id = 410", "屏蔽词样本 免费授权");
+    seed(411, "software", "active", { publishedAt: stamp });
+    db.run(
+      "INSERT INTO digests(date, item_ids, payload, created_at) VALUES(?,?,?,?)",
+      "2026-06-02",
+      JSON.stringify([410, 411]),
+      JSON.stringify({ text: "冻结正文\n屏蔽词样本 免费授权\nT411", count: 2 }),
+      stamp,
+    );
+    const blockedList = (await (await app.request("/api/items?merge=0&limit=200")).json()) as { items: { id: number }[] };
+    check("复验4c 前提：列表确实屏蔽了 410", !blockedList.items.some((i) => i.id === 410), JSON.stringify(blockedList.items.map((i) => i.id)));
+    const blockedArchive = (await (await app.request("/api/digests")).json()) as { digests: { date: string; item_ids: string; count: number }[] };
+    const blockedRow = blockedArchive.digests.find((d) => d.date === "2026-06-02");
+    const blockedIds = blockedRow ? (JSON.parse(blockedRow.item_ids) as number[]) : [];
+    check("复验4c 归档 ID 必须与列表同源（屏蔽词挡掉的条目不能再出现）", !blockedIds.includes(410), JSON.stringify(blockedIds));
+    check("复验4c 归档 count 跟着重算", blockedRow?.count === 1, "count=" + blockedRow?.count);
+
+    // ---- 复验第 5 条（c）：仅被屏蔽的当日条目不能抬高 last24h ----
+    const beforeBlocked = (await (await app.request("/api/stats")).json()) as { totals: { last24h: number } };
+    seed(412, "software", "active", { publishedAt: stamp });
+    db.run("UPDATE items SET title = ? WHERE id = 412", "屏蔽词样本 又一条");
+    const afterBlocked = (await (await app.request("/api/stats")).json()) as { totals: { last24h: number } };
+    check(
+      "复验5c 仅被屏蔽的当日条目不得抬高游客 last24h",
+      afterBlocked.totals.last24h === beforeBlocked.totals.last24h,
+      "before=" + beforeBlocked.totals.last24h + " after=" + afterBlocked.totals.last24h,
+    );
   }
 
   if (scenario === "selfhost-dev-login") {
@@ -583,6 +668,141 @@ async function runScenario(scenario: string): Promise<number> {
       JSON.stringify(adminList.items.find((item) => item.id === 2)),
     );
     db.run("UPDATE items SET starred = 0, liked = 0, read_at = NULL, starred_at = NULL, liked_at = NULL, ignored_at = NULL WHERE id = 2");
+
+    // ---- 复验第 4 条（a）：关注词必须按**实际身份**取 ----
+    // 复现路径：开了登录的自建站上，匿名**和会员**都收到了站长关注词（matched 命中）。
+    db.run("INSERT INTO subscriptions(keyword, created_at) VALUES(?, ?)", "站长关注词", stamp);
+    seed(30, "software", "active", { publishedAt: stamp });
+    db.run("UPDATE items SET title = ? WHERE id = 30", "站长关注词 免费授权 T30");
+    db.run(
+      "INSERT INTO digests(date, item_ids, payload, created_at) VALUES(?,?,?,?)",
+      "2026-06-03",
+      JSON.stringify([30]),
+      JSON.stringify({ text: "冻结正文\n站长关注词 免费授权 T30", count: 1 }),
+      stamp,
+    );
+    const anonDigest = (await (await app.request("/api/digests/2026-06-03")).json()) as { items: { id: number; matched: string[] }[] };
+    check(
+      "复验4a 开了登录的自建站：匿名日报的 matched 不得含站长关注词",
+      (anonDigest.items[0]?.matched ?? ["?"]).length === 0,
+      JSON.stringify(anonDigest.items[0]?.matched),
+    );
+    const memberDigestKw = (await (await app.request("/api/digests/2026-06-03", { headers: { cookie: member.cookie } })).json()) as {
+      items: { id: number; matched: string[] }[];
+    };
+    check(
+      "复验4a 登录成员看到的是自己的关注词（没设过就是空），不能是站长的",
+      (memberDigestKw.items[0]?.matched ?? ["?"]).length === 0,
+      JSON.stringify(memberDigestKw.items[0]?.matched),
+    );
+    const anonListKw = (await (await app.request("/api/items?merge=0&limit=50")).json()) as { items: { id: number; matched: string[] }[] };
+    check(
+      "复验4a 列表与日报同一口径：匿名列表里的 matched 也必须为空",
+      (anonListKw.items.find((i) => i.id === 30)?.matched ?? ["?"]).length === 0,
+      JSON.stringify(anonListKw.items.find((i) => i.id === 30)?.matched),
+    );
+    // 正向对照：持管理凭据的站长就是本人，仍然拿得到自己的关注词命中。
+    const ownerListKw = (await (await app.request("/api/items?merge=0&limit=50", { headers: { authorization: "Bearer " + config.adminToken } })).json()) as {
+      items: { id: number; matched: string[] }[];
+    };
+    check(
+      "复验4a 站长本人仍能看到关注词命中",
+      (ownerListKw.items.find((i) => i.id === 30)?.matched ?? []).length === 1,
+      JSON.stringify(ownerListKw.items.find((i) => i.id === 30)?.matched),
+    );
+
+    // ---- 复验第 4 条（b）：会员的归档不能返回默认列表看不到的 expired / ignored ----
+    seed(31, "software", "active", { publishedAt: stamp });
+    seed(32, "software", "expired", { publishedAt: stamp });
+    seed(33, "software", "ignored", { publishedAt: stamp, ignoredBy: "ai" });
+    db.run(
+      "INSERT INTO digests(date, item_ids, payload, created_at) VALUES(?,?,?,?)",
+      "2026-06-04",
+      JSON.stringify([31, 32, 33]),
+      JSON.stringify({ text: "冻结正文\nT31\nT32\nT33", count: 3 }),
+      stamp,
+    );
+    const memberArchive = (await (await app.request("/api/digests", { headers: { cookie: member.cookie } })).json()) as {
+      digests: { date: string; item_ids: string; count: number }[];
+    };
+    const memberArchiveRow = memberArchive.digests.find((d) => d.date === "2026-06-04");
+    const memberArchiveIds = memberArchiveRow ? (JSON.parse(memberArchiveRow.item_ids) as number[]) : [];
+    check(
+      "复验4b 会员归档只回可见条目（expired / ignored 必须滤掉）",
+      memberArchiveIds.length === 1 && memberArchiveIds[0] === 31,
+      JSON.stringify(memberArchiveIds),
+    );
+    const memberDigestDetail = (await (await app.request("/api/digests/2026-06-04", { headers: { cookie: member.cookie } })).json()) as {
+      text: string;
+      items: { id: number }[];
+    };
+    check(
+      "复验4b 会员日报正文不得出现 expired / ignored 条目",
+      !memberDigestDetail.text.includes("T32") && !memberDigestDetail.text.includes("T33"),
+      memberDigestDetail.text.replace(/\n/g, " | "),
+    );
+
+    // ---- 复验第 5 条（a）（b）：last24h 与未读扣减都用「与默认列表一致的可见 active 集合」 ----
+    // (a) 游客：当日新增的 expired / ignored 不得计入 last24h。
+    const beforeGuest24 = (await (await app.request("/api/stats")).json()) as { totals: { last24h: number } };
+    seed(34, "software", "expired", { publishedAt: stamp });
+    seed(35, "software", "ignored", { publishedAt: stamp, ignoredBy: "ai" });
+    const afterGuest24 = (await (await app.request("/api/stats")).json()) as { totals: { last24h: number } };
+    check(
+      "复验5a 开了登录的自建站：游客 last24h 不得混入 expired / ignored",
+      afterGuest24.totals.last24h === beforeGuest24.totals.last24h,
+      "before=" + beforeGuest24.totals.last24h + " after=" + afterGuest24.totals.last24h,
+    );
+    // (b) 会员：失效条目的已读状态不能从 active 里扣掉（未读 = 可见 active 数）。
+    const unreadReader = makeMember("scenario-unread", 910_003);
+    db.run(
+      "INSERT INTO user_item_states(user_id, item_id, hidden, starred, liked, read_at, updated_at) VALUES(?, 34, 0, 0, 0, ?, ?)",
+      unreadReader.userId,
+      stamp,
+      stamp,
+    );
+    const unreadStats = (await (await app.request("/api/stats", { headers: { cookie: unreadReader.cookie } })).json()) as {
+      totals: { active: number; unread: number };
+    };
+    check(
+      "复验5b 失效记录的已读状态不得从可见 active 里扣除",
+      unreadStats.totals.unread === unreadStats.totals.active,
+      "unread=" + unreadStats.totals.unread + " active=" + unreadStats.totals.active,
+    );
+    check("复验5b 未读数不为负", unreadStats.totals.unread >= 0, "unread=" + unreadStats.totals.unread);
+    db.run("DELETE FROM user_item_states WHERE user_id = ?", unreadReader.userId);
+  }
+
+  if (scenario === "selfhost-dev-login-open") {
+    // 复验第 6 条的复现环境：自建站 + development + **没有** ADMIN_TOKEN + 开了登录。
+    // 旧实现把「无密码开发模式下的隐式管理员」当成已认证的站长，于是 globalStateHidden 为假：
+    // 匿名访客的单条 / 批量个人状态写入返回 200 并落到 items 全局列，匿名 GET 还能读回来。
+    db.run(
+      "INSERT INTO settings(key,value,updated_at) VALUES('access_control',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      JSON.stringify({ loginEnabled: true, registrationMode: "open" }),
+      stamp,
+    );
+    seed(1);
+    check("复验6 前提：development + 无 ADMIN_TOKEN 时管理区没有锁死（隐式管理员）", adminLocked === false, "adminLocked=" + adminLocked);
+    check("复验6 前提：站点确实开了登录", getAccessControl().loginEnabled === true, "");
+
+    const anonLike = await patch("/api/self/items/1", { liked: true });
+    check("复验6 开登录 + 无 token：匿名单条写入必须 401", anonLike.status === 401, "status=" + anonLike.status);
+    check("复验6 匿名写入不得落库", db.get<{ liked: number }>("SELECT liked FROM items WHERE id = 1")?.liked === 0, JSON.stringify(db.get<{ liked: number }>("SELECT liked FROM items WHERE id = 1")));
+    const anonBatch = await post("/api/self/items/batch", { ids: [1], action: "read" });
+    check("复验6 开登录 + 无 token：匿名批量写入必须 401", anonBatch.status === 401, "status=" + anonBatch.status);
+    check("复验6 匿名批量不得落库", db.get<{ read_at: string | null }>("SELECT read_at FROM items WHERE id = 1")?.read_at === null, "");
+    // 读侧同源：即使库里已经有站长的全局状态，匿名访客也不能看到。
+    db.run("UPDATE items SET starred = 1, liked = 1, read_at = ? WHERE id = 1", stamp);
+    const anonList = (await (await app.request("/api/items?merge=0&limit=20")).json()) as {
+      items: { id: number; starred: boolean; liked: boolean; read: boolean }[];
+    };
+    const anonRow = anonList.items.find((item) => item.id === 1);
+    check(
+      "复验6 匿名列表不得带出站长的全局个人状态",
+      anonRow?.starred === false && anonRow?.liked === false && anonRow?.read === false,
+      JSON.stringify(anonRow),
+    );
   }
 
   let failed = 0;
@@ -617,6 +837,8 @@ const ENVS: Record<string, Record<string, string>> = {
   "selfhost-dev-token": { SITE_MODE: "selfhost", NODE_ENV: "development", ADMIN_TOKEN: "scenario-admin" },
   "public-dev": { SITE_MODE: "public", NODE_ENV: "development", ADMIN_TOKEN: "scenario-admin" },
   "selfhost-dev-login": { SITE_MODE: "selfhost", NODE_ENV: "development", ADMIN_TOKEN: "scenario-admin" },
+  // 复验第 6 条的复现环境：development + **没有** ADMIN_TOKEN（隐式管理员）+ 开了登录。
+  "selfhost-dev-login-open": { SITE_MODE: "selfhost", NODE_ENV: "development", ADMIN_TOKEN: "" },
 };
 
 function runInChild(scenario: string): void {
@@ -667,5 +889,9 @@ if (!SCENARIO) {
 
   test("验收 selfhost-dev-login：R6 不再误伤带 cookie 的管理员，普通成员仍走 /api/me", () => {
     runInChild("selfhost-dev-login");
+  });
+
+  test("验收 selfhost-dev-login-open：开登录 + 无 ADMIN_TOKEN 时，隐身管理员不能让匿名访客读写站长状态（复验 6）", () => {
+    runInChild("selfhost-dev-login-open");
   });
 }
