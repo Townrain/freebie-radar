@@ -888,15 +888,17 @@ test("R2-P2-2：body=null / ids 非数组不能 500", async () => {
 
 test("R2-P1-3 R7：purge-global-state 必须把用户关闭的条目恢复成 active（否则按 14 天被物理删除）", async () => {
   const old = new Date(Date.now() - 30 * 86_400_000).toISOString();
-  const seedOld = (id: number, status: string, aiKeep: number, ignoredAt: string | null, starred = 0, readAt: string | null = null) => run(
-    `INSERT INTO items(id,source_id,external_id,url,url_key,title,title_key,category,kind,score,is_free,obtain,status,ai_keep,starred,read_at,ignored_at,content,summary,first_seen_at,last_seen_at,published_at)
-     VALUES(?,'test',?,?,?,?,?,'software','freebie',90,1,'free',?,?,?,?,?,'','',?,?,?)`,
-    id, String(id), "https://example.com/r7/" + id, "example.com/r7/" + id, "R7 条目 " + id, "r7-title-" + id, status, aiKeep, starred, readAt, ignoredAt, old, old, old,
+  const seedOld = (id: number, status: string, aiKeep: number, ignoredAt: string | null, starred = 0, readAt: string | null = null, ignoredBy: string | null = null) => run(
+    `INSERT INTO items(id,source_id,external_id,url,url_key,title,title_key,category,kind,score,is_free,obtain,status,ai_keep,starred,read_at,ignored_at,ignored_by,content,summary,first_seen_at,last_seen_at,published_at)
+     VALUES(?,'test',?,?,?,?,?,'software','freebie',90,1,'free',?,?,?,?,?,?,'','',?,?,?)`,
+    id, String(id), "https://example.com/r7/" + id, "example.com/r7/" + id, "R7 条目 " + id, "r7-title-" + id, status, aiKeep, starred, readAt, ignoredAt, ignoredBy, old, old, old,
   );
-  // 2200：用户亲手关闭（写 ignored_at）+ AI 判定是福利 → 迁移后本应可见、不该按 ignoredDays 删
-  seedOld(2200, "ignored", 1, old, 1);
-  // 2201：AI 审核把 review 判成 ignored（不写 ignored_at）→ 不是用户痕迹，恢复上线会放出噪音
-  seedOld(2201, "ignored", 0, null);
+  // 2200：用户亲手关闭（ignored_by='user' 且写 ignored_at）+ AI 判定是福利 → 迁移后本应可见、不该按 ignoredDays 删
+  seedOld(2200, "ignored", 1, old, 1, null, "user");
+  // 2201：AI 审核把 review 判成 ignored（ignored_by='ai'，不写 ignored_at）→ 不是用户痕迹，恢复上线会放出噪音
+  seedOld(2201, "ignored", 0, null, 0, null, "ai");
+  // 2203：老库形态（ignored_at / ignored_by 都为空）→ 来源不明，按人工处理：同样恢复上线，绝不硬删（必改第 1 条）
+  seedOld(2203, "ignored", 0, null);
   // 2202：正常 active 但挂着站长个人状态，用来验证六列照旧清零
   seedOld(2202, "active", 1, null, 1, stamp);
   try {
@@ -916,6 +918,9 @@ test("R2-P1-3 R7：purge-global-state 必须把用户关闭的条目恢复成 ac
     assert.equal(userClosed.ignored_at, null, "个人痕迹照旧清零");
     const aiClosed = get<{ status: string }>("SELECT status FROM items WHERE id = 2201")!;
     assert.equal(aiClosed.status, "ignored", "AI 判定关闭的条目不得被这条接口放出");
+    // 必改第 1 条：来源不明的老库行按人工处理（恢复上线），不是被当成噪音留在 ignored 里等硬删。
+    const legacy = get<{ status: string }>("SELECT status FROM items WHERE id = 2203")!;
+    assert.equal(legacy.status, "active", "来源不明的历史关闭项必须按人工处理，不能当成 AI 判噪");
     const normal = get<{ starred: number; read_at: string | null }>("SELECT starred, read_at FROM items WHERE id = 2202")!;
     assert.equal(normal.starred, 0);
     assert.equal(normal.read_at, null);
@@ -925,9 +930,10 @@ test("R2-P1-3 R7：purge-global-state 必须把用户关闭的条目恢复成 ac
     assert.equal(getRetention().ignoredDays, 14, "前提：默认 ignoredDays=14");
     runCleanup();
     assert.ok(get("SELECT id FROM items WHERE id = 2200"), "恢复后的条目不能被 retention 按 14 天物理删除");
+    assert.ok(get("SELECT id FROM items WHERE id = 2203"), "来源不明的历史关闭项不能被物理删除");
     assert.equal(get("SELECT id FROM items WHERE id = 2201"), undefined, "仍 ignored 的 AI 条目按 ignoredDays 被删（方向确认）");
   } finally {
-    run("DELETE FROM items WHERE id IN (2200, 2201, 2202)");
+    run("DELETE FROM items WHERE id IN (2200, 2201, 2202, 2203)");
   }
 });
 

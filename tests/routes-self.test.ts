@@ -48,14 +48,14 @@ async function runScenario(scenario: string): Promise<number> {
     id: number,
     category = "software",
     status = "active",
-    extra: { aiKeep?: number; starred?: number; liked?: number; readAt?: string | null; ignoredAt?: string | null; publishedAt?: string } = {},
+    extra: { aiKeep?: number; starred?: number; liked?: number; readAt?: string | null; ignoredAt?: string | null; ignoredBy?: string | null; publishedAt?: string } = {},
   ): void => {
     db.run(
-      "INSERT INTO items(id,source_id,external_id,url,url_key,title,title_key,category,kind,score,is_free,obtain,status,content,summary,first_seen_at,last_seen_at,published_at,ai_keep,starred,liked,read_at,ignored_at) " +
-        "VALUES(?,'test',?,'https://e.com/'||?,'e.com/'||?,?,?,?,'freebie',80,1,'free',?,'','',?,?,?,?,?,?,?,?)",
+      "INSERT INTO items(id,source_id,external_id,url,url_key,title,title_key,category,kind,score,is_free,obtain,status,content,summary,first_seen_at,last_seen_at,published_at,ai_keep,starred,liked,read_at,ignored_at,ignored_by) " +
+        "VALUES(?,'test',?,'https://e.com/'||?,'e.com/'||?,?,?,?,'freebie',80,1,'free',?,'','',?,?,?,?,?,?,?,?,?)",
       id, String(id), id, id, "T" + id, "tk" + id, category, status,
       extra.publishedAt ?? stamp, extra.publishedAt ?? stamp, extra.publishedAt ?? stamp,
-      extra.aiKeep ?? 0, extra.starred ?? 0, extra.liked ?? 0, extra.readAt ?? null, extra.ignoredAt ?? null,
+      extra.aiKeep ?? 0, extra.starred ?? 0, extra.liked ?? 0, extra.readAt ?? null, extra.ignoredAt ?? null, extra.ignoredBy ?? null,
     );
   };
 
@@ -70,18 +70,22 @@ async function runScenario(scenario: string): Promise<number> {
       id,
     );
 
-  /** 造一个登录成员（不依赖 AUTH_DEV_MOCK / OAuth）：users + sessions 两行就够 userFromSession 认出来 */
-  const makeMember = (): { cookie: string; userId: number } => {
+  /**
+   * 造一个登录成员（不依赖 AUTH_DEV_MOCK / OAuth）：users + sessions 两行就够 userFromSession 认出来。
+   * linuxdo_id / 用户名可传，用来在同一场景里造第二个成员（避免 UNIQUE 冲突）。
+   */
+  const makeMember = (username = "scenario-member", linuxdoId = 910_001): { cookie: string; userId: number } => {
+    const sessionId = `scenario-session-${linuxdoId}`;
     const res = db.run(
       "INSERT INTO users(linuxdo_id,username,rss_token,created_at,last_login_at) VALUES(?,?,?,?,?)",
-      910_001, "scenario-member", "scenario-rss-token", stamp, stamp,
+      linuxdoId, username, `${username}-rss`, stamp, stamp,
     );
     const userId = Number(res.lastInsertRowid);
     db.run(
       "INSERT INTO sessions(id,user_id,expires_at,created_at) VALUES(?,?,?,?)",
-      "scenario-session-1", userId, new Date(Date.now() + 86_400_000).toISOString(), stamp,
+      sessionId, userId, new Date(Date.now() + 86_400_000).toISOString(), stamp,
     );
-    return { cookie: "radar_session=scenario-session-1", userId };
+    return { cookie: "radar_session=" + sessionId, userId };
   };
 
   if (scenario === "selfhost-dev-open") {
@@ -172,6 +176,34 @@ async function runScenario(scenario: string): Promise<number> {
     check("P2-2 body=null 必须 400（不是 500）", nullBody.status === 400, "status=" + nullBody.status);
     const badIds = await post("/api/self/items/batch", { ids: "x", action: "read" });
     check("P2-2 ids 非数组必须 400（不是 500）", badIds.status === 400, "status=" + badIds.status);
+    // ---- 审查必改第 7 条：个人恢复入口只能作用于人工关闭项，AI 关闭项必须拒绝 ----
+    // AI 判噪关的条目（ignored_by='ai'）：对访客本就不可见，不能让任何人从这里把它顶回列表。
+    seed(20, "software", "ignored", { aiKeep: 0, ignoredBy: "ai" });
+    const aiRestore = await patch("/api/self/items/20", { status: "active" });
+    check("必改7 单条恢复 AI 关闭项必须 4xx", aiRestore.status >= 400 && aiRestore.status < 500, "status=" + aiRestore.status);
+    check("必改7 AI 关闭项仍然是 ignored", rowOf(20)?.status === "ignored", JSON.stringify(rowOf(20)));
+    const aiBatchRestore = await post("/api/self/items/batch", { ids: [20], action: "restore" });
+    check("必改7 批量恢复 AI 关闭项必须 4xx", aiBatchRestore.status >= 400 && aiBatchRestore.status < 500, "status=" + aiBatchRestore.status);
+    check("必改7 批量被拒后 AI 关闭项仍是 ignored", rowOf(20)?.status === "ignored", JSON.stringify(rowOf(20)));
+    // 人工关闭项（ignored_by='user'）照旧能恢复；老库来源不明的行（ignored_by 为空）也按人工处理。
+    seed(21, "software", "ignored", { ignoredAt: stamp, ignoredBy: "user" });
+    const userRestore = await patch("/api/self/items/21", { status: "active" });
+    check("必改7 人工关闭项仍然可以恢复", userRestore.status === 200 && rowOf(21)?.status === "active", "status=" + userRestore.status + " row=" + JSON.stringify(rowOf(21)));
+    seed(22, "software", "ignored", { aiKeep: 1, ignoredAt: stamp });
+    const legacyRestore = await patch("/api/self/items/22", { status: "active" });
+    check("必改7 来源不明的老库关闭项按人工处理，仍可恢复", legacyRestore.status === 200 && rowOf(22)?.status === "active", "status=" + legacyRestore.status + " row=" + JSON.stringify(rowOf(22)));
+
+    // ---- 审查必改第 8 条：写响应不能回传调用方看不见的条目内容 ----
+    // 软删的条目在详情里已经 404；PATCH 也不许成为第二个读入口（标题 / 正文 / 软删时间都不该出现）。
+    seed(23);
+    db.run("UPDATE items SET deleted_at = ? WHERE id = 23", stamp);
+    const softPatch = await patch("/api/self/items/23", { starred: true });
+    const softBody = (await softPatch.json()) as Record<string, unknown>;
+    check("必改8 软删条目 PATCH 只回状态字段（无 title/url/content/deleted_at）",
+      softPatch.status === 200 &&
+        !("title" in softBody) && !("url" in softBody) && !("content" in softBody) && !("summary" in softBody) && !("deleted_at" in softBody),
+      "status=" + softPatch.status + " keys=" + JSON.stringify(Object.keys(softBody)));
+    check("必改8 但状态字段仍然要给（调用方据此更新按钮）", softBody.ok === true && softBody.id === 23 && typeof softBody.starred === "boolean", JSON.stringify(softBody));
   }
 
   if (scenario === "selfhost-prod-no-token") {
@@ -305,10 +337,9 @@ async function runScenario(scenario: string): Promise<number> {
     check("P1-3 游客 ?ids=<pan> 必须为空", panIds.items.length === 0, "got=" + panIds.items.length);
     const okIds = (await (await app.request("/api/items?merge=0&ids=200")).json()) as { items: { id: number }[] };
     check("P1-3 游客 ?ids=<正常分类> 仍可读", okIds.items.length === 1, "got=" + okIds.items.length);
-
     // R7：purge-global-state 必须把「用户关闭过」的条目恢复成 active，否则迁移后按 14 天被物理删除。
-    seed(300, "software", "ignored", { aiKeep: 1, starred: 1, ignoredAt: old, publishedAt: old });
-    seed(301, "software", "ignored", { aiKeep: 0, ignoredAt: null, publishedAt: old });
+    seed(300, "software", "ignored", { aiKeep: 1, starred: 1, ignoredAt: old, ignoredBy: "user", publishedAt: old });
+    seed(301, "software", "ignored", { aiKeep: 0, ignoredAt: null, ignoredBy: "ai", publishedAt: old });
     seed(302, "software", "active", { starred: 1, readAt: stamp });
     const purge = await post("/api/admin/items/purge-global-state", {}, admin);
     const purgeBody = (await purge.json()) as { ok?: boolean; cleared?: number; restoredIgnored?: number; ignoredKept?: number };
@@ -352,6 +383,104 @@ async function runScenario(scenario: string): Promise<number> {
     check("R3-P1-1 恢复后条目重新出现在列表", (await (await app.request("/api/items?merge=0&limit=200")).json() as { items: { id: number }[] }).items.some((i) => i.id === 310), "");
     const anonPurge = await post("/api/admin/items/purge-global-state", {});
     check("R7 匿名 purge 必须 401", anonPurge.status === 401, "status=" + anonPurge.status);
+
+    // ---- 审查必改第 4 条：日报的读路径必须和列表同一套身份 + 可见性判据 ----
+    // 造一份「冻结」的日报：1 条正常、1 条隐藏分类（pan）、1 条非 active、1 条已软删。
+    db.run("INSERT INTO subscriptions(keyword, created_at) VALUES(?, ?)", "站长关注词", stamp);
+    seed(400, "software", "active", { publishedAt: stamp });
+    db.run("UPDATE items SET title = ? WHERE id = 400", "站长关注词 免费授权 T400");
+    seed(402, "pan", "active", { publishedAt: stamp });
+    // ignored_by='ai'：既是「AI 判噪」的真实形态，也让后面的 purge-global-state（只恢复非 AI 的
+    // ignored）不去动它们 —— 否则这两条会改变 R7 的 restoredIgnored 计数。
+    seed(403, "software", "ignored", { publishedAt: stamp, ignoredBy: "ai" });
+    db.run("UPDATE items SET deleted_at = ? WHERE id = 100", stamp);
+    db.run(
+      "INSERT INTO digests(date, item_ids, payload, created_at) VALUES(?,?,?,?)",
+      "2026-06-01",
+      JSON.stringify([400, 402, 403, 100]),
+      JSON.stringify({ text: "冻结正文\nT400\nT402\nT403\nT100", count: 4 }),
+      stamp,
+    );
+
+    const archive = (await (await app.request("/api/digests")).json()) as { digests: { date: string; item_ids: string; count: number }[] };
+    const archiveRow = archive.digests.find((d) => d.date === "2026-06-01");
+    const archiveIds = archiveRow ? (JSON.parse(archiveRow.item_ids) as number[]) : [];
+    check("必改4 归档列表只回可见条目 ID（隐藏分类/非 active/软删都要滤掉）", archiveIds.length === 1 && archiveIds[0] === 400, JSON.stringify(archiveIds));
+    check("必改4 归档 count 跟着重算", archiveRow?.count === 1, "count=" + archiveRow?.count);
+
+    const digestOne = (await (await app.request("/api/digests/2026-06-01")).json()) as {
+      text: string;
+      count: number;
+      items: { id: number; matched: string[] }[];
+    };
+    check("必改4 日报只回可见条目", digestOne.items.length === 1 && digestOne.items[0]?.id === 400, JSON.stringify(digestOne.items.map((i) => i.id)));
+    check("必改4 冻结正文里不能出现隐藏分类/软删/非 active 的标题", !digestOne.text.includes("T402") && !digestOne.text.includes("T100") && !digestOne.text.includes("T403"), digestOne.text.replace(/\n/g, " | "));
+    check("必改4 正文按可见条目重拼（仍含可见条目）", digestOne.text.includes("T400"), digestOne.text.replace(/\n/g, " | "));
+    // 登录成员这条是「冻结正文泄漏」的核心用例：成员不受隐藏分类限制（guestHiddenClause 为 null），
+    // 所以只有「按当前可见条目重拼」这条规则能拦住已软删 / 非 active 条目的标题。
+    db.run(
+      "INSERT INTO user_item_states(user_id, item_id, hidden, starred, liked, read_at, updated_at) VALUES(?, 400, 0, 0, 0, NULL, ?)",
+      member.userId,
+      stamp,
+    );
+    const memberDigest = (await (await app.request("/api/digests/2026-06-01", { headers: { cookie: member.cookie } })).json()) as {
+      text: string;
+      items: { id: number }[];
+    };
+    check(
+      "必改4 登录成员的日报正文里不得出现已软删/非 active 条目的标题",
+      !memberDigest.text.includes("T100") && !memberDigest.text.includes("T403"),
+      memberDigest.text.replace(/\n/g, " | "),
+    );
+    check("必改4 登录成员仍然能看到可见条目", memberDigest.text.includes("T400"), memberDigest.text.replace(/\n/g, " | "));
+    db.run("DELETE FROM user_item_states WHERE user_id = ? AND item_id = 400", member.userId);
+    check(
+      "必改4 游客的 matched 不得含站长全局关注词",
+      digestOne.items[0]?.matched.length === 0,
+      JSON.stringify(digestOne.items[0]?.matched),
+    );
+    // 前提复核：全局关注词确实存在（游客以前正是命中了它）。
+    check(
+      "必改4 前提：全局关注词存在",
+      Boolean(db.get("SELECT keyword FROM subscriptions WHERE keyword = ?", "站长关注词")),
+      "",
+    );
+
+    // ---- 审查必改第 5 条：统计的 where 必须与可见性同源；未读数不能为负 ----
+    // last24h：先量一次基线，再插入两条「游客看不见」的当日新条目，数字不能变。
+    const before24 = (await (await app.request("/api/stats")).json()) as { totals: { last24h: number; active: number } };
+    seed(404, "software", "ignored", { publishedAt: stamp, ignoredBy: "ai" });
+    seed(405, "software", "expired", { publishedAt: stamp });
+    const after24 = (await (await app.request("/api/stats")).json()) as { totals: { last24h: number; active: number } };
+    check(
+      "必改5 游客 last24h 不得混入 ignored/expired",
+      after24.totals.last24h === before24.totals.last24h,
+      "before=" + before24.totals.last24h + " after=" + after24.totals.last24h,
+    );
+    const guestList405 = (await (await app.request("/api/items?merge=0&limit=200")).json()) as { items: { id: number }[] };
+    check("必改5 前提：游客列表里确实看不到 404/405", !guestList405.items.some((i) => i.id === 404 || i.id === 405), "");
+
+    // 未读数：给成员塞一批「看不见的条目」的已读状态，未读不能因此变成负数。
+    const reader = makeMember("scenario-reader", 910_002);
+    for (const invisibleId of [404, 405, 100]) {
+      db.run(
+        "INSERT INTO user_item_states(user_id, item_id, hidden, starred, liked, read_at, updated_at) VALUES(?, ?, 0, 0, 0, ?, ?)",
+        reader.userId,
+        invisibleId,
+        stamp,
+        stamp,
+      );
+    }
+    const readerStats = (await (await app.request("/api/stats", { headers: { cookie: reader.cookie } })).json()) as {
+      totals: { active: number; unread: number };
+    };
+    check("必改5 未读数不得为负", readerStats.totals.unread >= 0, "unread=" + readerStats.totals.unread);
+    check(
+      "必改5 不可见条目的已读状态不计入未读（未读 = 可见 active）",
+      readerStats.totals.unread === readerStats.totals.active,
+      "unread=" + readerStats.totals.unread + " active=" + readerStats.totals.active,
+    );
+    db.run("DELETE FROM user_item_states WHERE user_id = ?", reader.userId);
   }
 
   if (scenario === "selfhost-dev-login") {
@@ -401,6 +530,24 @@ async function runScenario(scenario: string): Promise<number> {
     // 自建站开了登录时，/api/self 对已登录成员仍是 400（个人状态在 user_item_states）
     const memberSelf = await patch("/api/self/items/1", { liked: true }, { cookie: member.cookie });
     check("已登录成员不能用 /api/self（状态在 user_item_states）", memberSelf.status === 400, "status=" + memberSelf.status);
+    // 必改第 6 条：开了登录的自建站上**匿名访客**也不能写 /api/self ——
+    // 读侧把 items 全局个人列清零，写了也读不回（三个动作都 200、刷新后消失）。
+    const anonSelf = await patch("/api/self/items/1", { liked: true });
+    check("必改6 开登录的自建站：匿名写 /api/self 必须 401", anonSelf.status === 401, "status=" + anonSelf.status);
+    check("必改6 提示必须能执行（needLogin）", ((await anonSelf.json()) as { needLogin?: boolean }).needLogin === true, "");
+    check("必改6 匿名写入不得落库（不能留下读不回的脏状态）", rowOf(1)?.liked === 0, JSON.stringify(rowOf(1)));
+    const anonSelfBatch = await post("/api/self/items/batch", { ids: [1], action: "read" });
+    check("必改6 匿名批量也 401", anonSelfBatch.status === 401, "status=" + anonSelfBatch.status);
+    check("必改6 匿名批量不得落库", rowOf(1)?.read_at === null, JSON.stringify(rowOf(1)));
+
+    // 必改第 8 条：/api/me 的写响应只回本人的状态字段，不回传条目内容。
+    const mePatch = await app.request("/api/me/items/1", { method: "PATCH", headers: memberHeaders, body: JSON.stringify({ liked: true }) });
+    const meBody = (await mePatch.json()) as Record<string, unknown>;
+    check(
+      "必改8 /api/me 写响应只回状态字段（无 title/url/content）",
+      mePatch.status === 200 && !("title" in meBody) && !("url" in meBody) && !("content" in meBody) && meBody.ok === true && meBody.liked === true,
+      "status=" + mePatch.status + " body=" + JSON.stringify(meBody),
+    );
 
     // P1-2：登录用户的详情不能泄漏 items 全局时间戳（acceptance selfhost-dev-login 原用例）
     db.run("UPDATE items SET starred = 1, liked = 1, read_at = ?, starred_at = ?, liked_at = ?, ignored_at = ? WHERE id = 2", stamp, stamp, stamp, stamp);
