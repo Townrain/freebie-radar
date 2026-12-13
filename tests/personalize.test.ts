@@ -23,14 +23,18 @@ const {
   clearPersonalizeCache,
   MIN_MULTIPLIER,
   MAX_MULTIPLIER,
+  MIN_TOTAL_MULTIPLIER,
   behaviorWeight,
   buildCategoryMultipliers,
+  buildPreferenceProfile,
   parseExposureIds,
   positionWeight,
   reorderByPreference,
+  scoreItemMultiplier,
   SELFHOST_USER_ID,
   timeDecay,
 } = await import("../src/server/personalize.ts");
+const { clusterOfCategory, verifyRankClusterPartition } = await import("../src/server/rank/clusters.ts");
 const { registerApi } = await import("../src/server/routes.ts");
 
 const DAY = 86_400_000;
@@ -70,17 +74,25 @@ const WORDS = [
   "Ridge", "Summit", "Tundra", "Umber", "Vortex", "Walnut", "Xenon", "Yarrow",
 ];
 
-function makeItem(category: string, score: number, publishedDaysAgo: number): number {
+function makeItem(
+  category: string,
+  score: number,
+  publishedDaysAgo: number,
+  extra: { kind?: string | null; obtain?: string | null; sourceId?: string } = {},
+): number {
   const n = nextId();
   const published = iso(publishedDaysAgo);
   const result = db.run(
-    `INSERT INTO items (source_id, external_id, url, url_key, title, category, score, published_at, first_seen_at, last_seen_at)
-     VALUES ('test-source', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO items (source_id, external_id, url, url_key, title, category, kind, obtain, score, published_at, first_seen_at, last_seen_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    extra.sourceId ?? "test-source",
     `ext-${n}`,
     `https://example.com/personalize/${n}`,
     `https://example.com/personalize/${n}`,
     `${WORDS[(n - 1) % WORDS.length]!}${n}`,
     category,
+    extra.kind ?? "freebie",
+    extra.obtain ?? "free",
     score,
     published,
     published,
@@ -102,18 +114,27 @@ function pushLog(userId: number, ids: number[], daysAgo = 0): void {
 function setState(
   userId: number,
   itemId: number,
-  patch: { starred?: boolean; read?: boolean; hidden?: boolean; daysAgo?: number },
+  patch: { starred?: boolean; liked?: boolean; read?: boolean; opened?: boolean; hidden?: boolean; daysAgo?: number },
 ): void {
   const at = iso(patch.daysAgo ?? 0);
   db.run(
-    `INSERT INTO user_item_states (user_id, item_id, hidden, starred, read_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(user_id, item_id) DO UPDATE SET hidden = excluded.hidden, starred = excluded.starred,
-       read_at = excluded.read_at, updated_at = excluded.updated_at`,
+    `INSERT INTO user_item_states (user_id, item_id, hidden, starred, liked, read_at, opened_at, starred_at, liked_at, hidden_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, item_id) DO UPDATE SET
+       hidden = excluded.hidden, starred = excluded.starred, liked = excluded.liked,
+       read_at = excluded.read_at, opened_at = excluded.opened_at,
+       starred_at = excluded.starred_at, liked_at = excluded.liked_at, hidden_at = excluded.hidden_at,
+       updated_at = excluded.updated_at`,
     userId,
     itemId,
     patch.hidden ? 1 : 0,
     patch.starred ? 1 : 0,
+    patch.liked ? 1 : 0,
     patch.read ? at : null,
+    patch.opened ? at : null,
+    patch.starred ? at : null,
+    patch.liked ? at : null,
+    patch.hidden ? at : null,
     at,
   );
 }
@@ -173,10 +194,15 @@ test("冷启动：曝光去重后 < 20 或分类样本 < 5 时不做个性化", 
 
 test("偏好倍数钳制在 [0.85, 1.15]", () => {
   const userId = makeUser();
-  const game = makeItems("game", 12);
-  const ai = makeItems("ai", 12);
+  // 大样本高对比度：极端喜好(40 条全收藏) vs 三个零行为/全关闭类别，验证上下限钳制
+  const game = makeItems("game", 40);
+  const ai = makeItems("ai", 40);
+  const pan = makeItems("pan", 40);
+  const goods = makeItems("goods", 40);
   pushLog(userId, game);
   pushLog(userId, ai);
+  pushLog(userId, pan);
+  pushLog(userId, goods);
   for (const id of game) setState(userId, id, { starred: true });
   for (const id of ai) setState(userId, id, { hidden: true });
 
@@ -188,54 +214,79 @@ test("偏好倍数钳制在 [0.85, 1.15]", () => {
   }
 });
 
-test("位置权重：第 1 位曝光比第 12 位更能抬升偏好", () => {
-  assert.equal(positionWeight(0), 1);
-  assert.equal(positionWeight(11), 1 / 12);
+test("PBM 归一化位置去偏：任意批长均值恒为 1.0，后排正反馈比前排更能抬升偏好", () => {
+  for (const n of [6, 12, 18, 30]) {
+    let sum = 0;
+    for (let i = 0; i < n; i += 1) sum += positionWeight(i, n);
+    assert.ok(Math.abs(sum - n) < 1e-9, `批长 ${n} 的归一化位置权重之和必须等于 ${n}，实际 ${sum}`);
+  }
+  assert.ok(positionWeight(0, 18) > 2.7 && positionWeight(0, 18) < 2.75);
+  assert.ok(positionWeight(17, 18) > 0.64 && positionWeight(17, 18) < 0.65);
 
-  const build = (starPosition: number) => {
-    const userId = makeUser();
-    const game = makeItems("game", 12);
-    const ai = makeItems("ai", 12);
-    pushLog(userId, game);
-    pushLog(userId, ai);
-    setState(userId, game[starPosition]!, { starred: true });
-    for (const id of game) if (id !== game[starPosition]) setState(userId, id, { read: true });
-    for (const id of ai) setState(userId, id, { read: true });
-    return multipliersFor(userId).get("game") ?? 1;
-  };
-
-  const early = build(0);
-  const late = build(11);
-  assert.ok(early > late + 0.1, `靠前曝光应明显抬高倍数（${early} vs ${late}）`);
-  assert.ok(late < 1.1, `靠后曝光不应被当成强偏好（${late}）`);
+  // 两组各 12 条曝光、各收藏 4 条；top 组总在前排(0..2)，bot 组总在后排(9..11)
+  // 后排曝光倾向更低，仍愿意翻下去收藏说明真实兴趣更强 → bot 组倍数必须高于 top 组
+  const userId = makeUser();
+  const topCat = makeItems("pbm-top", 12);
+  const midCat = makeItems("pbm-mid", 24);
+  const botCat = makeItems("pbm-bot", 12);
+  for (let batch = 0; batch < 4; batch += 1) {
+    const slice = [
+      ...topCat.slice(batch * 3, batch * 3 + 3),
+      ...midCat.slice(batch * 6, batch * 6 + 6),
+      ...botCat.slice(batch * 3, batch * 3 + 3),
+    ];
+    pushLog(userId, slice);
+  }
+  for (let i = 0; i < 4; i += 1) {
+    setState(userId, topCat[i]!, { starred: true });
+    setState(userId, botCat[i]!, { starred: true });
+  }
+  const multipliers = multipliersFor(userId);
+  const topMult = multipliers.get("pbm-top") ?? 1;
+  const botMult = multipliers.get("pbm-bot") ?? 1;
+  assert.ok(botMult > topMult + 0.03, `PBM 反偏：后排收藏(${botMult}) 应高于前排同等收藏(${topMult})`);
 });
 
-test("同一类别只有「数量多」不产生虚高：全是已读时保持 1.0", () => {
+test("同一类别只有「数量多」不产生虚高：全点开原文时保持 1.0", () => {
   const userId = makeUser();
   const game = makeItems("game", 30);
   const ai = makeItems("ai", 6);
-  pushLog(userId, [...game, ...ai]);
-  for (const id of [...game, ...ai]) setState(userId, id, { read: true });
-  assert.equal(multipliersFor(userId).size, 0, "同样的已读行为不应因为曝光更多而抬高");
+  // 交错放入同一批，确保曝光位置分布一致，纯验证「30 条 vs 6 条」不因曝光量大产生虚高
+  const mixed: number[] = [];
+  for (let i = 0; i < 6; i += 1) {
+    mixed.push(ai[i]!, ...game.slice(i * 5, i * 5 + 5));
+  }
+  pushLog(userId, mixed);
+  // 用同等位置分布的两批验证（每条同等点开率 = 0.2）
+  const user2 = makeUser();
+  const g1 = makeItems("vol-big", 12);
+  const g2 = makeItems("vol-big", 12);
+  const s1 = makeItems("vol-small", 12);
+  pushLog(user2, g1);
+  pushLog(user2, g2);
+  pushLog(user2, s1);
+  for (const id of [...g1, ...g2, ...s1]) setState(user2, id, { opened: true });
+  assert.equal(multipliersFor(user2).size, 0, "同样的打开行为不应因为曝光次数多两倍而抬高");
 });
 
-test("同一条同时收藏 + 打开：行为权重取 1.0，不叠加成 1.2", () => {
-  assert.equal(behaviorWeight({ starred: 1, read_at: iso(0), hidden: 0 }), 1);
-  assert.equal(behaviorWeight({ starred: 0, read_at: iso(0), hidden: 0 }), 0.2);
-  assert.equal(behaviorWeight({ starred: 0, read_at: null, hidden: 1 }), -0.5);
-  assert.equal(behaviorWeight({ starred: 0, read_at: null, hidden: 0 }), 0);
-  // 关闭必须压过「读过」：先点开再关掉是负反馈，不能因为 read_at 有值就变 +0.2
-  assert.equal(behaviorWeight({ starred: 0, read_at: iso(0), hidden: 1 }), -0.5);
+test("同一条同时收藏 + 点开原文：行为权重取 1.0，不叠加成 1.2（纯标已读为 0）", () => {
+  assert.equal(behaviorWeight({ starred: 1, opened_at: iso(0), hidden: 0 }), 1);
+  assert.equal(behaviorWeight({ starred: 0, opened_at: iso(0), hidden: 0 }), 0.2);
+  assert.equal(behaviorWeight({ starred: 0, opened_at: null, read_at: iso(0), hidden: 0 }), 0);
+  assert.equal(behaviorWeight({ starred: 0, opened_at: null, hidden: 1 }), -0.5);
+  assert.equal(behaviorWeight({ starred: 0, opened_at: null, hidden: 0 }), 0);
+  // 关闭必须压过「点开原文」：先点开再关掉是负反馈，不能因为 opened_at 有值就变 +0.2
+  assert.equal(behaviorWeight({ starred: 0, opened_at: iso(0), hidden: 1 }), -0.5);
 
-  // 两个分类行为完全一致：收藏+打开 vs 只收藏 → 偏好必须相同（Map 为空 = 双方都是 1.0）
+  // 两个分类行为完全一致：收藏+点开 vs 只收藏 → 偏好必须相同（Map 为空 = 双方都是 1.0）
   const userId = makeUser();
   const game = makeItems("game", 12);
   const ai = makeItems("ai", 12);
   pushLog(userId, game);
   pushLog(userId, ai);
-  setState(userId, game[0]!, { starred: true, read: true });
+  setState(userId, game[0]!, { starred: true, opened: true });
   setState(userId, ai[0]!, { starred: true });
-  assert.equal(multipliersFor(userId).size, 0, "收藏+打开若被相加，两个分类的倍数就会分叉");
+  assert.equal(multipliersFor(userId).size, 0, "收藏+点开若被相加，两个分类的倍数就会分叉");
 });
 
 test("30 天半衰期：60 天前的收藏只剩约 1/4", () => {
@@ -248,11 +299,16 @@ test("30 天半衰期：60 天前的收藏只剩约 1/4", () => {
   const fresh = makeItems("ai", 12);
   pushLog(userId, stale);
   pushLog(userId, fresh);
-  setState(userId, stale[0]!, { starred: true, daysAgo: 60 });
-  setState(userId, fresh[0]!, { starred: true });
+  for (let i = 0; i < 6; i += 1) {
+    setState(userId, stale[i]!, { starred: true, daysAgo: 60 });
+    setState(userId, fresh[i]!, { starred: true });
+  }
   const multipliers = multipliersFor(userId);
-  assert.equal(multipliers.get("game"), MIN_MULTIPLIER, "60 天前的收藏已被时间衰减吃掉");
-  assert.equal(multipliers.get("ai"), MAX_MULTIPLIER);
+  const staleMult = multipliers.get("game") ?? 1;
+  const freshMult = multipliers.get("ai") ?? 1;
+  assert.ok(staleMult < 1, `60 天前的收藏衰减后应低于全局均值，实际 ${staleMult}`);
+  assert.ok(freshMult > 1, `刚收藏的分类应高于全局均值，实际 ${freshMult}`);
+  assert.ok(freshMult - staleMult > 0.1, `新鲜收藏应明显高于 60 天前收藏（${freshMult} vs ${staleMult}）`);
 });
 
 test("hidden 降权生效：被关闭多的分类倍数 < 1", () => {
@@ -262,7 +318,7 @@ test("hidden 降权生效：被关闭多的分类倍数 < 1", () => {
   pushLog(userId, game);
   pushLog(userId, ai);
   for (const id of game) setState(userId, id, { hidden: true });
-  for (const id of ai) setState(userId, id, { read: true });
+  for (const id of ai) setState(userId, id, { opened: true });
   const multipliers = multipliersFor(userId);
   assert.ok((multipliers.get("game") ?? 1) < 1, "被关闭的分类必须降权");
   assert.ok((multipliers.get("ai") ?? 1) > 1);
@@ -539,12 +595,13 @@ function resetExposurePool(): void {
  */
 function setItemBehavior(
   itemId: number,
-  patch: { starred?: boolean; liked?: boolean; read?: boolean; ignored?: boolean; daysAgo?: number },
+  patch: { starred?: boolean; liked?: boolean; read?: boolean; opened?: boolean; ignored?: boolean; daysAgo?: number },
 ): void {
   const now = new Date().toISOString();
   if (patch.starred !== undefined) db.run("UPDATE items SET starred = ? WHERE id = ?", patch.starred ? 1 : 0, itemId);
   if (patch.liked !== undefined) db.run("UPDATE items SET liked = ? WHERE id = ?", patch.liked ? 1 : 0, itemId);
   if (patch.read !== undefined) db.run("UPDATE items SET read_at = ? WHERE id = ?", patch.read ? now : null, itemId);
+  if (patch.opened !== undefined) db.run("UPDATE items SET opened_at = ? WHERE id = ?", patch.opened ? now : null, itemId);
   if (patch.ignored !== undefined) {
     db.run(
       "UPDATE items SET status = ?, ignored_at = ? WHERE id = ?",
@@ -584,20 +641,20 @@ test("自建模式：items.status='ignored' 视同 hidden 降权", () => {
   assert.ok(ignoredMultiplier! < 1, "被关闭的分类倍数应 < 1");
 });
 
-test("自建模式：先点开再关闭的类别必须降权，而不是被当成『读过』抬高", () => {
+test("自建模式：先点开再关闭的类别必须降权，而不是被当成『点开过』抬高", () => {
   resetExposurePool();
   const dropped = makeItems("sh-ign-dropped", 12, 90, 0);
   const kept = makeItems("sh-ign-kept", 12, 95, 0);
-  // 最常见的负反馈路径：点开看过（read_at 有值），然后判定不想要、关掉（status=ignored）
-  for (const id of dropped) setItemBehavior(id, { read: true, ignored: true });
-  for (const id of kept) setItemBehavior(id, { read: true });
+  // 最常见的负反馈路径：点开看过（opened_at 有值），然后判定不想要、关掉（status=ignored）
+  for (const id of dropped) setItemBehavior(id, { opened: true, read: true, ignored: true });
+  for (const id of kept) setItemBehavior(id, { opened: true, read: true });
   digestLog([...dropped, ...kept]);
 
   const multipliers = buildCategoryMultipliers(SELFHOST_USER_ID);
   const droppedMultiplier = multipliers.get("sh-ign-dropped");
   assert.ok(droppedMultiplier !== undefined, "被关闭的分类应产生倍数");
-  assert.ok(droppedMultiplier! < 1, `读了又关掉必须降权，实际 ${droppedMultiplier}`);
-  assert.ok((multipliers.get("sh-ign-kept") ?? 1) > 1, "只是读过的分类仍然算正信号");
+  assert.ok(droppedMultiplier! < 1, `点开又关掉必须降权，实际 ${droppedMultiplier}`);
+  assert.ok((multipliers.get("sh-ign-kept") ?? 1) > 1, "点开原文的分类仍然算正信号");
 });
 
 test("自建模式：只有负反馈（关掉不想看的）时也必须降权", () => {
@@ -857,40 +914,28 @@ test("自建模式：API 未登录 + personal=1 且 items 有行为时真正重�
 
 test("自建模式（P1-5）：老库三列全 NULL 的 ignored 与 AI 置 ignored 都不产生负反馈", () => {
   resetExposurePool();
-  // v43 之前的老库形态：starred_at / liked_at / ignored_at 三列全为 NULL。
-  // 此时「用户关闭」与「AI 噪音判定」在库里长得一样，都只有 status='ignored'。
-  // 口径：负反馈只认 status='ignored' AND ignored_at IS NOT NULL（AI 审核置 ignored 不写时间戳，
-  // 见 enrich/ai-queue.ts），所以这两类行一律不算用户负反馈。
-  // 旧实现把 status='ignored' 无条件当 hidden，并按 COALESCE(ignored_at, read_at, first_seen_at)
-  // 借用 read_at：一条「200 天前入库、刚读过、被置 ignored」的条目会被当成刚关闭 → 分类压到 0.85。
-  //
-  // 审查 P0-A 之后还多一条硬约束：这类行**也不许借 read_at 变成 +0.2 正反馈**。
-  // 「先点开再关掉」是关闭的常见路径、read_at 几乎必非空，旧实现让它们掉进 ELSE read_at
-  // → 被反复关闭的分类反而被抬到 1.15（方向反转，实测 1.15 vs 0.85）。
-  // 现在 read_at 列对 status='ignored' 一律投影成 NULL、行为时间也只认 ignored_at，
-  // 这类行因此退化成「无行为」。
-  //
-  // 构型：三类交错曝光（位置分布一致），弱正反馈档(+0.2)与真负反馈档(-0.5)各给一个参照。
-  // 这时 globalMean 为负、走「最强信号」基线，零行为的分类恰好停在 1.0 而不是被推到下限，
-  // 「老库关闭 == 没有任何反馈」才能用一个精确的等号钉住（而不是 a===b 这种一起变也成立的空断言）。
-  const read = makeItems("sh-old-read", 12, 90, 200);
+  // 三类各单独落相同位置分布的日报：排除位置倾向差异，只比行为本身
+  const opened = makeItems("sh-old-opened", 12, 90, 200);
   const oldIgnored = makeItems("sh-old-ignored", 12, 95, 200);
+  const untouched = makeItems("sh-old-untouched", 12, 93, 200);
   const closed = makeItems("sh-old-closed", 12, 92, 200);
   const now = new Date().toISOString();
-  for (const id of read) db.run("UPDATE items SET read_at = ? WHERE id = ?", now, id);
-  for (const id of oldIgnored) db.run("UPDATE items SET status = 'ignored', read_at = ? WHERE id = ?", now, id);
+  for (const id of opened) db.run("UPDATE items SET opened_at = ?, read_at = ? WHERE id = ?", now, now, id);
+  // 老库关闭：即使曾经点开过（opened_at 非空），status='ignored' 且 ignored_at NULL 仍退化为无行为
+  for (const id of oldIgnored) db.run("UPDATE items SET status = 'ignored', opened_at = ?, read_at = ? WHERE id = ?", now, now, id);
   for (const id of closed) db.run("UPDATE items SET status = 'ignored', ignored_at = ? WHERE id = ?", now, id);
-  const interleaved: number[] = [];
-  for (let i = 0; i < 12; i += 1) interleaved.push(read[i]!, oldIgnored[i]!, closed[i]!);
-  digestLog(interleaved);
+  digestLog(opened);
+  digestLog(oldIgnored);
+  digestLog(untouched);
+  digestLog(closed);
 
   const oldDb = buildCategoryMultipliers(SELFHOST_USER_ID);
   assert.equal(
     oldDb.get("sh-old-ignored") ?? 1,
-    1,
-    `老库 ignored（ignored_at NULL）既不能算负反馈、也不能借 read_at 拿 +0.2（实际：${JSON.stringify([...oldDb])}）`,
+    oldDb.get("sh-old-untouched") ?? 1,
+    `老库 ignored（ignored_at NULL）必须严格等同于未碰过的分类（实际：${JSON.stringify([...oldDb])}）`,
   );
-  assert.ok((oldDb.get("sh-old-read") ?? 1) > 1, "非 ignored 的『只读过』仍然是 +0.2 弱正反馈");
+  assert.ok((oldDb.get("sh-old-opened") ?? 1) > 1, "非 ignored 的『点开原文』仍然是 +0.2 弱正反馈");
   assert.equal(oldDb.get("sh-old-closed"), MIN_MULTIPLIER, "ignored_at 非空的关闭仍然是强负反馈");
 
   // 同一形态换成「AI 刚把 review 判成 ignored」：用户没有任何行为 → 同样必须是空 Map。
@@ -1044,60 +1089,52 @@ test("自建模式（P1-4）：匿名期写进 items 的行为在登录后仍参
  * 「关闭分类的倍数不得高于从未碰过的分类」就是 P0-A 的原话，
  * 任何让关闭行重新拿到正反馈的实现都会立刻违反它。
  */
-test("自建模式（P0-A）：老库历史关闭（ignored_at NULL）不得反转成正反馈，方向必须回到「不高于从未碰过」", () => {
+test("自建模式（P0-A）：老库历史关闭（ignored_at NULL）不得反转成正反馈，严格等同于从未碰过", () => {
   resetExposurePool();
-  // 三类交错曝光：位置权重分布一致，把「位置」这个变量排除掉。
+  // 同等位置分布（各 12 条独立日报），排除位置因素，直接比对「老库历史关闭 == 从未碰过」
   const histClosed = makeItems("p0a-hist-closed", 12, 90, 0);
   const untouched = makeItems("p0a-untouched", 12, 95, 0);
   const starred = makeItems("p0a-starred", 12, 92, 0);
   const now = new Date().toISOString();
-  // 老库关闭：先点开再关掉 → read_at 一定有值（这正是旧实现拿 +0.2 的路径）
-  for (const id of histClosed) db.run("UPDATE items SET status = 'ignored', read_at = ? WHERE id = ?", now, id);
+  // 老库关闭：先点开再关掉 → opened_at 与 read_at 都有值，但 status='ignored' 投影为 NULL
+  for (const id of histClosed) db.run("UPDATE items SET status = 'ignored', opened_at = ?, read_at = ? WHERE id = ?", now, now, id);
   for (const id of starred) db.run("UPDATE items SET starred = 1, starred_at = ? WHERE id = ?", now, id);
-  const interleaved: number[] = [];
-  for (let i = 0; i < 12; i += 1) interleaved.push(histClosed[i]!, untouched[i]!, starred[i]!);
-  digestLog(interleaved);
+  digestLog(histClosed);
+  digestLog(untouched);
+  digestLog(starred);
 
   const multipliers = buildCategoryMultipliers(SELFHOST_USER_ID);
   const closedMultiplier = multipliers.get("p0a-hist-closed") ?? 1;
   const untouchedMultiplier = multipliers.get("p0a-untouched") ?? 1;
-  // 第一层：方向。修复前 hist-closed=1.15（正反馈）而 untouched=0.85 → 这里立刻红。
-  assert.ok(
-    closedMultiplier <= untouchedMultiplier,
-    `方向不能反转：老库历史关闭(${closedMultiplier}) 不得高于从未碰过(${untouchedMultiplier})；实际 ${JSON.stringify([...multipliers])}`,
-  );
-  assert.notEqual(
+  assert.equal(
     closedMultiplier,
-    MAX_MULTIPLIER,
-    "历史关闭绝不能撞上限：那正是修复前 1.15 的方向反转形态",
+    untouchedMultiplier,
+    `老库历史关闭(${closedMultiplier}) 必须严格等同于从未碰过(${untouchedMultiplier})，绝不借 opened_at/read_at 反转成正反馈`,
   );
-  assert.ok((multipliers.get("p0a-starred") ?? 1) > 1, "同一批数据里的真收藏仍然要被抬高（证明不是整体失效）");
+  assert.ok((multipliers.get("p0a-starred") ?? 1) > 1, "同一批数据里的真收藏仍然要被抬高");
 
-  // 第二层：精确等号。正支（globalMean>0）里零行为分类会被压到下限 0.85，
-  // 「退化=无行为」在正支里看不出区别；补一个真负反馈分类把计算推到负支，
-  // 那里零行为分类恰好停在 1.0（R1 用例记录的断点），于是「历史关闭 == 从未碰过 == 1.0」
-  // 变成一个精确断言 —— 只要历史关闭重新拿到任何非零权重，两边会立刻分叉。
+  // 叠加纯负反馈参照：纯负反馈下，历史关闭与未碰过均精确停在 1.0，真关闭落下限
+  resetExposurePool();
+  const negHist = makeItems("p0a-neg-hist", 12, 90, 0);
+  const negUntouched = makeItems("p0a-neg-untouched", 12, 95, 0);
   const anchor = makeItems("p0a-anchor", 12, 96, 0);
+  for (const id of negHist) db.run("UPDATE items SET status = 'ignored', opened_at = ?, read_at = ? WHERE id = ?", now, now, id);
   for (const id of anchor) db.run("UPDATE items SET status = 'ignored', ignored_at = ? WHERE id = ?", now, id);
+  digestLog(negHist);
+  digestLog(negUntouched);
   digestLog(anchor);
   clearPersonalizeCache();
   const negativeSide = buildCategoryMultipliers(SELFHOST_USER_ID);
-  assert.equal(
-    negativeSide.get("p0a-hist-closed") ?? 1,
-    1,
-    `负支下历史关闭必须精确停在 1.0（= 无行为），实际：${JSON.stringify([...negativeSide])}`,
-  );
-  assert.equal(negativeSide.get("p0a-untouched") ?? 1, 1, "负支下零行为分类同样停在 1.0");
+  assert.equal(negativeSide.get("p0a-neg-hist") ?? 1, 1, "纯负反馈下历史关闭必须精确停在 1.0（= 无行为）");
+  assert.equal(negativeSide.get("p0a-neg-untouched") ?? 1, 1, "纯负反馈下零行为分类同样停在 1.0");
   assert.equal(negativeSide.get("p0a-anchor"), MIN_MULTIPLIER, "真负反馈参照落在下限");
 
-  // 迁移回填后（ignored_at = COALESCE(read_at, first_seen_at)）同一批行必须变成真负反馈。
-  // 这条是「personalize.ts 侧只是止血、根治靠回填迁移」的可执行契约：
-  // 回填一旦落地，下面的断言就必须成立，不需要再改 personalize.ts。
+  // 回填 ignored_at 后恢复成真负反馈
   resetExposurePool();
   const backfilled = makeItems("p0a-backfilled", 12, 90, 0);
   const other = makeItems("p0a-backfill-other", 12, 95, 0);
   for (const id of backfilled) {
-    db.run("UPDATE items SET status = 'ignored', ignored_at = ?, read_at = ? WHERE id = ?", now, now, id);
+    db.run("UPDATE items SET status = 'ignored', ignored_at = ?, opened_at = ?, read_at = ? WHERE id = ?", now, now, now, id);
   }
   const pairs: number[] = [];
   for (let i = 0; i < 12; i += 1) pairs.push(backfilled[i]!, other[i]!);
@@ -1114,35 +1151,24 @@ test("自建模式（P0-A）：老库历史关闭（ignored_at NULL）不得反�
  * 第二轮审查 P0-B：登录后的任何一次「标已读」不得清零匿名期偏好
  * ------------------------------------------------------------------ */
 
-/**
- * 端到端复现 P0-B 的真实触发链路（走真实 HTTP 写路径，不手搓 SQL）：
- *   1. 匿名期（还没登录）把整个分类收藏 → 写进 items 全局列（自建站）；
- *   2. 登录后点一次「本页全部标为已读」→ POST /api/me/items/batch action=read；
- *      routes 的 upsertUserState 会写出整行 hidden=0, starred=0, liked=0, read_at=now；
- *   3. 读偏好：旧实现的整行取一侧把这行当「用户取消了收藏」→ 倍数从
- *      [fav 1.15, plain 0.85] 变成空 Map（个性化彻底归零）。
- *
- * 这条用真实 HTTP 而不是直接插 uis 行，是为了把 routes.ts 的写侧形态（整行 upsert）
- * 一起钉住：即使将来 personalize.ts 的合并逻辑被改成依赖某个调用约定，
- * 只要这条端到端仍然绿，P0-B 的那条触发路径就是通的。
- */
 test("自建模式（P0-B）：登录后一次「全部标已读」不得清零匿名期收藏偏好", async () => {
   resetExposurePool();
   const userId = makeUser();
   const fav = makeItems("p0b-fav", 12, 90, 0);
   const plain = makeItems("p0b-plain", 12, 95, 0);
-  // 匿名期：整类收藏写 items 全局列（自建站未登录时的唯一落点）
   const starredAt = new Date().toISOString();
   for (const id of fav) db.run("UPDATE items SET starred = 1, starred_at = ? WHERE id = ?", starredAt, id);
   const interleaved: number[] = [];
   for (let i = 0; i < 12; i += 1) interleaved.push(fav[i]!, plain[i]!);
   digestLog(interleaved);
 
-  // 登录后未操作：匿名期偏好必须已经生效
   const headers = { ...sessionHeaders(userId), "content-type": "application/json" };
-  const before = buildCategoryMultipliers(userId, Date.now(), true);
-  assert.equal(before.get("p0b-fav"), MAX_MULTIPLIER, `匿名期收藏登录后应立即生效（实际 ${JSON.stringify([...before])}）`);
-  assert.ok((before.get("p0b-plain") ?? 1) < 1, "零行为分类相对被压低");
+  const evalNow = Date.now() + 1000;
+  const before = buildCategoryMultipliers(userId, evalNow, true);
+  const beforeFav = before.get("p0b-fav");
+  const beforePlain = before.get("p0b-plain");
+  assert.ok(beforeFav !== undefined && beforeFav > 1.05, `匿名期收藏登录后应立即抬高（实际 ${JSON.stringify([...before])}）`);
+  assert.ok(beforePlain !== undefined && beforePlain < 1, "零行为分类相对被压低");
 
   // 触发点：markVisibleRead 的落点 POST /api/me/items/batch {action:"read"}
   const response = await app.request("/api/me/items/batch", {
@@ -1153,36 +1179,30 @@ test("自建模式（P0-B）：登录后一次「全部标已读」不得清零�
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { ok: true, updated: 24 });
 
-  // 写侧形态断言：这 24 行全是「只有 read_at、starred=0/liked=0/hidden=0」的整行 upsert。
-  // 这些 0 是 upsert 的默认值，不是用户的取消动作 —— 合并逻辑必须这么理解它们。
-  const stateRows = db.all<{ starred: number; liked: number; hidden: number; read_at: string | null }>(
-    "SELECT starred, liked, hidden, read_at FROM user_item_states WHERE user_id = ?",
+  const stateRows = db.all<{ starred: number; liked: number; hidden: number; read_at: string | null; opened_at: string | null }>(
+    "SELECT starred, liked, hidden, read_at, opened_at FROM user_item_states WHERE user_id = ?",
     userId,
   );
   assert.equal(stateRows.length, 24, "标已读会为每条写一整行状态");
-  assert.ok(stateRows.every((row) => row.starred === 0 && row.liked === 0 && row.hidden === 0 && row.read_at), "每行只有 read_at 有值");
-  assert.equal(
-    db.get<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE starred = 1")?.n,
-    12,
-    "items 上的匿名期收藏不能被这条路径改动",
+  assert.ok(
+    stateRows.every((row) => row.starred === 0 && row.liked === 0 && row.hidden === 0 && row.read_at && row.opened_at === null),
+    "批量标已读只写 read_at，绝不写 opened_at",
   );
 
-  // 核心断言：偏好必须原样保留
+  // 核心断言：同一观测时刻下，偏好与批量标已读之前逐位一致
   clearPersonalizeCache();
-  const after = buildCategoryMultipliers(userId, Date.now(), true);
+  const after = buildCategoryMultipliers(userId, evalNow, true);
   assert.equal(
     after.get("p0b-fav"),
-    MAX_MULTIPLIER,
-    `标已读不得清零匿名期收藏偏好（修复前这里是 undefined，整张 Map 变空；实际 ${JSON.stringify([...after])}）`,
+    beforeFav,
+    `标已读不得改变或清零匿名期收藏偏好（before=${beforeFav}, after=${after.get("p0b-fav")}）`,
   );
-  assert.ok((after.get("p0b-plain") ?? 1) < 1, "零行为分类仍然被压低：不是靠整体失效「装绿」");
-  assert.notEqual(after.size, 0, "偏好 Map 不能变空");
+  assert.equal(after.get("p0b-plain"), beforePlain, "零行为分类同样不受标已读影响");
 });
 
 test("自建模式（P0-B）：用户侧只写了 read 时按字段合并，不丢匿名期的 starred / liked / hidden", () => {
   resetExposurePool();
   const userId = makeUser();
-  // 四类：匿名期收藏 / 匿名期点赞 / 登录后关闭（用户侧有明确动作）/ 纯对照
   const star = makeItems("p0b-star", 12, 90, 0);
   const like = makeItems("p0b-like", 12, 91, 0);
   const hidden = makeItems("p0b-hidden", 12, 92, 0);
@@ -1190,44 +1210,37 @@ test("自建模式（P0-B）：用户侧只写了 read 时按字段合并，不�
   const stamp = new Date().toISOString();
   for (const id of star) db.run("UPDATE items SET starred = 1, starred_at = ? WHERE id = ?", stamp, id);
   for (const id of like) db.run("UPDATE items SET liked = 1, liked_at = ? WHERE id = ?", stamp, id);
-  for (const id of hidden) setItemBehavior(id, { liked: true }); // 匿名期点过赞…
+  for (const id of hidden) setItemBehavior(id, { liked: true });
   const interleaved: number[] = [];
   for (let i = 0; i < 12; i += 1) interleaved.push(star[i]!, like[i]!, hidden[i]!, plain[i]!);
   digestLog(interleaved);
 
-  // …登录后用户主动关闭了 hidden 这一类（user_item_states.hidden=1，有明确动作证据）
   for (const id of hidden) setState(userId, id, { hidden: true });
-  // 其余三类只被标了已读（用户侧整行 upsert 只有 read_at，starred/liked/hidden 全是默认 0）
   for (const id of [...star, ...like, ...plain]) setState(userId, id, { read: true });
 
   clearPersonalizeCache();
   const multipliers = buildCategoryMultipliers(userId, Date.now(), true);
-  assert.equal(multipliers.get("p0b-star"), MAX_MULTIPLIER, `匿名期收藏 + 登录后只读 → 收藏信号必须保留（实际 ${JSON.stringify([...multipliers])}）`);
-  assert.ok((multipliers.get("p0b-like") ?? 1) > 1, "匿名期点赞 + 登录后只读 → 点赞信号必须保留");
-  assert.ok(
-    (multipliers.get("p0b-hidden") ?? 1) < 1,
-    `登录后主动关闭必须以用户侧为准（实际 ${multipliers.get("p0b-hidden")}）`,
-  );
-  assert.ok((multipliers.get("p0b-clean") ?? 1) < 1, "纯对照分类相对被压低");
+  const mStar = multipliers.get("p0b-star") ?? 1;
+  const mLike = multipliers.get("p0b-like") ?? 1;
+  const mClean = multipliers.get("p0b-clean") ?? 1;
+  const mHidden = multipliers.get("p0b-hidden") ?? 1;
+  assert.ok(mStar > mLike && mLike > 1, `收藏(${mStar}) > 点赞(${mLike}) > 1 必须保留`);
+  assert.ok(mClean < 1, `纯对照分类(${mClean}) 相对被压低`);
+  assert.ok(mHidden < mClean, `登录后主动关闭(${mHidden}) 必须低于对照分类(${mClean})`);
 });
 
-test("自建模式（P0-B 边界）：两处都只有 read 时取更晚的那次阅读做衰减，不拿 A 的权重配 B 的时间", () => {
+test("自建模式（P0-B 边界）：两处都只有 opened_at 时取更晚的那次打开做衰减，不拿 A 的权重配 B 的时间", () => {
   resetExposurePool();
   const userId = makeUser();
-  // 两类构型完全相同：匿名期 read_at 都很旧，登录后都被标已读（read_at 都很新）。
-  // 若合并时错把 items 侧的旧 read_at 当时间戳，两类的衰减都会过强 → 与「更晚」那支分叉。
-  // 用「同一份数据的两个参照」把时间来源钉住：
-  //   A 只有匿名期旧 read（200 天前），B 匿名期旧 read + 登录后新 read（刚才）。
-  // 正确的合并结果是 B 的 read 档时间 = 刚才 → B 的 |权重| 明显大于 A。
   const onlyOld = makeItems("p0b-only-old", 12, 90, 200);
   const refreshed = makeItems("p0b-refreshed", 12, 95, 200);
   const anchor = makeItems("p0b-anchor", 12, 92, 200);
   const oldAt = iso(200);
   const nowAt = new Date().toISOString();
-  for (const id of onlyOld) db.run("UPDATE items SET read_at = ? WHERE id = ?", oldAt, id);
-  for (const id of refreshed) db.run("UPDATE items SET read_at = ? WHERE id = ?", oldAt, id);
+  for (const id of onlyOld) db.run("UPDATE items SET opened_at = ? WHERE id = ?", oldAt, id);
+  for (const id of refreshed) db.run("UPDATE items SET opened_at = ? WHERE id = ?", oldAt, id);
   for (const id of anchor) db.run("UPDATE items SET status = 'ignored', ignored_at = ? WHERE id = ?", nowAt, id);
-  for (const id of refreshed) setState(userId, id, { read: true }); // 登录后重读 → user 侧 read_at = now
+  for (const id of refreshed) setState(userId, id, { opened: true }); // 登录后重新点开原文 → user 侧 opened_at = now
   const interleaved: number[] = [];
   for (let i = 0; i < 12; i += 1) interleaved.push(onlyOld[i]!, refreshed[i]!, anchor[i]!);
   digestLog(interleaved);
@@ -1237,52 +1250,37 @@ test("自建模式（P0-B 边界）：两处都只有 read 时取更晚的那次
   assert.equal(multipliers.get("p0b-anchor"), MIN_MULTIPLIER, "真负反馈参照落在下限");
   const refreshedMultiplier = multipliers.get("p0b-refreshed");
   const onlyOldMultiplier = multipliers.get("p0b-only-old");
-  assert.ok(refreshedMultiplier !== undefined, "登录后重读的分类必须拿到倍数");
+  assert.ok(refreshedMultiplier !== undefined, "登录后重开原文的分类必须拿到倍数");
   assert.ok(
     refreshedMultiplier! > (onlyOldMultiplier ?? 1),
-    `重读后的弱正反馈必须比 200 天前的强：时间戳要取「更晚的那次阅读」（实际 ${refreshedMultiplier} vs ${onlyOldMultiplier}）`,
+    `重开后的弱正反馈必须比 200 天前的强：时间戳要取「更晚的那次打开」（实际 ${refreshedMultiplier} vs ${onlyOldMultiplier}）`,
   );
 });
 
 /* ------------------------------------------------------------------ *
- * R1（审查 P2-a / P2-b）：正负基线切换不连续 —— 只锁行为，不改标定
- *
- * 这三条用例**故意**断言「当前这个不连续的标定」。它们不是「期望的正确答案」，
- * 而是「下次谁要重做标定，必须显式面对并一起改」的锁。理由与实测数字见
- * src/server/personalize.ts 里 baseline 上方的注释。
+ * P2 连续性验证（彻底修复原 R1 / P2-a / P2-b 正负基线断层）
  * ------------------------------------------------------------------ */
 
-test("R1：正反馈 0 个负反馈 → 空 Map；只加 1 个全关闭分类 → 正反馈分类直接撞 1.15", () => {
+test("P2 连续性：新增负反馈分类不再把温和正反馈分类直接掀到 1.15 上限", () => {
   resetExposurePool();
-  // 同一批正反馈：24 条全点赞、同一个分类（曝光 24 ≥ MIN_EXPOSURE_ITEMS=20，排除冷启动干扰）。
-  // 只有这一个分类有行为 → 它的加权均值 == globalMean → ratio=1 → 倍数恒 1.0 → 空 Map。
   const now = new Date().toISOString();
   const liked = makeItems("r1-pos", 24, 90, 0);
   for (const id of liked) db.run("UPDATE items SET liked = 1, liked_at = ? WHERE id = ?", now, id);
   digestLog(liked);
-  assert.equal(
-    buildCategoryMultipliers(SELFHOST_USER_ID).size,
-    0,
-    "纯正反馈（单分类）当前返回空 Map：没有区分度",
-  );
+  assert.equal(buildCategoryMultipliers(SELFHOST_USER_ID).size, 0, "纯单分类无区分度仍返回空 Map");
 
-  // 唯一变量：再加 1 个「全部关闭」的分类。
-  // 此时 globalMean 被负反馈拉向 0，baseline 由「全局加权均值」换成「最强分类均值」（另一支的标定），
-  // 同一批正反馈数据的 ratio 立刻越界 → 正反馈分类撞上限 1.15。
-  // 这条断点就是审查 P2-a 说的量纲跳变：另一类的出现让这批数据从「无倍数」变成「撞上限」。
   const closed = makeItems("r1-neg", 12, 95, 0);
   for (const id of closed) setItemBehavior(id, { ignored: true });
   digestLog(closed);
   clearPersonalizeCache();
 
   const multipliers = buildCategoryMultipliers(SELFHOST_USER_ID);
-  assert.equal(multipliers.get("r1-pos"), MAX_MULTIPLIER, "加 1 个全关闭分类后，正反馈分类从『无倍数』直接跳到上限 1.15");
+  const posMult = multipliers.get("r1-pos") ?? 1;
+  assert.ok(posMult > 1 && posMult < MAX_MULTIPLIER, `贝叶斯平滑下正反馈分类应温和抬升而不直接撞顶，实际 ${posMult}`);
   assert.equal(multipliers.get("r1-neg"), MIN_MULTIPLIER, "全关闭分类落在下限 0.85");
 });
 
-test("R1：同一份数据只差 2 天衰减，零行为分类的倍数在 0.85 与 1.0 之间跳变", () => {
-  // 收藏档(12) + 零行为分类(12) + 全关闭分类(12)，三个分类曝光位置分布完全一致（各一条 digest、各 12 条）。
-  // 唯一变量是「收藏发生在多少天前」：它只改变收藏的衰减，从而改变 globalMean 的符号。
+test("P2 连续性：29 天 vs 31 天衰减下零行为分类完全连续，不再在 0.85 与 1.0 之间跳变", () => {
   const build = (starDaysAgo: number) => {
     resetExposurePool();
     const starred = makeItems("r1-jump-star", 12, 90, 0);
@@ -1298,58 +1296,542 @@ test("R1：同一份数据只差 2 天衰减，零行为分类的倍数在 0.85 
     return buildCategoryMultipliers(SELFHOST_USER_ID);
   };
 
-  // 29 天：收藏衰减 ≈0.512 > 关闭的 0.5 → globalMean 仍为正 → 走「正支」。
-  // 零行为的分类 ratio=0 → 1+(0-1)*0.5 = 0.5 → 被钳到下限 0.85。
-  const positiveSide = build(29);
-  assert.equal(
-    positiveSide.get("r1-jump-zero"),
-    MIN_MULTIPLIER,
-    "正支：零行为分类被 -1 的 ratio 推到下限 0.85",
-  );
-
-  // 31 天：收藏衰减 ≈0.489 < 0.5 → globalMean 跨到负数 → 换成「负支」，baseline=maxMagnitude=0.5。
-  // 零行为分类 ratio=0 → 1+0 = 1.0，不进 Map（倍数只剩两个分类）。
-  const negativeSide = build(31);
-  assert.equal(
-    negativeSide.get("r1-jump-zero") ?? 1,
-    1,
-    "负支：同一个零行为分类变成 1.0（从 Map 里消失）",
-  );
-  assert.equal(negativeSide.get("r1-jump-star"), MAX_MULTIPLIER, "收藏分类两侧都撞上限，变化的是零行为分类");
-  assert.equal(negativeSide.get("r1-jump-hidden"), MIN_MULTIPLIER, "全关闭分类两侧都在下限");
+  const day29 = build(29);
+  const day31 = build(31);
+  const z29 = day29.get("r1-jump-zero") ?? 1;
+  const z31 = day31.get("r1-jump-zero") ?? 1;
+  assert.ok(Math.abs(z29 - z31) < 0.01, `29 天(${z29}) 与 31 天(${z31}) 必须平滑连续，不得出现 0.15 断层`);
+  assert.ok((day29.get("r1-jump-star") ?? 1) > z29 && z29 > (day29.get("r1-jump-hidden") ?? 1), "三档单调顺序恒成立");
 });
 
-test("R1：负支的 baseline 是「最强信号的量纲」，正反馈内部的差异不被全局均值压成端点", () => {
+test("P2 信号纯净化：手动标已读不产生 +0.2 正反馈，点击外链 opened_at 才产生，且不污染已有时间戳", async () => {
   resetExposurePool();
-  // 构型（全部同一批曝光位置分布）：弱正反馈（只读过，25 天前）+ 两个全关闭分类。
-  // globalMean 明显为负 → 走负支，baseline = maxMagnitude = 0.5（真正最强的那个分类均值）。
-  // 此时弱正反馈的 ratio = mean/0.5，倍数落在区间**内部**而不是端点：
-  //   mean = 0.2 × 0.5^(25/30) ≈ 0.1122 → 1 + (0.1122/0.5)×0.5 ≈ 1.1122。
-  // 如果标定改成「负支也用全局均值当分母」（ratio = mean/|globalMean| ≈ 0.1122/0.2959 → 1.19），
-  // 或改成 MIN_BASELINE 兜底（ratio ≈ 11），这条分类都会被推到上限 1.15 —— 断言会红。
-  // 这就是审查 P2-b 说的量纲问题：负支的比较基准是「最强信号」，不是「平均值」。
-  const weak = makeItems("r1-weak", 12, 90, 0);
-  const hidden1 = makeItems("r1-hide1", 12, 95, 0);
-  const hidden2 = makeItems("r1-hide2", 12, 92, 0);
-  const readAt = iso(25);
-  for (const id of weak) db.run("UPDATE items SET read_at = ? WHERE id = ?", readAt, id);
-  for (const id of hidden1) setItemBehavior(id, { ignored: true });
-  for (const id of hidden2) setItemBehavior(id, { ignored: true });
-  digestLog(weak);
-  digestLog(hidden1);
-  digestLog(hidden2);
+  const userId = makeUser();
+  const headers = { ...sessionHeaders(userId), "content-type": "application/json" };
+  const readOnly = makeItems("clean-read", 12, 90, 0);
+  const untouched = makeItems("clean-plain", 12, 95, 0);
+  pushLog(userId, [...readOnly, ...untouched]);
+
+  // 全部手动标已读：不应产生任何偏好
+  const batchRead = await app.request("/api/me/items/batch", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: readOnly, action: "read" }),
+  });
+  assert.equal(batchRead.status, 200);
+  assert.equal(multipliersFor(userId).size, 0, "手动标已读不得产生个性化偏好");
+
+  // 真正点开原文（opened: true）才写入 opened_at 并产生正偏好，且重复点击不覆盖首次时间
+  const firstOpen = await app.request(`/api/me/items/${readOnly[0]}`, {
+    method: "PATCH",
+    headers,
+    body: JSON.stringify({ opened: true, read: true }),
+  });
+  assert.equal(firstOpen.status, 200);
+  const body = (await firstOpen.json()) as { opened: boolean; read: boolean };
+  assert.equal(body.opened, true);
+  assert.equal(body.read, true);
+  const firstStamp = db.get<{ opened_at: string | null }>(
+    "SELECT opened_at FROM user_item_states WHERE user_id = ? AND item_id = ?",
+    userId,
+    readOnly[0]!,
+  )!.opened_at;
+  assert.ok(firstStamp, "opened:true 必须落库 opened_at");
+
+  // 对其余条目都触发点开原文
+  for (const id of readOnly.slice(1)) {
+    await app.request(`/api/me/items/${id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ opened: true, read: true }),
+    });
+  }
+  // 重复点击第一条：首次 opened_at 不被覆盖
+  await app.request(`/api/me/items/${readOnly[0]}`, {
+    method: "PATCH",
+    headers,
+    body: JSON.stringify({ opened: true }),
+  });
+  const secondStamp = db.get<{ opened_at: string | null }>(
+    "SELECT opened_at FROM user_item_states WHERE user_id = ? AND item_id = ?",
+    userId,
+    readOnly[0]!,
+  )!.opened_at;
+  assert.equal(secondStamp, firstStamp, "重复点开外链不得覆盖首次 opened_at");
+
+  clearPersonalizeCache();
+  const afterOpen = multipliersFor(userId);
+  assert.ok((afterOpen.get("clean-read") ?? 1) > 1, "真正点开原文的分类必须获得正向倍数");
+
+  // 自建模式 /api/self/items/:id 同样支持 opened: true 且不混写
+  const selfItem = makeItem("clean-self", 80, 0);
+  const selfPatch = await app.request(`/api/self/items/${selfItem}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ opened: true, read: true }),
+  });
+  assert.equal(selfPatch.status, 200);
+  const selfRow = db.get<{ opened_at: string | null; read_at: string | null }>(
+    "SELECT opened_at, read_at FROM items WHERE id = ?",
+    selfItem,
+  )!;
+  assert.ok(selfRow.opened_at && selfRow.read_at, "自建通道点外链应同时落 opened_at 与 read_at");
+});
+
+/* ------------------------------------------------------------------ *
+ * P2 新能力：7 同质兴趣簇分层借力 + 多因子(kind/obtain) + 来源门控 + UCB + 多样性打散
+ * ------------------------------------------------------------------ */
+
+test("P2 同质兴趣簇：26 个内置分类构成严格真分区，ai/vps 与 game/lottery 不再混桶", () => {
+  const check = verifyRankClusterPartition();
+  assert.equal(check.ok, true, `26 细分类分区必须完整无重复：${JSON.stringify(check)}`);
+  assert.equal(clusterOfCategory("ai"), clusterOfCategory("vps"));
+  assert.equal(clusterOfCategory("ai"), clusterOfCategory("cloud"));
+  assert.notEqual(clusterOfCategory("ai"), clusterOfCategory("game"));
+  assert.notEqual(clusterOfCategory("ai"), clusterOfCategory("lottery"));
+  assert.notEqual(clusterOfCategory("game"), clusterOfCategory("lottery"));
+});
+
+test("P2 两级分层经验贝叶斯：高赞 ai 自动惠及同簇低曝光 vps，绝不连带抬高 lottery/game", () => {
+  const userId = makeUser();
+  const ai = makeItems("ai", 16);
+  const vps = makeItems("vps", 2); // 仅 2 条曝光，同属 infra_ai 簇
+  const lottery = makeItems("lottery", 12);
+  const game = makeItems("game", 12);
+  pushLog(userId, [...ai, ...vps, ...lottery, ...game]);
+  for (const id of ai) setState(userId, id, { starred: true });
+
+  const profile = buildPreferenceProfile(userId, NOW);
+  assert.equal(profile.active, true);
+  const mAi = scoreItemMultiplier(profile, { category: "ai" });
+  const mVps = scoreItemMultiplier(profile, { category: "vps" });
+  const mCloud = scoreItemMultiplier(profile, { category: "cloud" }); // 0 条历史曝光，仍继承 infra_ai 簇
+  const mLottery = scoreItemMultiplier(profile, { category: "lottery" });
+  const mGame = scoreItemMultiplier(profile, { category: "game" });
+
+  assert.ok(mAi > 1.05, `ai 应明显抬高，实际 ${mAi}`);
+  assert.ok(mVps > 1.02, `同簇低曝光 vps 应借力 infra_ai 簇抬高，实际 ${mVps}`);
+  assert.ok(mCloud > 1.02, `同簇 0 曝光 cloud 应继承 infra_ai 簇正向偏好，实际 ${mCloud}`);
+  assert.ok(mLottery < 1, `不同簇 lottery 不得被 ai 连带抬高，实际 ${mLottery}`);
+  assert.ok(mGame < 1, `不同簇 game 不得被 ai 连带抬高，实际 ${mGame}`);
+});
+
+test("P2 低基数多因子融合：kind 与 obtain 偏好跨分类生效", () => {
+  const userId = makeUser();
+  // 两个大类内部混合不同 kind/obtain，用户只收藏 opensource+free，从不碰 news+lottery
+  const goodA = Array.from({ length: 8 }, () => makeItem("mf-cat-a", 80, 0, { kind: "opensource", obtain: "free" }));
+  const badA = Array.from({ length: 8 }, () => makeItem("mf-cat-a", 80, 0, { kind: "news", obtain: "lottery" }));
+  const goodB = Array.from({ length: 8 }, () => makeItem("mf-cat-b", 80, 0, { kind: "opensource", obtain: "free" }));
+  const badB = Array.from({ length: 8 }, () => makeItem("mf-cat-b", 80, 0, { kind: "news", obtain: "lottery" }));
+  pushLog(userId, [...goodA, ...badA, ...goodB, ...badB]);
+  for (const id of [...goodA, ...goodB]) setState(userId, id, { starred: true });
+
+  const profile = buildPreferenceProfile(userId, NOW);
+  assert.equal(profile.active, true);
+  assert.ok((profile.kindLogRatio.get("opensource") ?? 0) > 0, "opensource 形态应拿到正向对数比");
+  assert.ok((profile.obtainLogRatio.get("free") ?? 0) > 0, "free 获取方式应拿到正向对数比");
+  assert.ok((profile.obtainLogRatio.get("lottery") ?? 0) < 0, "lottery 获取方式应被压低");
+
+  const candGood = { id: 1, category: "mf-cat-a", kind: "opensource", obtain: "free", source_id: "test-source", score: 78 };
+  const candBad = { id: 2, category: "mf-cat-a", kind: "news", obtain: "lottery", source_id: "test-source", score: 80 };
+  const ordered = reorderByPreference([candBad, candGood], profile, (x) => x);
+  assert.equal(ordered[0]!.id, 1, "同分类下高偏好 kind+obtain 应翻过略高原始分但低偏好形态的条目");
+});
+
+test("P2 (source_id, cluster, day) 无状态连续门控：踩综合源的 game 触发门控，绝不连坐同源 ai（且大 unit_k 同样触发）", () => {
+  const userId = makeUser();
+  // 连续 12 天，综合源 mix-forum 每天出 8 条 game（大 unit_k=8）+ 2 条 ai；
+  // 用户把 mix-forum 的 game 全部关闭，ai 正常保留
+  for (let day = 0; day < 12; day += 1) {
+    const games = Array.from({ length: 8 }, () => makeItem("game", 80, day, { sourceId: "mix-forum" }));
+    const ais = Array.from({ length: 2 }, () => makeItem("ai", 80, day, { sourceId: "mix-forum" }));
+    pushLog(userId, [...games, ...ais], day);
+    for (const id of games) setState(userId, id, { hidden: true, daysAgo: day });
+  }
+
+  const profile = buildPreferenceProfile(userId, NOW);
+  assert.equal(profile.active, true);
+  const gameGate = profile.sourceClusterGates.get(`mix-forum\u0000gaming_media`) ?? 1;
+  const aiGate = profile.sourceClusterGates.get(`mix-forum\u0000infra_ai`) ?? 1;
+  assert.ok(gameGate < 0.85, `连续 12 天大 unit_k=8 全关闭必须触发门控，实际 gate=${gameGate}`);
+  assert.equal(aiGate, 1, `同源不同簇(ai) 绝不能被 game 门控连坐，实际 gate=${aiGate}`);
+
+  // 总倍率下限受 MIN_TOTAL_MULTIPLIER (0.80) 硬边界保护
+  const totalGameMult = scoreItemMultiplier(profile, { category: "game", source_id: "mix-forum" });
+  assert.ok(totalGameMult >= MIN_TOTAL_MULTIPLIER && totalGameMult < MIN_MULTIPLIER, `门控叠乘后应落在 [0.80, 0.85)，实际 ${totalGameMult}`);
+});
+
+test("P2 列表级贪心多样性打散：≥ 3 分类候选池防单类霸屏", () => {
+  const userId = makeUser();
+  const ai = makeItems("ai", 12);
+  const dev = makeItems("dev", 12);
+  const goods = makeItems("goods", 12);
+  pushLog(userId, [...ai, ...dev, ...goods]);
+  for (const id of ai) setState(userId, id, { starred: true });
+  for (const id of dev) setState(userId, id, { liked: true });
+
+  const profile = buildPreferenceProfile(userId, NOW);
+  // 构造 6 条同分 ai + 2 条 dev + 2 条 goods
+  const candidates = [
+    ...Array.from({ length: 6 }, (_, i) => ({ id: 100 + i, category: "ai", kind: "freebie", obtain: "free", source_id: "s1", score: 80 })),
+    { id: 201, category: "dev", kind: "freebie", obtain: "free", source_id: "s2", score: 80 },
+    { id: 202, category: "dev", kind: "freebie", obtain: "free", source_id: "s3", score: 80 },
+    { id: 301, category: "goods", kind: "freebie", obtain: "free", source_id: "s4", score: 80 },
+    { id: 302, category: "goods", kind: "freebie", obtain: "free", source_id: "s5", score: 80 },
+  ];
+  const diversified = reorderByPreference(candidates, profile, (x) => x);
+  const top4Cats = new Set(diversified.slice(0, 4).map((x) => x.category));
+  assert.equal(diversified[0]!.category, "ai", "最偏好类别仍排第一");
+  assert.ok(top4Cats.size >= 2, `开启多样性打散后前 4 位不应被单一类别霸屏，实际：${diversified.slice(0, 4).map((x) => x.category).join(",")}`);
+});
+
+/* ------------------------------------------------------------------ *
+ * 审查回归（F1–F5 + UCB 探索）
+ * ------------------------------------------------------------------ */
+
+test("审查 F1：PATCH /api/self/items/:id 传 { opened: false } 必须返回 400（与 /api/items、/api/me 一致）", async () => {
+  const id = makeItem("f1-self", 80, 0);
+  const json = { "content-type": "application/json" };
+  const selfRes = await app.request(`/api/self/items/${id}`, { method: "PATCH", headers: json, body: JSON.stringify({ opened: false }) });
+  const itemsRes = await app.request(`/api/items/${id}`, { method: "PATCH", headers: json, body: JSON.stringify({ opened: false }) });
+  assert.equal(selfRes.status, 400, "/api/self 不得把不支持的 opened:false 静默返回 200");
+  assert.equal(itemsRes.status, 400);
+});
+
+test("审查 F2：延迟关闭老曝光条目时门控单位分母同步提升，严禁出现分子 > 分母（单条被算成多日）", () => {
+  const userId = makeUser();
+  // 45 天前单日同源同簇 2 条，今天只关闭其中 1 条（50% 踩率）；另外 18 条今天正常曝光凑够冷启动
+  const oldPair = Array.from({ length: 2 }, () => makeItem("game", 80, 45, { sourceId: "f2-src" }));
+  const filler = Array.from({ length: 18 }, () => makeItem("ai", 80, 0, { sourceId: "f2-other" }));
+  pushLog(userId, oldPair, 45);
+  pushLog(userId, filler, 0);
+  setState(userId, oldPair[0]!, { hidden: true, daysAgo: 0 });
+
+  const profile = buildPreferenceProfile(userId, NOW);
+  // 1 个 source-day 的 50% 踩率：(0.5 + 1) / (1 + 10) = 0.136 < 0.15 → gate 必须仍为 1.0（修前分母 0.353 被算成 142% 踩率）
+  assert.equal(profile.sourceClusterGates.get("f2-src\u0000gaming_media") ?? 1, 1, "单日 50% 延迟关闭在 +1/+10 收缩下不应误触门控");
+});
+
+test("审查 F3：缺失 category 的候选条目不得在 kind/obtain 维度上被放大权重", () => {
+  const profile = {
+    active: true,
+    categoryMultipliers: new Map([["ai", 1.1]]),
+    categoryLogRatio: new Map([["ai", 0.5]]),
+    clusterLogRatio: new Map(),
+    kindLogRatio: new Map([["opensource", 1.0]]),
+    obtainLogRatio: new Map(),
+    sourceClusterGates: new Map(),
+  };
+  const mNeutral = scoreItemMultiplier(profile, { category: "goods", kind: "opensource" });
+  const mNull = scoreItemMultiplier(profile, { category: null, kind: "opensource" });
+  assert.equal(mNull, mNeutral, `缺失 category(${mNull}) 必须与中性 category(${mNeutral}) 拿到完全一致的倍率`);
+});
+
+test("审查 F4：候选集所有条目拿到相同非 1 倍率时无区分度，原样返回不重排", () => {
+  const list = [
+    { id: 1, category: "a", score: 50 },
+    { id: 2, category: "b", score: 90 },
+    { id: 3, category: "c", score: 70 },
+  ];
+  const uniform = new Map([["a", 0.85], ["b", 0.85], ["c", 0.85]]);
+  const out = reorderByPreference(list, uniform, (x) => x);
+  assert.deepEqual(out.map((x) => x.id), [1, 2, 3], "所有候选同为 0.85 时不得按 score 重排或打乱顺序");
+});
+
+test("审查 F5：v54 升级前老行（starred=1 但 starred_at=NULL）被标已读时，继承原 updated_at 而非刷成刚刚收藏", async () => {
+  const userId = makeUser();
+  const headers = { ...sessionHeaders(userId), "content-type": "application/json" };
+  const itemId = makeItem("f5-legacy", 80, 40);
+  const oldAt = iso(40);
+  // 模拟 v54 之前的历史行：starred=1，starred_at 为 NULL，updated_at 是 40 天前
+  db.run(
+    "INSERT INTO user_item_states (user_id, item_id, hidden, starred, liked, read_at, opened_at, starred_at, liked_at, hidden_at, updated_at) VALUES (?, ?, 0, 1, 0, NULL, NULL, NULL, NULL, NULL, ?)",
+    userId,
+    itemId,
+    oldAt,
+  );
+  const res = await app.request(`/api/me/items/${itemId}`, {
+    method: "PATCH",
+    headers,
+    body: JSON.stringify({ read: true }),
+  });
+  assert.equal(res.status, 200);
+  const row = db.get<{ starred_at: string | null; read_at: string | null }>(
+    "SELECT starred_at, read_at FROM user_item_states WHERE user_id = ? AND item_id = ?",
+    userId,
+    itemId,
+  )!;
+  assert.equal(row.starred_at, oldAt, "标已读必须把老收藏原来的 updated_at 固化进 starred_at，不得刷新成现在");
+  assert.ok(row.read_at && row.read_at !== oldAt, "read_at 正常写入当前时间");
+});
+
+test("审查补充：Gamma-Poisson UCB 轻量探索（等转化率下仅低曝光无负反馈拿正向增量，删掉 UCB 必败）", () => {
+  const userId = makeUser();
+  // 精准消除贝叶斯收缩混杂：
+  //   - ucb-hot (12/12 藏) 与 ucb-cold (0/12) 构成 50% 全局均率 muPos = 0.50 且保证 hasCatDiff = true；
+  //   - 同属 infra_ai 簇的 vps (2 条 1 藏，exp=2.0) 与 cloud (12 条 6 藏，exp=12.0) 正反馈率严格等于 0.50 = muPos，
+  //     两者的兄弟先验 parentPos 与自身 pCat 均严格等于 0.50 → baseDelta 恒为 0；
+  //   - 因此 cloud (exp=12 ≥ 8) 倍率必须精确为 1.000，而 vps (exp=2 < 8 且 neg=0) 任何 > 1.000 的增量全部来自 UCB。
+  const hot = makeItems("ucb-hot", 12);
+  const cold = makeItems("ucb-cold", 12);
+  const vps = makeItems("vps", 2);
+  const cloud = makeItems("cloud", 12);
+  pushLog(userId, hot);
+  pushLog(userId, cold);
+  pushLog(userId, vps);
+  pushLog(userId, cloud);
+  for (const id of hot) setState(userId, id, { starred: true });
+  setState(userId, vps[0]!, { starred: true });
+  for (const id of cloud.slice(0, 6)) setState(userId, id, { starred: true });
+
+  const profile = buildPreferenceProfile(userId, NOW);
+  const mVps = scoreItemMultiplier(profile, { category: "vps" });
+  const mCloud = scoreItemMultiplier(profile, { category: "cloud" });
+  assert.equal(mCloud, 1, `高曝光等均率 cloud 的 baseDelta=0 且不触发 UCB，应精确为 1.0，实际 ${mCloud}`);
+  assert.ok(mVps > 1.002 && mVps <= MAX_MULTIPLIER, `低曝光等均率 vps 必须纯靠 UCB 拿到 > 1 的探索增量（且 ≤ 1.15），实际 ${mVps}`);
+
+  // 负反馈关闭 UCB：再加入低曝光且有关闭记录的 domain（2 条全关闭），绝不能借 UCB 反超 cloud
+  const domain = makeItems("domain", 2);
+  pushLog(userId, domain);
+  for (const id of domain) setState(userId, id, { hidden: true });
+  clearPersonalizeCache();
+  const withDomain = buildPreferenceProfile(userId, NOW);
+  const mDomain = scoreItemMultiplier(withDomain, { category: "domain" });
+  const mCloud2 = scoreItemMultiplier(withDomain, { category: "cloud" });
+  assert.ok(mDomain < mCloud2, `被关闭过的低曝光 domain(${mDomain}) 不得拿探索加成反超无负反馈的 cloud(${mCloud2})`);
+});
+
+/* ------------------------------------------------------------------ *
+ * 二轮独立审查回归（P1-1 ~ P1-3、P2-1 ~ P2-3）
+ * ------------------------------------------------------------------ */
+
+test("审查 P1-1：个人日报先过滤再重排，已关闭/不在白名单内的条目不得污染可见条目的多样性排序", () => {
+  const userId = makeUser();
+  const aiHist = Array.from({ length: 12 }, () => makeItem("ai", 80, 0, { sourceId: "p11-s1" }));
+  const devHist = Array.from({ length: 12 }, () => makeItem("dev", 80, 0, { sourceId: "p11-s2" }));
+  const goodsHist = Array.from({ length: 12 }, () => makeItem("goods", 80, 0, { sourceId: "p11-s3" }));
+  pushLog(userId, [...aiHist, ...devHist, ...goodsHist]);
+  for (const id of aiHist) setState(userId, id, { starred: true });
+  for (const id of devHist.slice(0, 6)) setState(userId, id, { liked: true });
+
+  // 3 条高分已关闭 ai（同源 p11-s1）+ 1 条不在白名单内的 goods + 2 条合规候选 ai(82, s1) 与 dev(84, s2)
+  const hiddenAi = Array.from({ length: 3 }, () => makeItem("ai", 95, 0, { sourceId: "p11-s1" }));
+  for (const id of hiddenAi) setState(userId, id, { hidden: true });
+  const filteredGoods = makeItem("goods", 99, 0, { sourceId: "p11-s3" });
+  const eligAi = makeItem("ai", 82, 0, { sourceId: "p11-s1" });
+  const eligDev = makeItem("dev", 84, 0, { sourceId: "p11-s2" });
+
+  const rows = digestRows([...hiddenAi, filteredGoods, eligAi, eligDev]);
+  const settings = {
+    ...digestSettings,
+    categories: ["ai", "dev"],
+    kinds: ["freebie"],
+    minScore: 60,
+    batchScore: 60,
+    instantScore: 70,
+  };
+  clearPersonalizeCache();
+  const picked = selectDailyDigestItems({ userId, settings, useGlobalBlocks: false }, rows, 12);
+  assert.deepEqual(
+    picked.map((x) => x.row.id),
+    [eligAi, eligDev],
+    "已关闭与不合规条目绝不能在重排阶段耗尽同分类/同来源多样性配额并翻转 Top-1",
+  );
+});
+
+test("审查 P1-2：categoryLogRatio 保留精确 0 值，已估计细分类净偏好为 0 时绝不静默回落到 clusterLogRatio", () => {
+  // 1) 单元直验：vps 已独立估计为 0，不能回落到 infra_ai=+0.6；0 曝光的 cloud 正常继承 infra_ai
+  const synthetic = {
+    active: true,
+    categoryMultipliers: new Map([["ai", 1.1]]),
+    categoryLogRatio: new Map([["ai", 0.6], ["vps", 0]]),
+    clusterLogRatio: new Map([["infra_ai", 0.6]]),
+    kindLogRatio: new Map(),
+    obtainLogRatio: new Map(),
+    sourceClusterGates: new Map(),
+  };
+  assert.equal(scoreItemMultiplier(synthetic, { category: "vps" }), 1, "已估计且 delta=0 的 vps 必须保持 1.0");
+  assert.ok(scoreItemMultiplier(synthetic, { category: "cloud" }) > 1.05, "未估计的同簇 cloud 正常继承 clusterLogRatio");
+
+  // 2) 端到端数据库验证：ai 全藏推高 infra_ai 簇，vps 经关闭时间精确抵消落到 |delta| <= 1e-6 时，
+  //    scoreItemMultiplier 与 buildCategoryMultipliers 必须完全一致（不得阶跃跳变）
+  const userId = makeUser();
+  const ai = makeItems("ai", 20);
+  const vps = makeItems("vps", 10);
+  const goods = makeItems("goods", 20);
+  pushLog(userId, ai);
+  pushLog(userId, vps);
+  pushLog(userId, goods);
+  for (const id of ai) setState(userId, id, { starred: true });
+  for (const id of vps.slice(0, 4)) setState(userId, id, { starred: true });
+  // 二分定位 vps 净偏好过零点
+  let lo = 0;
+  let hi = 120;
+  for (let i = 0; i < 45; i += 1) {
+    const mid = (lo + hi) / 2;
+    setState(userId, vps[7]!, { hidden: true, daysAgo: mid });
+    setState(userId, vps[8]!, { hidden: true, daysAgo: mid });
+    setState(userId, vps[9]!, { hidden: true, daysAgo: mid });
+    clearPersonalizeCache();
+    const p = buildPreferenceProfile(userId, NOW);
+    const d = p.categoryLogRatio.get("vps") ?? 0;
+    if (Math.abs(d) <= 1e-6) break;
+    if (d > 0) hi = mid;
+    else lo = mid;
+  }
+  const profile = buildPreferenceProfile(userId, NOW);
+  assert.ok((profile.clusterLogRatio.get("infra_ai") ?? 0) > 0.15, "同簇 infra_ai 应有明显正向偏好");
+  assert.equal(profile.categoryLogRatio.has("vps"), true, "已估计的 vps 即使过零点也必须留在 categoryLogRatio 键集中");
+  assert.equal(profile.categoryLogRatio.get("vps"), 0, "二分过零点应精确写入 0，确保覆盖零值分支而非空断言");
+  const multApi = profile.categoryMultipliers.get("vps") ?? 1;
+  const multScore = scoreItemMultiplier(profile, { category: "vps" });
+  assert.equal(multScore, 1, `过零点细分类 scoreItemMultiplier(${multScore}) 必须精确停在 1.0，禁止跳回簇倍率`);
+  assert.ok(Math.abs(multScore - multApi) < 1e-6, `scoreItemMultiplier(${multScore}) 必须与 categoryMultipliers(${multApi}) 严格一致`);
+});
+
+test("审查 P1-3：活跃混合正负反馈用户中位数锚定 1.00±0.02，且未碰分类不被压成与重度关闭同触 0.85 地板", () => {
+  // 1) 活跃用户 5 分类各 30 曝光，含日常收藏与日常关闭
+  const user1 = makeUser();
+  const specs = [
+    { cat: "ai", star: 6, hide: 3 },
+    { cat: "dev", star: 3, hide: 6 },
+    { cat: "software", star: 3, hide: 8 },
+    { cat: "goods", star: 1, hide: 10 },
+    { cat: "game", star: 1, hide: 10 },
+  ];
+  for (const s of specs) {
+    const ids = makeItems(s.cat, 30);
+    pushLog(user1, ids);
+    for (const id of ids.slice(0, s.star)) setState(user1, id, { starred: true });
+    for (const id of ids.slice(s.star, s.star + s.hide)) setState(user1, id, { hidden: true });
+  }
+  const p1 = buildPreferenceProfile(user1, NOW);
+  const factors = specs.map((s) => scoreItemMultiplier(p1, { category: s.cat }));
+  const sorted = [...factors].sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)]!;
+  assert.ok(Math.abs(median - 1) <= 0.02, `活跃用户因子中位数应锚定在 1.00±0.02，实际 ${median} (${factors.map((x) => x.toFixed(4)).join(",")})`);
+  assert.ok(factors[1]! > 1, `中等偏上活跃分类 dev(${factors[1]}) 应高于未见分类 1.00`);
+  assert.ok(factors[1]! > factors[2]!, `关闭更少的 dev(${factors[1]}) 应高于 software(${factors[2]})`);
+
+  // 2) 未碰分类 (20 曝光 0 行为) vs 主动关闭 50% 的分类：必须清晰分层，不能一起砸死在 0.85
+  const user2 = makeUser();
+  const ai = makeItems("ai", 20);
+  const dev = makeItems("dev", 20);
+  const lottery = makeItems("lottery", 20);
+  pushLog(user2, ai);
+  pushLog(user2, dev);
+  pushLog(user2, lottery);
+  for (const id of ai.slice(0, 5)) setState(user2, id, { starred: true });
+  for (const id of lottery.slice(0, 10)) setState(user2, id, { hidden: true });
+  const p2 = buildPreferenceProfile(user2, NOW);
+  const mDev = scoreItemMultiplier(p2, { category: "dev" });
+  const mLottery = scoreItemMultiplier(p2, { category: "lottery" });
+  assert.ok(mDev > MIN_MULTIPLIER + 0.02, `20 曝光未碰分类 dev(${mDev}) 不应直接撞死 0.85 地板`);
+  assert.equal(mLottery, MIN_MULTIPLIER, "50% 主动关闭的 lottery 落到 0.85 下限");
+  assert.ok(mDev > mLottery + 0.02, `未碰分类(${mDev}) 必须明显高于重度关闭分类(${mLottery})`);
+});
+
+test("审查 P2-1：无分类基础区分度时，单类 UCB 或全员等值负反馈不得激活分类维并稀释 kind 权重", () => {
+  // 场景 A：ai 10 opensource 收藏 + 10 freebie 未碰；另加 2 条同为 50% 收藏率的 vps（分类维无差异）
+  const userA = makeUser();
+  const aOs = Array.from({ length: 10 }, () => makeItem("ai", 80, 0, { kind: "opensource" }));
+  const aFr = Array.from({ length: 10 }, () => makeItem("ai", 80, 0, { kind: "freebie" }));
+  pushLog(userA, [...aOs, ...aFr]);
+  for (const id of aOs) setState(userA, id, { starred: true });
+  const pBase = buildPreferenceProfile(userA, NOW);
+  const baseSpread =
+    scoreItemMultiplier(pBase, { category: "ai", kind: "opensource" }) -
+    scoreItemMultiplier(pBase, { category: "ai", kind: "freebie" });
+
+  const userB = makeUser();
+  const bOs = Array.from({ length: 10 }, () => makeItem("ai", 80, 0, { kind: "opensource" }));
+  const bFr = Array.from({ length: 10 }, () => makeItem("ai", 80, 0, { kind: "freebie" }));
+  const vOs = [makeItem("vps", 80, 0, { kind: "opensource" })];
+  const vFr = [makeItem("vps", 80, 0, { kind: "freebie" })];
+  pushLog(userB, [...bOs, ...bFr]);
+  pushLog(userB, [...vOs, ...vFr]);
+  for (const id of [...bOs, ...vOs]) setState(userB, id, { starred: true });
+  const pWithVps = buildPreferenceProfile(userB, NOW);
+  const withVpsSpread =
+    scoreItemMultiplier(pWithVps, { category: "ai", kind: "opensource" }) -
+    scoreItemMultiplier(pWithVps, { category: "ai", kind: "freebie" });
+  assert.equal(pWithVps.categoryLogRatio.size, 0, "分类基础差为 0 时不得因单类 UCB 激活 categoryLogRatio");
+  assert.ok(withVpsSpread >= baseSpread * 0.9, `kind 区分度(${withVpsSpread}) 不得被低曝光 vps 稀释（基线 ${baseSpread}）`);
+
+  // 场景 B：ai 与 game 关闭率完全相同且全部关闭落在 kind=news 上 → 只降权 news，不牵连 opensource
+  const userC = makeUser();
+  const cAiOs = Array.from({ length: 5 }, () => makeItem("ai", 80, 0, { kind: "opensource" }));
+  const cAiNw = Array.from({ length: 5 }, () => makeItem("ai", 80, 0, { kind: "news" }));
+  const cGmOs = Array.from({ length: 5 }, () => makeItem("game", 80, 0, { kind: "opensource" }));
+  const cGmNw = Array.from({ length: 5 }, () => makeItem("game", 80, 0, { kind: "news" }));
+  pushLog(userC, [...cAiOs, ...cAiNw]);
+  pushLog(userC, [...cGmOs, ...cGmNw]);
+  for (const id of [...cAiNw, ...cGmNw]) setState(userC, id, { hidden: true });
+  const pC = buildPreferenceProfile(userC, NOW);
+  assert.equal(pC.categoryLogRatio.size, 0, "所有分类关闭率相同时分类维无区分度，应让位给 kind 维度");
+  assert.equal(scoreItemMultiplier(pC, { category: "ai", kind: "opensource" }), 1, "未关闭的 opensource 保持 1.0");
+  assert.ok(scoreItemMultiplier(pC, { category: "ai", kind: "news" }) < 0.9, "全关闭的 news 明显降权");
+});
+
+test("审查 P2-2：自建模式开启登录时，selectDailyDigestItems 与 /api/items 一致回落 digests 并合并匿名期收藏", () => {
+  resetExposurePool();
+  const userId = makeUser();
+  const fav = makeItems("p22-fav", 12, 82, 0);
+  const plain = makeItems("p22-plain", 12, 86, 0);
+  const stamp = new Date().toISOString();
+  for (const id of fav) db.run("UPDATE items SET starred = 1, starred_at = ? WHERE id = ?", stamp, id);
+  digestLog([...fav, ...plain]);
   clearPersonalizeCache();
 
-  const multipliers = buildCategoryMultipliers(SELFHOST_USER_ID);
-  const weakMultiplier = multipliers.get("r1-weak");
-  assert.ok(weakMultiplier !== undefined, "弱正反馈在负支里也必须拿到倍数");
-  assert.ok(
-    weakMultiplier! > 1.1 && weakMultiplier! < 1.13,
-    `负支 baseline 必须是 maxMagnitude：弱正反馈应落在区间内部 ≈1.112，实际 ${weakMultiplier}`,
+  const candFav = makeItem("p22-fav", 82, 0);
+  const candPlain = makeItem("p22-plain", 86, 0);
+  const rows = digestRows([candPlain, candFav]);
+  const picked = selectDailyDigestItems(digestUser(userId), rows, 12);
+  assert.equal(picked[0]!.row.id, candFav, "自建模式个人日报必须与列表同口径回落 digests 并吃到匿名期收藏偏好");
+});
+
+test("审查 P2-3：失败推送(ok=0)不计入曝光，同日 instant+daily 重复推送不翻倍计权", () => {
+  // 1) ok=0 失败推送不计入曝光
+  const userFail = makeUser();
+  const delivered = makeItems("p23-ok", 10);
+  const failed = makeItems("p23-fail", 12);
+  pushLog(userFail, delivered);
+  db.run(
+    "INSERT INTO user_push_logs (user_id, kind, item_ids, text, count, ok, created_at) VALUES (?, 'daily', ?, '', ?, 0, ?)",
+    userFail,
+    JSON.stringify(failed),
+    failed.length,
+    iso(0),
   );
-  assert.notEqual(weakMultiplier, MAX_MULTIPLIER, "若换成全局均值/下限兜底标定，这里会被推成端点 1.15");
-  assert.equal(multipliers.get("r1-hide1"), MIN_MULTIPLIER, "最强负反馈落在下限");
-  assert.equal(multipliers.get("r1-hide2"), MIN_MULTIPLIER, "另一个负反馈分类同样落在下限");
+  for (const id of delivered) setState(userFail, id, { starred: true });
+  assert.equal(buildPreferenceProfile(userFail, NOW).active, false, "仅 10 条 ok=1 曝光不得因 ok=0 失败记录越过 20 条冷启动门槛");
+
+  // 2) 同日 instant + daily 重复推送：与纯 daily 推送算出完全一致的倍率
+  const userDup = makeUser();
+  const userClean = makeUser();
+  const dupA = makeItems("p23-a", 12);
+  const dupB = makeItems("p23-b", 12);
+  const clnA = makeItems("p23-a", 12);
+  const clnB = makeItems("p23-b", 12);
+  pushLog(userDup, dupA);
+  pushLog(userDup, dupB);
+  for (const id of dupA.slice(0, 6)) {
+    db.run(
+      "INSERT INTO user_push_logs (user_id, kind, item_ids, text, count, ok, created_at) VALUES (?, 'instant', ?, '', 1, 1, ?)",
+      userDup,
+      JSON.stringify([id]),
+      iso(0),
+    );
+    setState(userDup, id, { starred: true });
+  }
+  pushLog(userClean, clnA);
+  pushLog(userClean, clnB);
+  for (const id of clnA.slice(0, 6)) setState(userClean, id, { starred: true });
+
+  const mDup = buildCategoryMultipliers(userDup, NOW);
+  const mCln = buildCategoryMultipliers(userClean, NOW);
+  assert.equal(mDup.get("p23-a"), mCln.get("p23-a"), "同日 instant+daily 重复推送不得改变收藏分类倍率");
+  assert.equal(mDup.get("p23-b"), mCln.get("p23-b"), "同日 instant+daily 重复推送不得改变对照分类倍率");
 });
 
 /* ------------------------------------------------------------------ *

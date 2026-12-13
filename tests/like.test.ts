@@ -187,17 +187,19 @@ test("迁移：v43 给 items 补行为时间戳，删掉旧版遗留的 liked �
   db.migrate(); // 再跑一次不能撞 duplicate column
 });
 
-test("behaviorWeight：点赞 0.5，starred > liked > hidden > read 取一个不叠加", () => {
-  const read = iso(0);
-  assert.equal(behaviorWeight({ starred: 0, liked: 1, read_at: null, hidden: 0 }), 0.5);
-  assert.equal(behaviorWeight({ starred: 1, liked: 1, read_at: read, hidden: 0 }), 1);
-  assert.equal(behaviorWeight({ starred: 0, liked: 1, read_at: read, hidden: 0 }), 0.5);
-  assert.equal(behaviorWeight({ starred: 0, liked: 1, read_at: null, hidden: 1 }), 0.5);
-  assert.equal(behaviorWeight({ starred: 0, liked: 0, read_at: read, hidden: 0 }), 0.2);
-  assert.equal(behaviorWeight({ starred: 0, liked: 0, read_at: null, hidden: 1 }), -0.5);
-  // 先点开、再关掉：最常见的负反馈路径必须判负，不能被「读过」抢走
-  assert.equal(behaviorWeight({ starred: 0, liked: 0, read_at: read, hidden: 1 }), -0.5);
-  assert.equal(behaviorWeight({ starred: 1, liked: 0, read_at: read, hidden: 1 }), 1, "收藏仍然优先于关闭");
+test("behaviorWeight：点赞 0.5，starred > liked > hidden > opened_at 取一个不叠加（手动 read_at 不算正信号）", () => {
+  const opened = iso(0);
+  assert.equal(behaviorWeight({ starred: 0, liked: 1, opened_at: null, hidden: 0 }), 0.5);
+  assert.equal(behaviorWeight({ starred: 1, liked: 1, opened_at: opened, hidden: 0 }), 1);
+  assert.equal(behaviorWeight({ starred: 0, liked: 1, opened_at: opened, hidden: 0 }), 0.5);
+  assert.equal(behaviorWeight({ starred: 0, liked: 1, opened_at: null, hidden: 1 }), 0.5);
+  assert.equal(behaviorWeight({ starred: 0, liked: 0, opened_at: opened, hidden: 0 }), 0.2);
+  // v54 信号纯净化：纯手动标已读（read_at 非空但 opened_at 为空）不再计入 +0.2 正证据
+  assert.equal(behaviorWeight({ starred: 0, liked: 0, opened_at: null, read_at: opened, hidden: 0 }), 0);
+  assert.equal(behaviorWeight({ starred: 0, liked: 0, opened_at: null, hidden: 1 }), -0.5);
+  // 先点开、再关掉：最常见的负反馈路径必须判负，不能被「点开原文」抢走
+  assert.equal(behaviorWeight({ starred: 0, liked: 0, opened_at: opened, hidden: 1 }), -0.5);
+  assert.equal(behaviorWeight({ starred: 1, liked: 0, opened_at: opened, hidden: 1 }), 1, "收藏仍然优先于关闭");
 });
 
 test("API：like / unlike 往返正确，列表与详情带出 liked，且不影响 starred", async () => {

@@ -27,7 +27,9 @@ export type Item = {
   published_at: string | null;
   pushed_at: string | null;
   read_at?: string | null;
+  opened_at?: string | null;
   read: boolean;
+  opened?: boolean;
   status: string;
   starred: boolean;
   liked: boolean;

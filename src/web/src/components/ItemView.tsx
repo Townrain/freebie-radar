@@ -354,7 +354,9 @@ export function CompactRow({
             target="_blank"
             rel="noreferrer noopener"
             onClick={() => {
-              if (!item.read) onPatch(item.id, { read: true });
+              if (!item.read || (canLike && !item.opened)) {
+                onPatch(item.id, { ...(canLike ? { opened: true } : {}), ...(item.read ? {} : { read: true }) });
+              }
             }}
             className="rounded-md p-2 text-ink-400 transition-colors hover:bg-ink-100 hover:text-ink-950 sm:p-1.5"
             title={t("新标签打开原帖")}
@@ -574,7 +576,9 @@ export function ItemCard({
               target="_blank"
               rel="noreferrer noopener"
               onClick={() => {
-                if (!item.read) onPatch(item.id, { read: true });
+                if (!item.read || (canLike && !item.opened)) {
+                  onPatch(item.id, { ...(canLike ? { opened: true } : {}), ...(item.read ? {} : { read: true }) });
+                }
               }}
               className="rounded-md p-1.5 text-ink-400 hover:bg-ink-100 hover:text-ink-950"
               title={t("打开原文")}
@@ -896,7 +900,9 @@ export function ItemDetailDrawer({
             target="_blank"
             rel="noreferrer noopener"
             onClick={() => {
-              if (!item.read) onPatch(item.id, { read: true });
+              if (!item.read || (canLike && !item.opened)) {
+                onPatch(item.id, { ...(canLike ? { opened: true } : {}), ...(item.read ? {} : { read: true }) });
+              }
             }}
             className="inline-flex min-w-full flex-1 items-center justify-center gap-1.5 rounded-lg bg-solid px-4 py-2.5 text-[13px] font-medium text-on-solid transition-colors hover:bg-solid-hover sm:min-w-0 sm:py-2"
           >

@@ -39,7 +39,8 @@ export const DEFAULT_RETENTION: RetentionSettings = {
   itemDays: 60,
   keptDays: 180,
   ignoredDays: 14,
-  pushLogDays: 30,
+  /** 推送日志保留天数（默认 60 天，与 personalize.ts 的 60 天曝光窗口对齐） */
+  pushLogDays: 60,
   digestDays: 90,
   /** 运行记录留 30 天：够回溯「哪个源什么时候出错」，又不至于一年攒百万行 */
   runDays: 30,

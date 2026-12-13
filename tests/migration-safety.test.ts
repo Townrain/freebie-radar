@@ -49,6 +49,11 @@ const REQUIRED: [string, string][] = [
   ["items", "starred_at"],
   ["items", "ignored_at"],
   ["items", "deleted_at"],
+  ["items", "opened_at"],
+  ["user_item_states", "opened_at"],
+  ["user_item_states", "starred_at"],
+  ["user_item_states", "liked_at"],
+  ["user_item_states", "hidden_at"],
 ];
 
 const columnsOf = (table: string): string[] =>
@@ -874,4 +879,57 @@ test("审查必改第 3 条：v44 结构修复失败时，users 重建/补列/us
 test("审查必改第 3 条：v45 结构修复失败时，users 重建/补列/user_version 一起回滚", () => {
   // 停在 44 的存量库走的是 v45 那一跳，同一份修复体、同一套事务语义。
   assertStructureRepairIsAtomic("atomic-v45", 44);
+});
+
+test("v54 迁移：uv=53 升级补齐 opened_at 与 user_item_states 分字段时间戳，保留既有数据且重放幂等", () => {
+  const scratch = useFileDb("v54-upgrade");
+  try {
+    db.migrate();
+    const now = new Date().toISOString();
+    const uid = Number(
+      db.run(
+        "INSERT INTO users (linuxdo_id, username, rss_token, created_at, last_login_at) VALUES (777001, 'v54u', 'tok-v54', ?, ?)",
+        now,
+        now,
+      ).lastInsertRowid,
+    );
+    const iid = Number(
+      db.run(
+        "INSERT INTO items (source_id, external_id, url, url_key, title, first_seen_at, last_seen_at) VALUES ('s', 'v54', 'https://ex.com/v54', 'ex.com/v54', 'V54', ?, ?)",
+        now,
+        now,
+      ).lastInsertRowid,
+    );
+    db.run(
+      "INSERT INTO user_item_states (user_id, item_id, hidden, starred, liked, read_at, updated_at) VALUES (?, ?, 0, 1, 1, ?, ?)",
+      uid,
+      iid,
+      now,
+      now,
+    );
+    // 退回到 v53 形态：删掉 v54 新增的 5 列并把 user_version 置为 53
+    db.run("ALTER TABLE items DROP COLUMN opened_at");
+    for (const col of ["opened_at", "starred_at", "liked_at", "hidden_at"]) {
+      db.run(`ALTER TABLE user_item_states DROP COLUMN ${col}`);
+    }
+    db.run("PRAGMA user_version = 53");
+    db.closeDb();
+
+    assert.equal(db.migrate(), db.MIGRATION_VERSION, "从 uv=53 升级应跑完 v54 停在最新一版");
+    assert.ok(columnsOf("items").includes("opened_at"));
+    for (const col of ["opened_at", "starred_at", "liked_at", "hidden_at"]) {
+      assert.ok(columnsOf("user_item_states").includes(col), `升级后必须补齐 user_item_states.${col}`);
+    }
+    // 既有行完整保留
+    const kept = db.get<{ starred: number; liked: number }>(
+      "SELECT starred, liked FROM user_item_states WHERE user_id = ? AND item_id = ?",
+      uid,
+      iid,
+    );
+    assert.deepEqual({ starred: kept?.starred, liked: kept?.liked }, { starred: 1, liked: 1 });
+    // 再跑一次幂等
+    assert.equal(db.migrate(), db.MIGRATION_VERSION);
+  } finally {
+    scratch.close();
+  }
 });

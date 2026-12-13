@@ -18,7 +18,7 @@ import { registerSecurity, registerPublicCache, limitUserAction, adminHostAllowe
 import { hashPassword, validateLocalUsername, validatePassword } from "./password.ts";
 import { reconcileSourceCategory, getSourceHints, getManualClassification } from "./source-settings.ts";
 import { getClassificationSettings, readClassificationAudit, saveClassificationSettings } from "./classification-settings.ts";
-import { buildCategoryMultipliers, reorderByPreference, SELFHOST_USER_ID } from "./personalize.ts";
+import { buildPreferenceProfile, reorderByPreference, SELFHOST_USER_ID } from "./personalize.ts";
 import { getChannels, getChannelsSnapshot, resetChannels, saveChannels } from "./channels.ts";
 import { DEFAULT_CHANNELS } from "../shared/channels.ts";
 import { contentSignals } from "./enrich/evidence.ts";
@@ -218,7 +218,8 @@ export type ItemRow = {
   liked?: number;
   ai: string | null;
   read_at?: string | null;
-  /** 自建模式的行为时间戳（v42）：个性化按「命中哪一档」取对应时间做衰减 */
+  opened_at?: string | null;
+  /** 自建模式的行为时间戳（v42/v54）：个性化按「命中哪一档」取对应时间做衰减 */
   starred_at?: string | null;
   liked_at?: string | null;
   ignored_at?: string | null;
@@ -233,7 +234,7 @@ export type ItemRow = {
 // List payloads never select full snapshots. The drawer fetches content on demand.
 // liked 也必须在列表里：自建模式的点赞状态就存在 items 上，没有 applyUserStates 覆盖层，
 // 少了这一列前端永远显示「未赞」，从列表点一次也取消不掉。
-const LIST_COLUMNS = "id, source_id, external_id, url, url_key, title_key, title, SUBSTR(summary, 1, 1200) AS summary, author, category, image_url, kind, ai_quality, tags, codes, price, is_free, obtain, score, expires_at, published_at, status, starred, liked, ai, read_at, pushed_at, first_seen_at, last_seen_at, canonical_id";
+const LIST_COLUMNS = "id, source_id, external_id, url, url_key, title_key, title, SUBSTR(summary, 1, 1200) AS summary, author, category, image_url, kind, ai_quality, tags, codes, price, is_free, obtain, score, expires_at, published_at, status, starred, liked, ai, read_at, opened_at, pushed_at, first_seen_at, last_seen_at, canonical_id";
 /**
  * `/api/items` 的**列表投影**：和 LIST_COLUMNS 逐列相同，只有摘要截 200 而不是 1200。
  *
@@ -407,21 +408,33 @@ async function jsonObject<T extends object = Record<string, unknown>>(c: Context
  */
 function itemStateFlags(row: ItemRow, viewer: Viewer) {
   if (viewer.hideGlobalState) {
-    return { starred: false, liked: false, read: false, starred_at: null, liked_at: null, ignored_at: null, read_at: null };
+    return {
+      starred: false,
+      liked: false,
+      read: false,
+      opened: false,
+      starred_at: null,
+      liked_at: null,
+      ignored_at: null,
+      read_at: null,
+      opened_at: null,
+    };
   }
   return {
     starred: row.starred === 1,
     liked: row.liked === 1,
     read: Boolean(row.read_at),
+    opened: Boolean(row.opened_at),
     starred_at: row.starred_at ?? null,
     liked_at: row.liked_at ?? null,
     ignored_at: row.ignored_at ?? null,
     read_at: row.read_at ?? null,
+    opened_at: row.opened_at ?? null,
   };
 }
 
 /** 个人状态写入口的请求体：/api/items/:id、/api/self/items/:id、/api/me/items/:id 共用同一口径。 */
-type ItemStateBody = { starred?: boolean; liked?: boolean; status?: string; read?: boolean };
+type ItemStateBody = { starred?: boolean; liked?: boolean; status?: string; read?: boolean; opened?: boolean };
 
 /**
  * /api/self/* 的写集合：**只有纯个人列**。
@@ -432,7 +445,7 @@ type ItemStateBody = { starred?: boolean; liked?: boolean; status?: string; read
  * 所以它不是「可直接执行的列」：/api/self 的 status 走 writePersonalVisibility 的受限转移，
  * 个人列写入前也必须先剔除 status（pickPersonalColumns），否则共用片段会绕过受限校验。
  */
-const SELF_WRITABLE_KEYS = ["starred", "liked", "read"] as const;
+const SELF_WRITABLE_KEYS = ["starred", "liked", "read", "opened"] as const;
 
 /** 请求体里出现了 status（哪怕值非法）——用于给 /api/self 一个能看懂的 400，而不是静默丢弃。 */
 function hasStatusField(body: ItemStateBody): boolean {
@@ -454,7 +467,12 @@ function hasStatusField(body: ItemStateBody): boolean {
 function pickPersonalColumns(body: ItemStateBody): ItemStateBody {
   const picked: ItemStateBody = {};
   for (const key of SELF_WRITABLE_KEYS) {
-    if (typeof body[key] === "boolean") picked[key] = body[key];
+    if (key === "opened") {
+      // opened 只支持 true（单向记录首次打开时间）；传 false 与 /api/items、/api/me 同口径返回 400
+      if (body.opened === true) picked.opened = true;
+    } else if (typeof body[key] === "boolean") {
+      picked[key] = body[key];
+    }
   }
   return picked;
 }
@@ -559,6 +577,11 @@ function itemsStateAssignments(body: ItemStateBody, now: string): { sets: string
   if (typeof body.read === "boolean") {
     sets.push("read_at = ?");
     params.push(body.read ? now : null);
+  }
+  if (body.opened === true) {
+    // 点开原文：首次记录 opened_at，重复点击不覆盖；与手动标已读 (read_at) 彻底拆开
+    sets.push("opened_at = COALESCE(opened_at, ?)");
+    params.push(now);
   }
   return { sets, params };
 }
@@ -672,9 +695,9 @@ function shape(row: ItemRow, keywords: string[] = [], blockedBy: string | null =
  * items 表里的 starred / read_at 是自建站的全局状态，公开站不能拿来给用户看，
  * 否则 A 的收藏会显示成 B 的收藏。
  */
-function applyUserStates<T extends { id: number; starred: boolean; liked: boolean; read: boolean }>(list: T[], userId: number | null): T[] {
+function applyUserStates<T extends { id: number; starred: boolean; liked: boolean; read: boolean; opened?: boolean }>(list: T[], userId: number | null): T[] {
   if (!list.length) return list;
-  if (!userId) return isPublicSite ? list.map((item) => ({ ...item, starred: false, liked: false, read: false })) : list;
+  if (!userId) return isPublicSite ? list.map((item) => ({ ...item, starred: false, liked: false, read: false, opened: false })) : list;
   const states = loadUserStates(
     userId,
     list.map((x) => x.id),
@@ -684,6 +707,7 @@ function applyUserStates<T extends { id: number; starred: boolean; liked: boolea
     it.starred = s?.starred ?? false;
     it.read = s?.read ?? false;
     it.liked = s?.liked ?? false;
+    it.opened = s?.opened ?? false;
     if (s?.hidden) Object.assign(it, { status: "ignored" });
   }
   return list;
@@ -1668,7 +1692,7 @@ export function registerApi(app: Hono, options: { upgradeWebSocket?: UpgradeWebS
     // 曝光源跟着站点形态走：自建站跑全局日报、从不写 user_push_logs，
     // 即使开了登录也必须从 digests 取曝光，否则「开关亮着、顺序不动」。
     const personal = q.personal === "1" && effectiveSort === "score" && personalKey !== null
-      ? buildCategoryMultipliers(personalKey, Date.now(), id.siteMode === "selfhost")
+      ? buildPreferenceProfile(personalKey, Date.now(), id.siteMode === "selfhost")
       : null;
     // 公开站未登录访客：个人收藏/已关闭在 localStorage，前端带 ids 列表来查
     if (scope.publicMode && !scope.userId && q.ids) {
@@ -2039,8 +2063,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       // 而人工关闭的条目会丢掉 provenance —— 两种都是静默错数据。
       const cleared = run(
         `UPDATE items
-            SET starred = 0, liked = 0, read_at = NULL, starred_at = NULL, liked_at = NULL, ignored_at = NULL
-          WHERE starred != 0 OR liked != 0 OR read_at IS NOT NULL
+            SET starred = 0, liked = 0, read_at = NULL, opened_at = NULL, starred_at = NULL, liked_at = NULL, ignored_at = NULL
+          WHERE starred != 0 OR liked != 0 OR read_at IS NOT NULL OR opened_at IS NOT NULL
              OR starred_at IS NOT NULL OR liked_at IS NOT NULL OR ignored_at IS NOT NULL`,
       );
       return { cleared: Number(cleared.changes ?? 0), restoredIgnored: restored };
@@ -2074,7 +2098,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     }
     // items 上的这几列是自建站的「全局个人状态」，而公开站把同一个接口当作管理写入口（管理员改条目标题/状态）。
     // 公开站只有管理员能走到这里，但不能让管理操作顺手改掉站长的个人喜好：只放行 status / read。
-    if (isPublicSite && (typeof body.starred === "boolean" || typeof body.liked === "boolean")) {
+    if (isPublicSite && (typeof body.starred === "boolean" || typeof body.liked === "boolean" || body.opened === true)) {
       return c.json({ error: "公开站的收藏与点赞请用 /api/me/items/:id" }, 400);
     }
     // 写入片段与 /api/self/items/:id 共用同一份（见 itemsStateAssignments）：两条路径的状态永远同步。
@@ -3285,11 +3309,21 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   function upsertUserState(
     userId: number,
     itemId: number,
-    patch: { hidden?: boolean; starred?: boolean; liked?: boolean; read?: boolean },
+    patch: { hidden?: boolean; starred?: boolean; liked?: boolean; read?: boolean; opened?: boolean },
   ): void {
     const now = new Date().toISOString();
-    const cur = get<{ hidden: number; starred: number; liked: number; read_at: string | null }>(
-      "SELECT hidden, starred, liked, read_at FROM user_item_states WHERE user_id = ? AND item_id = ?",
+    const cur = get<{
+      hidden: number;
+      starred: number;
+      liked: number;
+      read_at: string | null;
+      opened_at: string | null;
+      starred_at: string | null;
+      liked_at: string | null;
+      hidden_at: string | null;
+      updated_at: string;
+    }>(
+      "SELECT hidden, starred, liked, read_at, opened_at, starred_at, liked_at, hidden_at, updated_at FROM user_item_states WHERE user_id = ? AND item_id = ?",
       userId,
       itemId,
     );
@@ -3297,15 +3331,46 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const starred = patch.starred ?? (cur?.starred === 1);
     const liked = patch.liked !== undefined ? patch.liked : cur?.liked === 1;
     const readAt = patch.read === undefined ? (cur?.read_at ?? null) : patch.read ? now : null;
+    // opened_at 仅在首次打开原文时记录，重复点击不覆盖；与手动标已读 (read_at) 完全解耦
+    const openedAt = patch.opened === true ? (cur?.opened_at ?? now) : (cur?.opened_at ?? null);
+    // 分字段行为时间戳：标已读不会刷新收藏/点赞/关闭的衰减时间；
+    // v54 升级前老行 *_at 为 NULL 时继承原 updated_at，防止首次标已读把历史收藏时间刷成「刚刚」
+    const starredAt =
+      patch.starred === undefined
+        ? (cur?.starred === 1 ? (cur.starred_at ?? cur.updated_at) : (cur?.starred_at ?? null))
+        : patch.starred
+          ? (cur?.starred === 1 ? (cur.starred_at ?? cur.updated_at) : now)
+          : null;
+    const likedAt =
+      patch.liked === undefined
+        ? (cur?.liked === 1 ? (cur.liked_at ?? cur.updated_at) : (cur?.liked_at ?? null))
+        : patch.liked
+          ? (cur?.liked === 1 ? (cur.liked_at ?? cur.updated_at) : now)
+          : null;
+    const hiddenAt =
+      patch.hidden === undefined
+        ? (cur?.hidden === 1 ? (cur.hidden_at ?? cur.updated_at) : (cur?.hidden_at ?? null))
+        : patch.hidden
+          ? (cur?.hidden === 1 ? (cur.hidden_at ?? cur.updated_at) : now)
+          : null;
     run(
-      "INSERT INTO user_item_states (user_id, item_id, hidden, starred, liked, read_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) " +
-        "ON CONFLICT(user_id, item_id) DO UPDATE SET hidden = excluded.hidden, starred = excluded.starred, liked = excluded.liked, read_at = excluded.read_at, updated_at = excluded.updated_at",
+      "INSERT INTO user_item_states (user_id, item_id, hidden, starred, liked, read_at, opened_at, starred_at, liked_at, hidden_at, updated_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(user_id, item_id) DO UPDATE SET " +
+        "hidden = excluded.hidden, starred = excluded.starred, liked = excluded.liked, " +
+        "read_at = excluded.read_at, opened_at = excluded.opened_at, " +
+        "starred_at = excluded.starred_at, liked_at = excluded.liked_at, hidden_at = excluded.hidden_at, " +
+        "updated_at = excluded.updated_at",
       userId,
       itemId,
       hidden ? 1 : 0,
       starred ? 1 : 0,
       liked ? 1 : 0,
       readAt,
+      openedAt,
+      starredAt,
+      likedAt,
+      hiddenAt,
       now,
     );
   }
@@ -3318,19 +3383,20 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     // 以前是「先写后查」：不存在的 id 直接抛 FK 违例，未捕获就是 500，
     // 调用方既不知道是「条目没了」还是「服务端炸了」。现在先查后写，稳定返回 404。
     if (!get("SELECT id FROM items WHERE id = ?", itemId)) return c.json({ error: "not found" }, 404);
-    const body = await jsonObject<{ starred?: boolean; liked?: boolean; status?: string; read?: boolean }>(c);
-    const patch: { hidden?: boolean; starred?: boolean; liked?: boolean; read?: boolean } = {};
+    const body = await jsonObject<{ starred?: boolean; liked?: boolean; status?: string; read?: boolean; opened?: boolean }>(c);
+    const patch: { hidden?: boolean; starred?: boolean; liked?: boolean; read?: boolean; opened?: boolean } = {};
     if (typeof body.starred === "boolean") patch.starred = body.starred;
     if (typeof body.liked === "boolean") patch.liked = body.liked;
     if (typeof body.read === "boolean") patch.read = body.read;
+    if (body.opened === true) patch.opened = true;
     if (body.status === "ignored") patch.hidden = true;
     else if (body.status === "active") patch.hidden = false;
     if (!Object.keys(patch).length) return c.json({ error: "nothing to update" }, 400);
     upsertUserState(userId, itemId, patch);
     // 写响应只回调用方自己的状态字段（审查必改第 8 条）：以前回整条 shape(row) + applyUserStates，
     // 于是「列表/详情里根本看不到这条」（软删、非 active、隐藏分类）的人也能从 PATCH 200 里读到全文。
-    const state = get<{ hidden: number; starred: number; liked: number; read_at: string | null }>(
-      "SELECT hidden, starred, liked, read_at FROM user_item_states WHERE user_id = ? AND item_id = ?",
+    const state = get<{ hidden: number; starred: number; liked: number; read_at: string | null; opened_at: string | null }>(
+      "SELECT hidden, starred, liked, read_at, opened_at FROM user_item_states WHERE user_id = ? AND item_id = ?",
       userId,
       itemId,
     );
@@ -3340,6 +3406,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       starred: state?.starred === 1,
       liked: state?.liked === 1,
       read: Boolean(state?.read_at),
+      opened: Boolean(state?.opened_at),
       hidden: state?.hidden === 1,
     });
   });

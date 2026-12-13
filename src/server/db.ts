@@ -895,6 +895,18 @@ const MIGRATIONS: MigrationEntry[] = [
    * 老库靠列存在性检查补列，回拨 user_version 重放时直接空转。
    */
   guarded((conn) => repairRunsDropsColumn(conn)),
+  /**
+   * v54：个性化排序信号纯净化 —— 拆离「点开原文 (`opened_at`)」与「手动标已读 (`read_at`)」，
+   * 并给 `user_item_states` 补齐分字段行为时间戳（`opened_at / starred_at / liked_at / hidden_at`）。
+   *
+   * 为什么必须拆开：
+   *   1. 此前点外链与「手动标已读 / 全部标已读」共用 `read_at`，批量标已读会把 +0.2 正信号混进分子；
+   *   2. 此前 `user_item_states` 只有行级 `updated_at`，标已读会刷新整行时间，扭曲收藏/点赞/关闭的衰减时间；
+   *      分字段时间戳让公开站与自建站按命中档位取精确行为时间衰减，同时消除了「无法区分取消与默认 0」的边界。
+   *
+   * 全部使用 PRAGMA table_info 守卫的 nullable TEXT 列，回拨 user_version 重放幂等安全。
+   */
+  guarded((conn) => repairPersonalizeSignalColumns(conn)),
 ];
 /**
  * 迁移链的段数 = 最新 user_version。
@@ -1096,6 +1108,12 @@ const REQUIRED_COLUMNS: { table: string; column: string }[] = [
   // 少了它「历史人工关闭项」就会被当成 AI 判噪整批删掉（审查必改第 1 条）。
   { table: "items", column: "ignored_by" },
   { table: "items", column: "deleted_at" },
+  // v54：点开原文与多用户分字段行为时间戳
+  { table: "items", column: "opened_at" },
+  { table: "user_item_states", column: "opened_at" },
+  { table: "user_item_states", column: "starred_at" },
+  { table: "user_item_states", column: "liked_at" },
+  { table: "user_item_states", column: "hidden_at" },
 ];
 
 function tableColumns(conn: DatabaseSync, table: string): string[] {
@@ -1302,6 +1320,24 @@ function repairRunsDropsColumn(conn: DatabaseSync): void {
 }
 
 /**
+ * v54：拆离「点开原文 (`opened_at`)」与「手动标已读 (`read_at`)」，
+ * 并给 `user_item_states` 补分字段行为时间戳（`opened_at / starred_at / liked_at / hidden_at`）。
+ * 幂等：逐列检查 `PRAGMA table_info`，表不存在时静默跳过，重放安全。
+ */
+function repairPersonalizeSignalColumns(conn: DatabaseSync): void {
+  if (tableExists(conn, "items")) {
+    const itemCols = tableColumns(conn, "items");
+    if (!itemCols.includes("opened_at")) conn.exec("ALTER TABLE items ADD COLUMN opened_at TEXT");
+  }
+  if (tableExists(conn, "user_item_states")) {
+    const stateCols = tableColumns(conn, "user_item_states");
+    for (const name of ["opened_at", "starred_at", "liked_at", "hidden_at"]) {
+      if (!stateCols.includes(name)) conn.exec(`ALTER TABLE user_item_states ADD COLUMN ${name} TEXT`);
+    }
+  }
+}
+
+/**
  * user_item_states.liked —— 公开站点赞信号（v40；v44 补列时也走这里）。
  *
  * 与 items.liked 同属 REQUIRED_COLUMNS，所以修复体必须也在 v44/v45 里跑一遍：
@@ -1386,6 +1422,8 @@ function structureRepairMigration(conn: DatabaseSync): void {
   // runs.drops：分环节丢弃计数（见 RunDrops）。老库靠这里补列，不推进 user_version ——
   // 它只是「让 /api/runs 能解释自己」，缺了不影响任何写入，天然可重放。
   repairRunsDropsColumn(conn);
+  // v54：点开原文与多用户分字段行为时间戳
+  repairPersonalizeSignalColumns(conn);
 }
 
 /**

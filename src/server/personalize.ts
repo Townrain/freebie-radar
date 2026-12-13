@@ -1,69 +1,108 @@
 import { all, dbRevision } from "./db.ts";
+import { clusterOfCategory } from "./rank/clusters.ts";
 
 /**
- * P1 个性化重排：只读查库 + 纯计算，不写库、不动召回、不动打分。
+ * P2 个性化重排：只读查库 + 纯计算，不写库、不动召回、不动打分。
  *
- * 曝光位置从 `user_push_logs.item_ids` 反推：一次推送里第 i 个条目就是第 i 位曝光（0 起）。
- * 行为来自两处，按站点形态与登录态取：
- *   公开站 → user_item_states（收藏 / 点赞 / 打开原文 / 关闭）；
- *   自建站 → 未登录时是 items 全局列，已登录时是「items 全局列 ∪ 该用户的 user_item_states」
- *            （写侧按登录态分流，读侧必须并集，否则匿名期的偏好一登录就丢；
- *             并集必须**按字段**合并，不能整行取一侧——理由见 mergeBehaviorRows 的注释）。
+ * 核心算法（相对 P1 的升级）：
+ *   1. PBM 归一化位置去偏：w_norm(p, N) = (1 / log2(2 + p)) / mean(1 / log2(2 + 0..N-1))，
+ *      任意批长下均值恒为 1.0；分子不加权、分母按曝光倾向加权，后排点击得到合理反偏抬升，
+ *      修正 P1 分子分母同乘 1/(1+p) 放大首位马太效应的反方向缺陷。
+ *   2. 7 同质兴趣簇 + 两级 Leave-One-Out 经验贝叶斯收缩：
+ *      拆开 `CATEGORY_GROUPS` 里混杂 13 类的 `freebie` 大桶；细分类向「同簇兄弟先验」收缩，
+ *      兄弟先验向用户经验均值收缩，彻底避免双重计数与小样本单次收藏撞顶。
+ *   3. 正负双通道连续经验贝叶斯映射：
+ *      正通道（收藏 1.0 / 点赞 0.5 / 点开原文 opened_at 0.2，取最高档）使用 C¹ 平滑有界偏好比
+ *      （r ≥ 1 走 log₂(r)，r < 1 走 (r-1)/ln 2 防未碰分类 15 条曝光即砸穿 0.85 地板）；
+ *      负通道（用户手动关闭 hidden / ignored_at 非空）以 `qBase = posRamp × (totalNeg / totalExp)`
+ *      作为经验贝叶斯先验基线，仅惩罚高于用户日常关闭习惯的超额关闭率，使活跃混合用户因子中位数
+ *      锚定在 1.00 附近，同时在纯负反馈（posRamp = 0）下未关闭分类严格停在 1.000。
+ *   4. 低基数多因子融合（category + kind + obtain）：
+ *      仅对真实存在基础区分度的维度分配权重（默认 0.60 / 0.20 / 0.20，无区分度维度自动归零并重归一化），
+ *      不让单类 UCB 或全员等值负反馈稀释其他维度。
+ *   5. `(source_id, cluster, day)` 无状态连续门控：
+ *      按来源×同质簇×日单位折算关闭率，30 天衰减 + (+1/+10) 收缩，rate ∈ [15%, 30%] 线性映射
+ *      gate ∈ [1.0, 0.80]；踩综合源里的 game/lottery 不连坐同源 ai/vps，无新曝光自动恢复。
+ *   6. Gamma-Poisson UCB 轻量探索 + 列表级贪心多样性打散：
+ *      低曝光且无负反馈的细分类获得温和确定性探索加成（随衰减自动重探索，不需永久毕业状态机）；
+ *      ≥ 3 类候选池启用温和同类别/同来源贪心去冗余，防单日热点刷屏。
  *
- * 没有任何行为或曝光样本太少的用户算不出偏好，返回空 Map —— 调用方据此保持原顺序，
- * 这是「默认关闭 / 未登录 / 无行为时逐条一致」的保证。
+ * 曝光来源与行为源仍按站点形态与登录态分流（`user_push_logs` 仅认 `ok = 1` 投递成功记录，
+ * 跨日志同一条目按单次曝光去重，同日优先保留批长更大的记录）：
+ *   公开站 → user_push_logs / user_item_states；
+ *   自建站 → digests / (未登录: items 全局列；已登录: items 全局列 ∪ user_item_states 按字段合并)。
+ *
+ * 没有任何行为或曝光样本太少的用户返回非激活 Profile / 空 Map —— 调用方据此保持原顺序，
+ * 守住「默认关闭 / 未登录 / 无行为时逐条一致」的红线。
  */
 
 const DAY_MS = 86_400_000;
-/** 只用最近 60 天的推送日志算偏好：更早的曝光与当前兴趣关联太弱 */
+/** 只用最近 60 天的曝光日志算偏好（与 retention.pushLogDays 默认 60 天对齐） */
 const WINDOW_DAYS = 60;
 /** 行为与曝光统一 30 天半衰期 */
 const HALF_LIFE_DAYS = 30;
-/** 缓存 TTL：正常请求不会每秒重扫一遍推送日志 */
+/** 缓存 TTL：正常请求不会每秒重扫一遍日志 */
 const CACHE_TTL_MS = 60_000;
 /** 去重后曝光条目不足这个数就认为样本太少，不做个性化（冷启动抖动） */
 const MIN_EXPOSURE_ITEMS = 20;
-/** 单个分类的去重曝光样本不足这个数时该分类保持 1.0 */
+/** 单个分类（或其所属同质簇）的去重曝光样本不足这个数时不单独出偏好 */
 const MIN_CATEGORY_ITEMS = 5;
-/** 倍数钳制区间：个人偏好只允许微调排序，不能把列表翻个底朝天 */
+/** 零活跃保护：衰减后总有效行为证据低于此值时跳过个性化 */
+const MIN_TOTAL_ACTIVITY = 0.5;
+
+/** 偏好因子钳制区间 */
 export const MIN_MULTIPLIER = 0.85;
 export const MAX_MULTIPLIER = 1.15;
-/**
- * 比值到倍数的阻尼。pref 是 0~1 量级的小数，直接拿 ratio 当倍数会立刻撞上下限
- * （±15% 的区间就失去区分度），折半后常见比值仍落在区间内。
- */
-const RATIO_DAMPING = 0.5;
-/** 全局加权平均非正时的分母兜底：否则「被关闭多的分类」会因符号翻转被抬高 */
-const MIN_BASELINE = 0.01;
+/** 叠加来源门控后的总因子下限（避免压死条目出现机会） */
+export const MIN_TOTAL_MULTIPLIER = 0.80;
+
+/** 两级经验贝叶斯收缩强度（等效归一化曝光数） */
+const ALPHA_CLUSTER = 25;
+const ALPHA_CAT = 15;
+const ALPHA_FACTOR = 25;
+/** 正通道总体活跃度平滑斜坡，防止极少量衰减残差被比值放大 */
+const POS_ACTIVITY_PRIOR = 0.5;
+/** 负通道超额关闭率的对数映射增益 */
+const NEG_GAIN = 4.0;
+/** 偏好比映射到乘子的斜率：正侧 2x → +1.0 对应 1.15，负侧 C¹ 线性延拓防未碰分类过早触底 */
+const FACTOR_SLOPE = 0.15;
+
+/** 多因子基础权重（仅在对应维度存在非零区分度时参与并重归一化） */
+const WEIGHT_CATEGORY = 0.60;
+const WEIGHT_KIND = 0.20;
+const WEIGHT_OBTAIN = 0.20;
+
+/** 来源×兴趣簇连续门控参数（(source_id, cluster, day) 单位） */
+const GATE_PRIOR_NUM = 1;
+const GATE_PRIOR_DEN = 10;
+const GATE_LOW_RATE = 0.15;
+const GATE_RATE_SPAN = 0.15;
+const GATE_MAX_DROP = 0.20;
+
+/** Gamma-Poisson UCB 轻量探索（仅作用于低有效曝光且无关闭记录的细分类） */
+const UCB_EXPOSURE_THRESHOLD = 8;
+const UCB_BETA = 0.25;
+const MAX_UCB_LOG_BONUS = 0.25;
+
+/** 列表级贪心多样性打散（仅在候选池包含 ≥ 3 个不同细分类时生效） */
+const DIVERSITY_MIN_CATEGORIES = 3;
+const DIVERSITY_CAT_DECAY = 0.96;
+const DIVERSITY_SRC_DECAY = 0.98;
+const DIVERSITY_MAX_STEPS = 3;
+
 const STARRED_WEIGHT = 1;
 const LIKED_WEIGHT = 0.5;
-const READ_WEIGHT = 0.2;
+const OPENED_WEIGHT = 0.2;
 const HIDDEN_WEIGHT = -0.5;
 /** SQLite 单条语句的参数上限远大于此，分块只是避免极端用户把 IN 列表撑爆 */
 const MAX_IN_PARAMS = 400;
 
 /**
- * 自建站（selfhost）没有登录用户，个人状态落在 items 全局列上，
- * 也没有个人推送日志。用 0 当哨兵 userId，让两种站点形态共用同一套计算：
- *   行为源：items（starred / liked / read_at / status）
- *   曝光源：digests（全局日报，item_ids 同样是有序 JSON）
- * 公开站仍然走 user_item_states / user_push_logs，互不影响。
- *
- * 自建站一旦开了登录，写侧会按「有没有登录」分流：匿名期 PATCH 写 items 全局列，
- * 登录后写 /api/me → user_item_states。所以自建站 + 真实 userId 的行为源是两处的并集
- * （见 loadBehaviorWeights）；哨兵 0 只读 items，公开站只读 user_item_states。
- *
- * 为什么哨兵取 0 是安全的（而不是碰巧）：users 的建表 DDL 带 `CHECK (id > 0)`（src/server/db.ts
- * 的 v28 建表与 v41/v44 的 users 重建两处），所以**真实用户 id 不可能为 0**，哨兵不会与任何
- * 真实用户撞键、串台 —— 靠约束保证不可达，不依赖「AUTOINCREMENT 从 1 起」这个 schema 实现细节
- * （后者只是不自增 0，显式 `INSERT ... id = 0` 照样写得进去；审查 P2-d 实测过一次）。
- * 范围说明：约束随建表 DDL 落地，新库与跑过 users 重建（v41/v44）的库都带上；
- * 在加约束之前建好、且结构完好因此没被重建的老库，要等下一次重建才会有。
- * 之所以不把哨兵换成负数：会牵动 routes.ts 与一大片测试，收益只有「少一条 CHECK」。
+ * 自建站（selfhost）哨兵 userId = 0。
+ * users 建表 DDL 带 `CHECK (id > 0)`（db.ts v28 / v41 / v44），物理保证不与真实用户撞键。
  */
 export const SELFHOST_USER_ID = 0;
 
-/** 是否为自建模式的哨兵 userId。 */
 function isSelfhost(userId: number): boolean {
   return userId === SELFHOST_USER_ID;
 }
@@ -73,32 +112,57 @@ export function timeDecay(ageDays: number): number {
   return 0.5 ** (Math.max(0, ageDays) / HALF_LIFE_DAYS);
 }
 
-/** 位置权重：推送里越靠前权重越高。position 从 0 起：第 1 位 1.0、第 12 位（position=11）1/12。 */
-export function positionWeight(position: number): number {
-  return 1 / (1 + Math.max(0, position));
+const normCache = new Map<number, number>();
+
+function batchMeanRawPropensity(batchSize: number): number {
+  const n = Math.max(1, Math.floor(batchSize));
+  const cached = normCache.get(n);
+  if (cached !== undefined) return cached;
+  let sum = 0;
+  for (let i = 0; i < n; i += 1) sum += 1 / Math.log2(2 + i);
+  const mean = sum / n;
+  if (normCache.size < 256) normCache.set(n, mean);
+  return mean;
 }
 
 /**
- * 一条状态行的行为权重：收藏 1.0 > 点赞 0.5 > 关闭 -0.5 > 打开过原文 0.2。
- * 「取最大值不叠加」：收藏的人多半也点开过，相加会把收藏虚增成 1.2，
- * 所以按上面的优先级只取一个，未命中返回 0。
+ * PBM 归一化位置曝光倾向（position 从 0 起；默认按 18 条批长归一化）。
  *
- * 注意这不是「取最大值」：关闭(-0.5) 排在打开(+0.2) 之前，是**否决位**——
- * 先点开、再关掉是最常见的负反馈路径，若让 read 先命中，这类条目会白拿 +0.2，
- * 偏好方向整个反转，用户明确表示不想要的分类反而被抬到上限。
+ * 任意批长 N 下均值恒为 1.0，使曝光分母与正证据分子保持同一量纲：
+ *   - 靠前位置（如第 1 位）倾向值高，分母曝光成本更大；
+ *   - 靠后位置（如第 12/18 位）倾向值低，用户仍愿意点击/收藏说明真实兴趣更强，
+ *     除以更小分母后获得合理的反偏抬升（与 P1 放大首位偏置的方向相反）。
  */
-export function behaviorWeight(state: { starred: number; liked?: number; read_at: string | null; hidden: number }): number {
+export function positionWeight(position: number, batchSize = 18): number {
+  const p = Math.max(0, position);
+  const raw = 1 / Math.log2(2 + p);
+  return raw / batchMeanRawPropensity(batchSize);
+}
+
+/**
+ * 一条状态行的行为权重：收藏 1.0 > 点赞 0.5 > 关闭 -0.5 > 点开原文(opened_at) 0.2。
+ *
+ * - 取最高优先级档位、不累加；
+ * - 关闭(-0.5) 排在点开原文(+0.2) 之前作为否决位（先点开再关掉必须判负）；
+ * - 仅认 `opened_at`（点击外链打开原文），不再认纯手动标已读 `read_at`（防止一键「全部标已读」污染正信号）。
+ */
+export function behaviorWeight(state: {
+  starred: number;
+  liked?: number;
+  opened_at?: string | null;
+  read_at?: string | null;
+  hidden: number;
+}): number {
   if (state.starred === 1) return STARRED_WEIGHT;
   if (state.liked === 1) return LIKED_WEIGHT;
   if (state.hidden === 1) return HIDDEN_WEIGHT;
-  if (state.read_at) return READ_WEIGHT;
+  if (state.opened_at) return OPENED_WEIGHT;
   return 0;
 }
 
 /**
- * 解析一次推送的 item_ids。
- * 同一次推送里重复的条目（攒批重试时出现过）按「保留首次出现的位置」处理：
- * 后面的重复既不算独立曝光，也不能占位，否则同一条会被位置权重加两次。
+ * 解析一次推送/日报的 item_ids。
+ * 同一次记录里的重复条目保留首次出现的位置，避免位置权重被重复计算。
  */
 export function parseExposureIds(raw: string): number[] {
   let parsed: unknown;
@@ -119,30 +183,45 @@ export function parseExposureIds(raw: string): number[] {
   return ids;
 }
 
-type CacheEntry = { revision: string; at: number; multipliers: Map<string, number> };
+export type PreferenceProfile = {
+  /** 是否存在可区分的个人偏好；false 时调用方必须原样返回列表 */
+  active: boolean;
+  /** 每个细分类的纯类别偏好倍数（[0.85, 1.15]，恰好 1.0 不写入） */
+  categoryMultipliers: Map<string, number>;
+  /** 每个达标细分类的对数偏好比（含低曝光 UCB 温和加成） */
+  categoryLogRatio: Map<string, number>;
+  /** 每个达标同质兴趣簇的对数偏好比（供极低曝光/未见细分类继承簇偏好） */
+  clusterLogRatio: Map<string, number>;
+  /** 内容形态 (kind) 对数偏好比 */
+  kindLogRatio: Map<string, number>;
+  /** 获取方式 (obtain) 对数偏好比 */
+  obtainLogRatio: Map<string, number>;
+  /** `(source_id, cluster)` 连续门控系数（仅存 < 1.0 的条目，区间 [0.80, 1.0)） */
+  sourceClusterGates: Map<string, number>;
+};
 
-/**
- * 缓存键 = 两个口径维度的**元组**：userId × 是否允许日报回落（即曝光源口径）。
- * 同一个 userId 在不同口径下算出来的是两套倍数（自建站会回落到 digests），
- * 不能共用条目，否则先算的那个会把结果借给另一个。
- *
- * 为什么不是字符串拼接：`${userId}:${flag ? "fallback" : "push"}` 这种写法把「维度」压成一个
- * 无类型的字符串，将来加第三个口径维度时只要忘了拼进去，两个不同口径就会落到同一个键上
- * 而**没有任何编译错误**（审查 P2-c）。用会类型检查的元组后，维度是键的一部分、加参数必须改
- * 键构造函数本身；再往内层加维度也只需要动 buildCacheKey 一处。
- * 失效语义不变：仍是 dbRevision + CACHE_TTL_MS（见 buildCategoryMultipliers）。
- */
+function emptyProfile(): PreferenceProfile {
+  return {
+    active: false,
+    categoryMultipliers: new Map(),
+    categoryLogRatio: new Map(),
+    clusterLogRatio: new Map(),
+    kindLogRatio: new Map(),
+    obtainLogRatio: new Map(),
+    sourceClusterGates: new Map(),
+  };
+}
+
+type CacheEntry = { revision: string; at: number; profile: PreferenceProfile };
+
 const cache = new Map<string, CacheEntry>();
 
-/**
- * 构造缓存键（单点，只此一处拼键）。
- *
- * 用 JSON 序列化数组当键：它对分隔符与类型都无歧义（`JSON.stringify([0, false])` 与
- * `JSON.stringify([0, "false"])` 不同），比手写分隔符安全；参数表由类型系统约束，
- * 加维度 = 改这一个函数 + 调用点，漏维度会变成编译错误而不是静默命中错误的条目。
- */
 function buildCacheKey(userId: number, allowDigestFallback: boolean): string {
   return JSON.stringify([userId, allowDigestFallback] satisfies [number, boolean]);
+}
+
+function gateMapKey(sourceId: string, cluster: string): string {
+  return `${sourceId}\u0000${cluster}`;
 }
 
 /** 测试与排查用：正常请求靠 dbRevision + TTL 自动失效。 */
@@ -151,37 +230,109 @@ export function clearPersonalizeCache(): void {
 }
 
 /**
+ * 构建用户完整多因子偏好档案（带 dbRevision + 60s TTL 缓存）。
+ *
+ * @param allowDigestFallback 个人推送日志为空时，是否回落到全局日报（自建站传 true，公开站传 false）。
+ */
+export function buildPreferenceProfile(
+  userId: number,
+  now = Date.now(),
+  allowDigestFallback = isSelfhost(userId),
+): PreferenceProfile {
+  const revision = dbRevision();
+  const key = buildCacheKey(userId, allowDigestFallback);
+  const hit = cache.get(key);
+  if (hit && hit.revision === revision && Date.now() - hit.at < CACHE_TTL_MS) return hit.profile;
+  const profile = computePreferenceProfile(userId, now, allowDigestFallback);
+  cache.set(key, { revision, at: Date.now(), profile });
+  return profile;
+}
+
+/**
  * 每个 category 的偏好倍数（0.85 ~ 1.15）。
  * 返回空 Map 表示「没有可用偏好」，调用方必须保持原顺序。
- *
- * @param allowDigestFallback 个人推送日志为空时，是否回落到全局日报。
- *   自建站传 true：它跑的是全局日报，从不写 user_push_logs；
- *   即使自建站开了登录，登录用户也不会有个人推送日志，不回落到 digests 就永远算不出偏好。
- *   公开站传 false（默认）：公开站的个性化燃料就是个人推送，没有就是没有。
- *   哨兵 userId(0) 恒用 digests，与此参数无关。
- *   行为源由「站点形态 + userId」决定，站点形态就用本参数判定（调用方 selfhost 传 true）：
- *     哨兵 0          → items 全局列
- *     自建站 + 真实 id → items 全局列 ∪ 该用户 user_item_states
- *     公开站 + 真实 id → 该用户 user_item_states
  */
 export function buildCategoryMultipliers(
   userId: number,
   now = Date.now(),
   allowDigestFallback = isSelfhost(userId),
 ): Map<string, number> {
-  const revision = dbRevision();
-  const key = buildCacheKey(userId, allowDigestFallback);
-  const hit = cache.get(key);
-  if (hit && hit.revision === revision && Date.now() - hit.at < CACHE_TTL_MS) return hit.multipliers;
-  const multipliers = computeMultipliers(userId, now, allowDigestFallback);
-  cache.set(key, { revision, at: Date.now(), multipliers });
-  return multipliers;
+  return buildPreferenceProfile(userId, now, allowDigestFallback).categoryMultipliers;
 }
 
-function computeMultipliers(userId: number, now: number, allowDigestFallback: boolean): Map<string, number> {
+type BucketAcc = { pos: number; neg: number; exp: number; items: Set<number> };
+type GateUnitAcc = { dayDecay: number; items: Set<number>; negDecayByItem: Map<number, number> };
+
+function ensureAcc(map: Map<string, BucketAcc>, key: string): BucketAcc {
+  let acc = map.get(key);
+  if (!acc) {
+    acc = { pos: 0, neg: 0, exp: 0, items: new Set<number>() };
+    map.set(key, acc);
+  }
+  return acc;
+}
+
+function addEvidence(acc: BucketAcc, itemId: number, pos: number, neg: number, exp: number): void {
+  acc.pos += pos;
+  acc.neg += neg;
+  acc.exp += exp;
+  acc.items.add(itemId);
+}
+
+/**
+ * C¹ 平滑有界偏好比映射：
+ *   - r ≥ 1：log₂(r)（2x 对应 +1.0，对数压缩防热门类虚高）；
+ *   - 0 ≤ r < 1：(r - 1) / ln(2)（在 r = 1 处与 log₂(r) 共享值 0 与导数 1/ln(2)，且下界有界为 -1.4427，
+ *     避免 15–20 条未碰分类直接砸穿 0.85 地板而与主动关闭的分类混成同一端点）。
+ */
+function ratioToLogScore(ratio: number): number {
+  const x = Math.max(ratio, 1e-4);
+  return x >= 1 ? Math.log2(x) : (x - 1) / Math.LN2;
+}
+
+/** 单维度（kind / obtain）对称经验贝叶斯偏好比（与分类维共享同一套正负基线口径）。 */
+function computeFlatDimensionLogRatios(
+  stats: Map<string, BucketAcc>,
+  minItems: number,
+  alpha: number,
+  posRamp: number,
+  muPos: number,
+  qBase: number,
+  hasPos: boolean,
+  hasNeg: boolean,
+): Map<string, number> {
+  const raw = new Map<string, number>();
+  let lowest = Number.POSITIVE_INFINITY;
+  let highest = Number.NEGATIVE_INFINITY;
+  for (const [key, acc] of stats) {
+    if (acc.items.size < minItems || acc.exp <= 0) continue;
+    let ellPos = 0;
+    if (hasPos && muPos > 0) {
+      const rate = (acc.pos + alpha * muPos) / (acc.exp + alpha);
+      ellPos = posRamp * ratioToLogScore(rate / muPos);
+    }
+    let ellNeg = 0;
+    if (hasNeg) {
+      const q = (acc.neg + alpha * qBase) / (acc.exp + alpha);
+      ellNeg = Math.log2(1 + NEG_GAIN * Math.max(0, q - qBase));
+    }
+    const delta = ellPos - ellNeg;
+    if (!Number.isFinite(delta)) continue;
+    raw.set(key, delta);
+    lowest = Math.min(lowest, delta);
+    highest = Math.max(highest, delta);
+  }
+  // 单一值或全部相同时无区分度，返回空 Map 避免稀释其他维度权重
+  if (raw.size < 2 || highest - lowest < 1e-6) return new Map();
+  const out = new Map<string, number>();
+  for (const [key, delta] of raw) {
+    if (Math.abs(delta) > 1e-6) out.set(key, delta);
+  }
+  return out;
+}
+
+function computePreferenceProfile(userId: number, now: number, allowDigestFallback: boolean): PreferenceProfile {
   const since = new Date(now - WINDOW_DAYS * DAY_MS).toISOString();
-  // 首页：个人推送日志（公开站唯一口径）。
-  // 自建站的哨兵没有个人日志，登录用户也通常没有——这两种情况才回落到全局日报。
   const recentDigests = () =>
     all<{ item_ids: string; created_at: string }>(
       "SELECT item_ids, created_at FROM digests WHERE (kind IS NULL OR kind = 'daily') AND created_at >= ? ORDER BY created_at DESC",
@@ -190,208 +341,312 @@ function computeMultipliers(userId: number, now: number, allowDigestFallback: bo
   let logs = isSelfhost(userId)
     ? recentDigests()
     : all<{ item_ids: string; created_at: string }>(
-        "SELECT item_ids, created_at FROM user_push_logs WHERE user_id = ? AND created_at >= ? ORDER BY created_at DESC",
+        // 仅统计实际投递成功（ok = 1）的推送日志，失败推送用户并未真正看到，不得稀释冷启动与曝光分母
+        "SELECT item_ids, created_at FROM user_push_logs WHERE user_id = ? AND ok = 1 AND created_at >= ? ORDER BY created_at DESC",
         userId,
         since,
       );
   if (!logs.length && allowDigestFallback && !isSelfhost(userId)) logs = recentDigests();
 
-  const exposures: { itemId: number; weight: number }[] = [];
-  const exposed = new Set<number>();
+  // 按条目去重曝光：同一条目同时进入 instant + daily 等多次推送时，用户行为表仅存 1 份状态，
+  // 若逐条重复累加会把单次行为放大成 2×/3×；同日优先保留批长更大的记录（如日报位置分布），跨日保留较新记录（logs 已倒序）。
+  const exposureByItem = new Map<number, { itemId: number; wPos: number; dExp: number; day: string; batchSize: number }>();
   for (const log of logs) {
     const ids = parseExposureIds(log.item_ids);
-    if (!ids.length) continue; // 摘要类日志 item_ids 为空，没有位置信息
+    if (!ids.length) continue;
     const at = Date.parse(log.created_at);
-    const decay = timeDecay(Number.isFinite(at) ? (now - at) / DAY_MS : 0);
+    const dExp = timeDecay(Number.isFinite(at) ? (now - at) / DAY_MS : 0);
+    const day = (log.created_at || "").slice(0, 10) || "unknown";
+    const batchSize = ids.length;
     ids.forEach((itemId, position) => {
-      exposures.push({ itemId, weight: positionWeight(position) * decay });
-      exposed.add(itemId);
+      const existing = exposureByItem.get(itemId);
+      if (!existing || (existing.day === day && batchSize > existing.batchSize)) {
+        exposureByItem.set(itemId, { itemId, wPos: positionWeight(position, batchSize), dExp, day, batchSize });
+      }
     });
   }
-  if (exposed.size < MIN_EXPOSURE_ITEMS) return new Map();
+  if (exposureByItem.size < MIN_EXPOSURE_ITEMS) return emptyProfile();
 
-  const ids = [...exposed];
-  // 自建站的站点形态就是 allowDigestFallback=true（routes 在 selfhost 下传 true），
-  // 这里不新增站点参数：加参数要改 routes.ts，与并行的改动撞车。
-  const behaviors = loadBehaviorWeights(userId, ids, now, isSelfhost(userId) || allowDigestFallback);
-  const categories = loadCategories(ids);
+  const exposures = [...exposureByItem.values()];
+  const ids = [...exposureByItem.keys()];
+  const behaviors = loadBehaviorEvidence(userId, ids, now, isSelfhost(userId) || allowDigestFallback);
+  const features = loadItemFeatures(ids);
 
-  type Acc = { sum: number; weight: number; items: Set<number> };
-  const stats = new Map<string, Acc>();
-  let totalSum = 0;
-  let totalWeight = 0;
+  const catStats = new Map<string, BucketAcc>();
+  const clusterStats = new Map<string, BucketAcc>();
+  const kindStats = new Map<string, BucketAcc>();
+  const obtainStats = new Map<string, BucketAcc>();
+  const gateUnits = new Map<string, GateUnitAcc>();
+
+  let totalPos = 0;
+  let totalNeg = 0;
+  let totalExp = 0;
+
   for (const exposure of exposures) {
-    const category = categories.get(exposure.itemId);
-    if (!category) continue; // 已删除 / 没有分类的条目不计入任何类别
-    totalSum += (behaviors.get(exposure.itemId) ?? 0) * exposure.weight;
-    totalWeight += exposure.weight;
-    const acc = stats.get(category) ?? { sum: 0, weight: 0, items: new Set<number>() };
-    acc.sum += (behaviors.get(exposure.itemId) ?? 0) * exposure.weight;
-    acc.weight += exposure.weight;
-    acc.items.add(exposure.itemId);
-    stats.set(category, acc);
-  }
-  if (totalWeight <= 0) return new Map();
-  // 一条行为都没有（只有曝光）时所有倍数会被压成同一个下限，那不是偏好而是噪声：
-  // 直接返回空 Map，保证「无行为用户」与改动前逐条一致。
-  if (totalSum === 0) return new Map();
+    const feat = features.get(exposure.itemId);
+    if (!feat?.category) continue;
+    const cluster = clusterOfCategory(feat.category)!;
+    const ev = behaviors.get(exposure.itemId);
+    // 若用户近期与较早曝光的条目产生了新交互，按较晚时间算其有效曝光衰减，避免 s/e 超过 1/w_norm 虚高
+    const dEff = ev?.hasAction ? Math.max(exposure.dExp, ev.decay) : exposure.dExp;
+    const exp = exposure.wPos * dEff;
+    const pos = ev ? ev.pos : 0;
+    const neg = ev ? ev.neg : 0;
 
-  const means = new Map<string, number>();
-  let maxMagnitude = 0;
-  for (const [category, acc] of stats) {
-    if (acc.items.size < MIN_CATEGORY_ITEMS || acc.weight <= 0) continue;
-    const mean = acc.sum / acc.weight;
-    if (!Number.isFinite(mean)) continue;
-    means.set(category, mean);
-    maxMagnitude = Math.max(maxMagnitude, Math.abs(mean));
-  }
-  if (!means.size || maxMagnitude <= 0) return new Map();
+    totalPos += pos;
+    totalNeg += neg;
+    totalExp += exp;
 
-  /**
-   * 正负两半用不同的参照：
-   * - 有正行为时沿用「比值」口径（偏好 / 全局加权均值），保持既有标定与数值不变；
-   * - 只有负反馈时（自建站最常见的用法：关掉不想看的分类）全局均值是负数，
-   *   再用它当分母会让所有分类一起撞下限、被「无区分度」判空，个性化静默失效。
-   *   这一支改用「最强烈的那个信号」当量纲：最强的负反馈落在下限，零行为停在 1.0。
-   *
-   * ⚠️ 已知缺陷（审查 P2-a/P2-b，**保持现状不动**）：这两支的 baseline **不是同一个量纲**，
-   * 切换点附近不连续。改它等于改数值标定（会动到既有调参），所以这里只承认、不修。
-   *
-   * 实测（tests/personalize.test.ts 里标题以「R1：」开头的三条用例钉住的就是下面这几条，改标定会让它们红）：
-   *   1) 无区分度 → 突变出倍数：单分类 24 条点赞（只有曝光、一类行为）返回**空 Map**；
-   *      只再加 **1 个**全关闭分类（12 条 ignored）后，正反馈分类直接从「无」变成 **1.1500**（撞上限）
-   *      并留在 1.15 —— 同一批正反馈数据，倍数集合被另一类的出现从 ∅ 掀到上限。
-   *   2) 走同一支也会跳：收藏档(12) + 零行为分类(12) + 全关闭分类(12)，收藏发生时间 29 天前 →
-   *      零行为分类 = 0.85；把发生时间挪到 31 天前（收藏的衰减让 globalMean 跨到负数侧）→
-   *      零行为分类变 **1.00**（从 Map 里消失）。同一份数据、只差 2 天的衰减，零行为分类的倍数断了 0.15。
-   *   3) 量纲来源也不同：正支 baseline = max(globalMean, 0.01)（比值口径，通常 ≪ 各分类均值），
-   *      负支 baseline = maxMagnitude（= 最强的那一个分类均值，约等于钳制区间的半径）。
-   *      所以 globalMean 跨零时，分母会从 ~1e-2 量级跳到 maxMagnitude 量级。
-   *
-   * 结论：断点两侧都是合法输出（空 Map / 钳到区间端点），调用方不会崩，只是「同一批数据换个
-   * 邻居分类就换了个倍数」。真要修得重做标定（例如统一成 maxMagnitude，或让正支也用绝对量纲），
-   * 那是另一个 issue；在那之前动这里的数字，必须先改 tests/personalize.test.ts 里的 R1 用例。
-   */
-  const globalMean = totalSum / totalWeight;
-  const positive = globalMean > 0;
-  const baseline = positive ? Math.max(globalMean, MIN_BASELINE) : maxMagnitude;
-  const multipliers = new Map<string, number>();
-  // 没有进入 means 的分类（样本不足 5 条）保持 1.0，必须计入区分度判断，
-  // 否则「只有一个分类达标」会被误判成「全部相同」而返回空 Map。
-  let lowest = 1;
-  let highest = 1;
-  for (const [category, mean] of means) {
-    const ratio = mean / baseline;
-    // 正半区：ratio=1 是「和全局一样」→ 1.0；负半区：ratio 已经是 ≤0，直接用 1 + ratio*damping
-    const multiplier = clampMultiplier(positive ? 1 + (ratio - 1) * RATIO_DAMPING : 1 + ratio * RATIO_DAMPING);
-    lowest = Math.min(lowest, multiplier);
-    highest = Math.max(highest, multiplier);
-    // 恰好 1.0 不写进 Map：调用方把「缺失」和「1.0」当作同一件事
-    if (Math.abs(multiplier - 1) > 1e-9) multipliers.set(category, multiplier);
+    addEvidence(ensureAcc(catStats, feat.category), exposure.itemId, pos, neg, exp);
+    addEvidence(ensureAcc(clusterStats, cluster), exposure.itemId, pos, neg, exp);
+    if (feat.kind && feat.kind !== "noise") {
+      addEvidence(ensureAcc(kindStats, feat.kind), exposure.itemId, pos, neg, exp);
+    }
+    if (feat.obtain) {
+      addEvidence(ensureAcc(obtainStats, feat.obtain), exposure.itemId, pos, neg, exp);
+    }
+
+    if (feat.source_id) {
+      const uKey = `${feat.source_id}\u0000${cluster}\u0000${exposure.day}`;
+      // 单位衰减取 max(曝光衰减, 关闭衰减)，严格保证 0 <= unitDislike / k <= unit.dayDecay，避免延迟关闭让分子超过分母
+      const unitDecay = neg > 0 ? Math.max(exposure.dExp, neg) : exposure.dExp;
+      let unit = gateUnits.get(uKey);
+      if (!unit) {
+        unit = { dayDecay: unitDecay, items: new Set<number>(), negDecayByItem: new Map<number, number>() };
+        gateUnits.set(uKey, unit);
+      } else {
+        unit.dayDecay = Math.max(unit.dayDecay, unitDecay);
+      }
+      unit.items.add(exposure.itemId);
+      if (neg > 0) {
+        unit.negDecayByItem.set(exposure.itemId, Math.max(unit.negDecayByItem.get(exposure.itemId) ?? 0, neg));
+      }
+    }
   }
-  // 所有类别的倍数相同时（例如全域同等偏好）没有区分度，返回空 Map 保持原顺序，
-  // 否则「统一 ×1.15」也会把 sort=newest 的列表按分数重排一遍。
-  if (highest - lowest < 1e-9) return new Map();
-  return multipliers;
+
+  if (totalExp <= 0 || totalPos + totalNeg < MIN_TOTAL_ACTIVITY) return emptyProfile();
+
+  const hasPos = totalPos > 1e-9;
+  const hasNeg = totalNeg > 1e-9;
+  const muPos = hasPos ? totalPos / totalExp : 0;
+  const posRamp = hasPos ? totalPos / (totalPos + POS_ACTIVITY_PRIOR) : 0;
+  // 负通道经验贝叶斯先验基线：
+  //   - 纯负反馈（posRamp = 0）时 qBase = 0 → 未关闭分类严格停在 1.000；
+  //   - 混合正负反馈（posRamp → 1）时 qBase → 用户自身平均关闭率 → 仅惩罚「高于本人常规关闭习惯的超额关闭」，
+  //     避免把日常关闭习惯当成全域降权而使活跃用户因子中位数下沉到 0.88。
+  const qBase = hasNeg ? posRamp * (totalNeg / totalExp) : 0;
+
+  // 1) 同质兴趣簇级对数偏好比（供未独立估计的细分类继承所属簇偏好）
+  const clusterLogRatio = new Map<string, number>();
+  for (const [cluster, acc] of clusterStats) {
+    if (acc.items.size < MIN_CATEGORY_ITEMS || acc.exp <= 0) continue;
+    let ellPos = 0;
+    if (hasPos && muPos > 0) {
+      const rate = (acc.pos + ALPHA_CLUSTER * muPos) / (acc.exp + ALPHA_CLUSTER);
+      ellPos = posRamp * ratioToLogScore(rate / muPos);
+    }
+    let ellNeg = 0;
+    if (hasNeg) {
+      const q = (acc.neg + ALPHA_CLUSTER * qBase) / (acc.exp + ALPHA_CLUSTER);
+      ellNeg = Math.log2(1 + NEG_GAIN * Math.max(0, q - qBase));
+    }
+    const delta = ellPos - ellNeg;
+    if (Number.isFinite(delta) && Math.abs(delta) > 1e-6) clusterLogRatio.set(cluster, delta);
+  }
+
+  // 2) 细分类两级 Leave-One-Out 分层经验贝叶斯（兄弟先验 → 细分类，避免双重计数）
+  type CatEstimate = { baseDelta: number; ucbBonus: number; mult: number };
+  const catEstimates = new Map<string, CatEstimate>();
+
+  for (const [category, acc] of catStats) {
+    const cluster = clusterOfCategory(category)!;
+    const cl = clusterStats.get(cluster)!;
+    // 细分类自身达标，或所属同质簇达标（允许同簇低曝光细分类借力兄弟偏好）
+    if (acc.items.size < MIN_CATEGORY_ITEMS && cl.items.size < MIN_CATEGORY_ITEMS) continue;
+    if (acc.exp <= 0) continue;
+
+    const sibPos = Math.max(0, cl.pos - acc.pos);
+    const sibNeg = Math.max(0, cl.neg - acc.neg);
+    const sibExp = Math.max(0, cl.exp - acc.exp);
+
+    let ellPos = 0;
+    let parentPos = muPos;
+    if (hasPos && muPos > 0) {
+      parentPos = (sibPos + ALPHA_CLUSTER * muPos) / (sibExp + ALPHA_CLUSTER);
+      const pCat = (acc.pos + ALPHA_CAT * parentPos) / (acc.exp + ALPHA_CAT);
+      ellPos = posRamp * ratioToLogScore(pCat / muPos);
+    }
+
+    let ellNeg = 0;
+    if (hasNeg) {
+      const parentNeg = (sibNeg + ALPHA_CLUSTER * qBase) / (sibExp + ALPHA_CLUSTER);
+      const qCat = (acc.neg + ALPHA_CAT * parentNeg) / (acc.exp + ALPHA_CAT);
+      ellNeg = Math.log2(1 + NEG_GAIN * Math.max(0, qCat - qBase));
+    }
+
+    const baseDelta = ellPos - ellNeg;
+    if (!Number.isFinite(baseDelta)) continue;
+
+    // Gamma-Poisson UCB 轻量探索：仅针对低有效曝光且无负反馈的细分类
+    let ucbBonus = 0;
+    if (hasPos && acc.neg <= 1e-9 && acc.exp < UCB_EXPOSURE_THRESHOLD) {
+      const aCat = acc.pos + ALPHA_CAT * parentPos;
+      const sigmaCat = Math.sqrt(Math.max(aCat, 0)) / (acc.exp + ALPHA_CAT);
+      const sigmaRef = Math.sqrt(Math.max(aCat, 0)) / (UCB_EXPOSURE_THRESHOLD + ALPHA_CAT);
+      const rawBonus = (UCB_BETA * Math.max(0, sigmaCat - sigmaRef)) / Math.max(muPos, 0.05);
+      ucbBonus = Math.min(MAX_UCB_LOG_BONUS, rawBonus * posRamp);
+    }
+
+    catEstimates.set(category, {
+      baseDelta,
+      ucbBonus,
+      mult: clampMultiplier(1 + FACTOR_SLOPE * (baseDelta + ucbBonus)),
+    });
+  }
+
+  // 3) 低基数多因子（kind / obtain）
+  const kindLogRatio = computeFlatDimensionLogRatios(kindStats, MIN_CATEGORY_ITEMS, ALPHA_FACTOR, posRamp, muPos, qBase, hasPos, hasNeg);
+  const obtainLogRatio = computeFlatDimensionLogRatios(obtainStats, MIN_CATEGORY_ITEMS, ALPHA_FACTOR, posRamp, muPos, qBase, hasPos, hasNeg);
+
+  // 4) `(source_id, cluster, day)` 无状态连续门控
+  const gateAgg = new Map<string, { num: number; den: number }>();
+  for (const [uKey, unit] of gateUnits) {
+    const k = unit.items.size;
+    if (k <= 0) continue;
+    const sep1 = uKey.indexOf("\u0000");
+    const sep2 = uKey.indexOf("\u0000", sep1 + 1);
+    const scKey = uKey.slice(0, sep2);
+    let unitDislike = 0;
+    for (const negDecay of unit.negDecayByItem.values()) unitDislike += negDecay;
+    const agg = gateAgg.get(scKey) ?? { num: 0, den: 0 };
+    agg.num += unitDislike / k;
+    agg.den += unit.dayDecay;
+    gateAgg.set(scKey, agg);
+  }
+  const sourceClusterGates = new Map<string, number>();
+  for (const [scKey, agg] of gateAgg) {
+    const rate = (agg.num + GATE_PRIOR_NUM) / (agg.den + GATE_PRIOR_DEN);
+    const ratio = Math.max(0, Math.min(1, (rate - GATE_LOW_RATE) / GATE_RATE_SPAN));
+    const gate = 1 - GATE_MAX_DROP * ratio;
+    if (gate < 1 - 1e-6) sourceClusterGates.set(scKey, gate);
+  }
+
+  // 区分度守卫：仅看分类维自身基础差值（排除 ucbBonus 与全员等值负反馈对 kind/obtain 的误稀释）
+  let minBaseDelta = Number.POSITIVE_INFINITY;
+  let maxBaseDelta = Number.NEGATIVE_INFINITY;
+  for (const est of catEstimates.values()) {
+    minBaseDelta = Math.min(minBaseDelta, est.baseDelta);
+    maxBaseDelta = Math.max(maxBaseDelta, est.baseDelta);
+  }
+  const hasUnestimatedCats = catStats.size > catEstimates.size;
+  const hasCatSpread = catEstimates.size >= 2 && maxBaseDelta - minBaseDelta > 1e-6;
+  const hasCatVsUnestimated =
+    hasUnestimatedCats && catEstimates.size >= 1 && (Math.abs(maxBaseDelta) > 1e-6 || Math.abs(minBaseDelta) > 1e-6);
+  const hasSolePureNegCat =
+    !hasPos &&
+    hasNeg &&
+    catEstimates.size >= 1 &&
+    kindLogRatio.size === 0 &&
+    obtainLogRatio.size === 0 &&
+    minBaseDelta < -1e-6;
+  const hasCatDiff = hasCatSpread || hasCatVsUnestimated || hasSolePureNegCat;
+  const hasAnySignal = hasCatDiff || kindLogRatio.size > 0 || obtainLogRatio.size > 0 || sourceClusterGates.size > 0;
+  if (!hasAnySignal) return emptyProfile();
+
+  const categoryMultipliers = new Map<string, number>();
+  const categoryLogRatio = new Map<string, number>();
+  if (hasCatDiff) {
+    for (const [category, est] of catEstimates) {
+      const totalDelta = est.baseDelta + est.ucbBonus;
+      // 已独立估计的细分类必须保留键（含 0 值），防止 scoreItemMultiplier 在 |totalDelta| <= 1e-6 时静默回落到 clusterLogRatio
+      categoryLogRatio.set(category, Math.abs(totalDelta) > 1e-6 ? totalDelta : 0);
+      if (Math.abs(est.mult - 1) > 1e-6) categoryMultipliers.set(category, est.mult);
+    }
+  } else {
+    // 分类维无基础区分度时清空簇偏好，避免单类 UCB 或全员等值负项把 kind/obtain 权重稀释 75%
+    clusterLogRatio.clear();
+  }
+
+  return {
+    active: true,
+    categoryMultipliers,
+    categoryLogRatio,
+    clusterLogRatio,
+    kindLogRatio,
+    obtainLogRatio,
+    sourceClusterGates,
+  };
 }
 
-function clampMultiplier(value: number): number {
-  return Math.min(MAX_MULTIPLIER, Math.max(MIN_MULTIPLIER, value));
+function clampMultiplier(value: number, floor = MIN_MULTIPLIER): number {
+  return Math.min(MAX_MULTIPLIER, Math.max(floor, value));
 }
 
 type BehaviorRow = {
   item_id: number;
   starred: number;
   liked: number;
-  read_at: string | null;
+  opened_at: string | null;
   hidden: number;
-  updated_at: string | null;
+  starred_at: string | null;
+  liked_at: string | null;
+  hidden_at: string | null;
+  fallback_at: string | null;
+};
+
+type BehaviorEvidence = {
+  pos: number;
+  neg: number;
+  decay: number;
+  hasAction: boolean;
 };
 
 /**
- * items 全局列上的「个人状态」——自建站未登录时的唯一行为源，登录后仍要并进来。
+ * items 全局列上的「个人状态」——自建站未登录时的唯一行为源，登录后仍要按字段并进来。
  *
- * hidden 的语义是「用户自己关掉的」，所以必须同时满足 status='ignored' 与 ignored_at 非空：
- * AI 审核队列也会把 status 置 ignored，但**不写 ignored_at**（enrich/ai-queue.ts 的
- * review → ignored 分支），那是机器的噪音判定、不是用户负反馈。只看 status 会让
- * 「用户什么都没做」变成整个分类被打到 0.85 下限。
- *
- * ⚠️ 上面这条判据有一个必须正视的副作用（审查 P0-A）：v43 加 ignored_at 列时**不补齐历史行**，
- * 所以从 v42 及更早升级上来的库里，「用户亲手关掉」的条目 ignored_at 是 NULL —— 它们既不计负反馈，
- * 又因为 read_at 有值（「先点开再关掉」是关闭的常见路径）掉进 read 档拿 +0.2 的**正反馈**。
- * 实测（本文件被 reviews 复现）：被反复关闭的分类 1.15、从未碰过的分类 0.85，方向完全反转。
- * personalize.ts 这一侧能做的是「不让关闭的条目借用 read_at」：
- *   - read_at 列对 status='ignored' 一律投影成 NULL（关闭是否决位，读过不算）；
- *   - 行为时间也只认 ignored_at，没有就留 NULL → behaviorOf 取 decay=1 乘 0 权重 = 中性。
- * 于是老库的历史关闭退化成「无行为」（0），比 +0.2 安全一个数量级，但**拿不回真正的负反馈**。
- * 根治要一条只在升级时跑一次的迁移回填（db.ts，另案）：
- *   UPDATE items SET ignored_at = COALESCE(read_at, first_seen_at)
- *    WHERE status = 'ignored' AND ignored_at IS NULL;
- * 回填后这些行自动走 ignored 档变成 -0.5。在回填落地前，本文件的策略是「宁可不给反馈，也不给错方向的反馈」。
- *
- * 行为时间的三级兜底在收藏/点赞与关闭两档之间**刻意不对称**：
- *   收藏 / 点赞是正反馈，*_at 为 NULL 时借用 read_at 等于把证据往「更新」的方向解释，
- *   对正反馈有利 → 保留 COALESCE(starred_at|liked_at, read_at, first_seen_at)。
- *   关闭是负反馈，老库（v43 之前 ignored_at 全 NULL）上若同样借用 read_at，
- *   「一个月前读过、昨天关掉」会被当成一个月前关的：衰减变弱、负反馈被放大。
- *   而「先点开再关掉」恰恰是关闭的常见路径、read_at 几乎一定非空，
- *   所以 ignored 档只认 ignored_at，没有就留空（不借用 read_at、也不拿 first_seen_at 顶替，
- *   那只会把「刚关闭」伪装成「很久以前关闭」，等于凭空削弱负反馈）。
- * 顺序必须与 behaviorWeight 的优先级逐档一致（收藏 > 点赞 > 关闭 > 打开），
- * 否则「既收藏又关闭」的条目会拿到收藏的权重、却按关闭的时间衰减。
+ * - hidden 必须同时满足 status='ignored' 与 ignored_at 非空：AI 审核队列置 ignored 不写 ignored_at（P1-5）。
+ * - status='ignored' 时 opened_at 一律投影为 NULL，防止老库历史关闭（ignored_at NULL）借点开时间反转成 +0.2 正反馈（P0-A）。
+ * - 收藏/点赞档在 *_at 缺失时保留对 opened_at / read_at / first_seen_at 的正反馈兜底，
+ *   关闭档只认 ignored_at，绝不借用 read_at 或 first_seen_at（P1-6）。
  */
 const ITEM_BEHAVIOR_SQL = `SELECT id AS item_id, starred, liked,
-        CASE WHEN status = 'ignored' THEN NULL ELSE read_at END AS read_at,
+        CASE WHEN status = 'ignored' THEN NULL ELSE opened_at END AS opened_at,
         CASE WHEN status = 'ignored' AND ignored_at IS NOT NULL THEN 1 ELSE 0 END AS hidden,
-        CASE WHEN starred = 1 THEN COALESCE(starred_at, items.read_at, first_seen_at)
-             WHEN liked = 1 THEN COALESCE(liked_at, items.read_at, first_seen_at)
-             WHEN status = 'ignored' THEN ignored_at
-             ELSE read_at END AS updated_at
+        CASE WHEN starred = 1 THEN COALESCE(starred_at, opened_at, read_at, first_seen_at) ELSE NULL END AS starred_at,
+        CASE WHEN liked = 1 THEN COALESCE(liked_at, opened_at, read_at, first_seen_at) ELSE NULL END AS liked_at,
+        CASE WHEN status = 'ignored' THEN ignored_at ELSE NULL END AS hidden_at,
+        NULL AS fallback_at
    FROM items WHERE id IN`;
 
-/** user_item_states 的列口径必须与 BehaviorRow 一致（多取少取都会让并集与映射错位）。 */
-const STATE_BEHAVIOR_SQL = "SELECT item_id, starred, liked, read_at, hidden, updated_at FROM user_item_states";
+/** user_item_states 的分字段行为列（v54 起每档独立时间戳，老行用 updated_at 兜底）。 */
+const STATE_BEHAVIOR_SQL = `SELECT item_id, starred, liked,
+        CASE WHEN hidden = 1 THEN NULL ELSE opened_at END AS opened_at,
+        hidden, starred_at, liked_at, hidden_at, updated_at AS fallback_at
+   FROM user_item_states`;
 
-/** 状态行 → 权重 × 时间衰减（behaviorWeight 里正反馈已压过 hidden，见其注释）。 */
-function behaviorOf(row: BehaviorRow, now: number): number {
-  const at = Date.parse(row.updated_at ?? "");
-  const decay = Number.isFinite(at) ? timeDecay((now - at) / DAY_MS) : 1;
-  return behaviorWeight(row) * decay;
+function actionTimestampOf(row: BehaviorRow): string | null {
+  if (row.starred === 1) return row.starred_at ?? row.fallback_at;
+  if (row.liked === 1) return row.liked_at ?? row.fallback_at;
+  if (row.hidden === 1) return row.hidden_at ?? row.fallback_at;
+  if (row.opened_at) return row.opened_at;
+  return null;
 }
 
-/**
- * 行为权重 × 行为时间衰减（按「命中哪一档就用那一档的时间戳」，见 ITEM_BEHAVIOR_SQL）。
- *
- * @param selfhost 站点是否自建模式。用 allowDigestFallback 判定（routes 在 selfhost 下传 true），
- *   不新增站点参数——那要改 routes.ts，会和并行改动撞车。粒度上比原来的「userId === 0」
- *   多覆盖一种形态：自建站 + 真实 userId。
- *   自建站 + 真实 userId 必须取并集：写侧按登录态分流（匿名期 PATCH 落 items 全局列，
- *   登录后落 /api/me → user_item_states），读侧只读一套会让匿名期偏好一登录就全丢。
- *   公开站（selfhost=false）只读 user_item_states，行为与改动前逐字节一致。
- *
- * 并集裁决（同一 item 两处都有状态）：**按字段合并**，不是整行取一侧。
- *
- * 为什么不能整行取一侧（审查 P0-B）：routes.ts 的 upsertUserState 是「读-改-写全字段」——
- * 登录后对该条目做**任何**一个动作（标已读、打开原文触发的 read:true、点赞）都会写出完整一行，
- * 其中 starred=0 / liked=0 只是该用户行此前不存在的默认值，**不是「用户取消了匿名期的收藏」**。
- * 整行取用户侧会把匿名期真正攒下的 starred/liked 整批丢弃：实测一键「全部标已读」后
- * 倍数从 [fav 1.15, plain 0.85] 变成空 Map，即个性化彻底归零。
- *
- * 合并规则（两步）：
- *   1. 用户侧**有明确动作证据**（starred=1 / liked=1 / hidden=1）→ 整行以用户侧为准。
- *      这是既有裁决：两处冲突时用户的意图更新、更精确（tests/personalize.test.ts 的
- *      sh-union-conflict 用例钉住「登录后关闭过的分类必须降权」）。
- *   2. 用户侧只有 read_at（或整行全 0）→ 这一行无法证明用户对收藏/点赞/关闭做过任何事，
- *      按字段取「有证据的那一侧」：布尔量 OR、read_at 取更晚的那次阅读。
- *      时间戳跟着「提供这一档的那一侧」走，不会出现「拿 A 的权重、按 B 的时间衰减」。
- *
- * ⚠️ 已知边界（无法在 personalize.ts 内根治）：user_item_states 没有 per-field 时间戳/标记，
- * 所以「用户明确取消收藏」与「用户只是标了已读」在库里都是 starred=0。规则 2 选择保留匿名期
- * 的 1，代价是「匿名期收藏过、登录后又取消收藏」时那条收藏信号会残留（影响仅限 0.85~1.15 的
- * 重排权重）。根治要给 user_item_states 加 starred_at / liked_at / hidden_at（三态）。
- */
-function loadBehaviorWeights(userId: number, ids: number[], now: number, selfhost: boolean): Map<number, number> {
-  // 纯 items 口径：自建站未登录（哨兵 0）。公开站的哨兵不可达（routes 只在自己站传），保险起见也不并。
+function evidenceOf(row: BehaviorRow, now: number): BehaviorEvidence {
+  const weight = behaviorWeight(row);
+  if (weight === 0) return { pos: 0, neg: 0, decay: 0, hasAction: false };
+  const at = Date.parse(actionTimestampOf(row) ?? "");
+  const decay = Number.isFinite(at) ? timeDecay((now - at) / DAY_MS) : 1;
+  if (weight > 0) return { pos: weight * decay, neg: 0, decay, hasAction: true };
+  return { pos: 0, neg: decay, decay, hasAction: true };
+}
+
+function loadBehaviorEvidence(
+  userId: number,
+  ids: number[],
+  now: number,
+  selfhost: boolean,
+): Map<number, BehaviorEvidence> {
   const readItems = isSelfhost(userId) || selfhost;
   const readStates = !isSelfhost(userId);
   const itemsRows = new Map<number, BehaviorRow>();
@@ -407,75 +662,51 @@ function loadBehaviorWeights(userId: number, ids: number[], now: number, selfhos
       }
     }
   }
-  const map = new Map<number, number>();
-  // 两处都有状态的 item 只会出现在「自建站 + 真实 userId」这一支（其余形态只有一侧非空）：
-  // 匿名期写 items 全局列，登录后写 user_item_states，两段历史都要算进偏好（审查 P1-4），
-  // 但裁决必须**按字段**做，不能整行取一侧（审查 P0-B，理由见 mergeBehaviorRows）。
+  const map = new Map<number, BehaviorEvidence>();
   for (const itemId of new Set([...itemsRows.keys(), ...stateRows.keys()])) {
-    map.set(itemId, behaviorOf(mergeBehaviorRows(itemsRows.get(itemId), stateRows.get(itemId)), now));
+    map.set(itemId, evidenceOf(mergeBehaviorRows(itemsRows.get(itemId), stateRows.get(itemId)), now));
   }
   return map;
 }
 
-/** 用户侧是否留下了「我确实做过这个动作」的证据（而不是 upsert 补出来的默认 0）。 */
 function hasExplicitAction(row: BehaviorRow): boolean {
   return row.starred === 1 || row.liked === 1 || row.hidden === 1;
 }
 
-/** 一行命中 behaviorWeight 的哪一档（顺序必须与 behaviorWeight 一致）。 */
-function tierOf(row: BehaviorRow): "starred" | "liked" | "hidden" | "read" | "none" {
-  if (row.starred === 1) return "starred";
-  if (row.liked === 1) return "liked";
-  if (row.hidden === 1) return "hidden";
-  if (row.read_at) return "read";
-  return "none";
-}
-
 /**
- * 并集裁决 —— 两处状态合并成一行（审查 P0-B）。
+ * 并集裁决 —— 自建站已登录用户合并匿名期 items 全局列与登录后 user_item_states（P0-B / P1-4）。
  *
- * 规则 1（原有语义，保持不变）：用户侧**有明确动作证据**（starred=1 / liked=1 / hidden=1）时
- * 整行以用户侧为准。同一条目两处冲突时用户的意图更新、更精确
- * （tests/personalize.test.ts 的 sh-union-conflict 用例钉住「登录后关闭过的分类必须降权」）。
- *
- * 规则 2：用户侧只有「读过」或整行全 0 时，按字段合并。触发场景就是 P0-B 的实测形态：
- * 登录后点一次「本页全部标为已读」/ 打开一次原文，routes 的 upsertUserState 会写出
- * 一整行 hidden=0, starred=0, liked=0, read_at=now —— 那些 0 不是用户的取消动作，
- * 只是「该用户行此前不存在」的默认值。整行取它会丢掉匿名期攒下的收藏/点赞/关闭
- * （实测倍数从 [fav 1.15, plain 0.85] 变空 Map）。
- *
- * 合并口径（逐档，顺序与 behaviorWeight 一致）：
- *   starred / liked / hidden：OR（任一侧为 1 即为 1）。「0」无法区分「没做过」与「取消过」，
- *     而匿名侧的 1 是明确证据，按「有证据的一侧胜出」保留它；
- *   read_at：取更晚的一次阅读（两侧都只是「打开过原文」的弱证据，取新的是对正反馈有利的方向）；
- *   updated_at：必须跟着**提供权重那一档**的那一侧走 —— 命中正反馈档就取该档所在行的时间，
- *     hidden 档取关闭那一行的 ignored_at，read 档用合并后的 read_at。绝不拿 A 的权重配 B 的时间。
+ * 1. 用户侧有明确动作证据（starred / liked / hidden）→ 整行以用户侧为准（sh-union-conflict）。
+ * 2. 用户侧只有标已读 / 点开原文（或全 0 默认值）→ 按字段保留有证据的那一侧，
+ *    且每个档位保留对应侧的分字段时间戳，避免「全部标已读」清零匿名期收藏/点赞。
  */
 function mergeBehaviorRows(itemRow: BehaviorRow | undefined, userRow: BehaviorRow | undefined): BehaviorRow {
   if (!userRow) return itemRow!;
   if (!itemRow) return userRow;
   if (hasExplicitAction(userRow)) return userRow;
 
-  const merged: BehaviorRow = {
+  return {
     item_id: itemRow.item_id,
     starred: itemRow.starred === 1 || userRow.starred === 1 ? 1 : 0,
     liked: itemRow.liked === 1 || userRow.liked === 1 ? 1 : 0,
     hidden: itemRow.hidden === 1 || userRow.hidden === 1 ? 1 : 0,
-    read_at: laterTimestamp(itemRow.read_at, userRow.read_at),
-    updated_at: null,
+    opened_at: laterTimestamp(itemRow.opened_at, userRow.opened_at),
+    starred_at: laterTimestamp(
+      itemRow.starred === 1 ? itemRow.starred_at : null,
+      userRow.starred === 1 ? (userRow.starred_at ?? userRow.fallback_at) : null,
+    ),
+    liked_at: laterTimestamp(
+      itemRow.liked === 1 ? itemRow.liked_at : null,
+      userRow.liked === 1 ? (userRow.liked_at ?? userRow.fallback_at) : null,
+    ),
+    hidden_at: laterTimestamp(
+      itemRow.hidden === 1 ? itemRow.hidden_at : null,
+      userRow.hidden === 1 ? (userRow.hidden_at ?? userRow.fallback_at) : null,
+    ),
+    fallback_at: null,
   };
-  // 合并后命中哪一档，时间戳就只从「该档为 1 的行」里取（两处都命中时取更晚的一次）。
-  // read 档没有独立时间戳列，用合并后的 read_at；none 档权重是 0，时间无关紧要。
-  const tier = tierOf(merged);
-  const providers =
-    tier === "starred" || tier === "liked" || tier === "hidden"
-      ? [itemRow, userRow].filter((row) => tierOf(row) === tier)
-      : [];
-  merged.updated_at = providers.length ? laterTimestamp(...providers.map((row) => row.updated_at)) : merged.read_at;
-  return merged;
 }
 
-/** 取两个 ISO 时间戳里更晚的一个；空值让位；都为空返回 null（behaviorOf 会当成不衰减）。 */
 function laterTimestamp(...values: (string | null | undefined)[]): string | null {
   let best: string | null = null;
   let bestAt = Number.NEGATIVE_INFINITY;
@@ -489,14 +720,22 @@ function laterTimestamp(...values: (string | null | undefined)[]): string | null
   return best;
 }
 
-function loadCategories(ids: number[]): Map<number, string> {
-  const map = new Map<number, string>();
+type ItemFeatureRow = {
+  id: number;
+  category: string | null;
+  kind: string | null;
+  obtain: string | null;
+  source_id: string | null;
+};
+
+function loadItemFeatures(ids: number[]): Map<number, ItemFeatureRow> {
+  const map = new Map<number, ItemFeatureRow>();
   for (const chunk of chunks(ids)) {
-    const rows = all<{ id: number; category: string | null }>(
-      `SELECT id, category FROM items WHERE id IN (${chunk.map(() => "?").join(",")})`,
+    const rows = all<ItemFeatureRow>(
+      `SELECT id, category, kind, obtain, source_id FROM items WHERE id IN (${chunk.map(() => "?").join(",")})`,
       ...chunk,
     );
-    for (const row of rows) if (row.category) map.set(row.id, row.category);
+    for (const row of rows) map.set(row.id, row);
   }
   return map;
 }
@@ -505,27 +744,146 @@ function* chunks<T>(items: readonly T[], size = MAX_IN_PARAMS): Generator<T[]> {
   for (let i = 0; i < items.length; i += size) yield items.slice(i, i + size);
 }
 
-export type PersonalizeKey = { category?: string | null; score: number };
+export type PersonalizeKey = {
+  category?: string | null;
+  kind?: string | null;
+  obtain?: string | null;
+  source_id?: string | null;
+  score: number;
+};
+
+function isPreferenceProfile(
+  input: ReadonlyMap<string, number> | PreferenceProfile,
+): input is PreferenceProfile {
+  return !(input instanceof Map);
+}
 
 /**
- * 按 score × 偏好倍数稳定重排。
+ * 计算单条候选在用户 PreferenceProfile 下的综合倍率（含多因子融合与来源×簇门控，区间 [0.80, 1.15]）。
+ */
+export function scoreItemMultiplier(
+  profile: PreferenceProfile,
+  item: Omit<PersonalizeKey, "score">,
+): number {
+  if (!profile.active) return 1;
+  const cluster = clusterOfCategory(item.category);
+
+  const hasCatDim = profile.categoryLogRatio.size > 0 || profile.clusterLogRatio.size > 0;
+  const hasKindDim = profile.kindLogRatio.size > 0;
+  const hasObtainDim = profile.obtainLogRatio.size > 0;
+
+  let weightSum = 0;
+  let deltaSum = 0;
+
+  // 同一次请求内所有候选必须共享同一套活跃维度分母，避免缺失 category/kind 的条目在剩余维度上被放大权重
+  if (hasCatDim) {
+    weightSum += WEIGHT_CATEGORY;
+    let catEll = 0;
+    if (item.category) {
+      // 显式用 has() 区分「已独立估计且净偏好为 0」与「未在历史曝光中估计，需继承同簇偏好」
+      if (profile.categoryLogRatio.has(item.category)) {
+        catEll = profile.categoryLogRatio.get(item.category)!;
+      } else if (cluster && profile.clusterLogRatio.has(cluster)) {
+        catEll = profile.clusterLogRatio.get(cluster)!;
+      }
+    }
+    deltaSum += WEIGHT_CATEGORY * catEll;
+  }
+  if (hasKindDim) {
+    weightSum += WEIGHT_KIND;
+    deltaSum += WEIGHT_KIND * (item.kind ? (profile.kindLogRatio.get(item.kind) ?? 0) : 0);
+  }
+  if (hasObtainDim) {
+    weightSum += WEIGHT_OBTAIN;
+    deltaSum += WEIGHT_OBTAIN * (item.obtain ? (profile.obtainLogRatio.get(item.obtain) ?? 0) : 0);
+  }
+
+  const blendedDelta = weightSum > 0 ? deltaSum / weightSum : 0;
+  const factor = clampMultiplier(1 + FACTOR_SLOPE * blendedDelta, MIN_MULTIPLIER);
+  const gate = item.source_id && cluster ? (profile.sourceClusterGates.get(gateMapKey(item.source_id, cluster)) ?? 1) : 1;
+  return clampMultiplier(factor * gate, MIN_TOTAL_MULTIPLIER);
+}
+
+/**
+ * 按 score × 偏好倍率稳定重排，并在候选类别丰富时做温和贪心多样性打散。
  *
- * - 没有任何条目拿到 ≠ 1 的倍数时原样返回：默认关闭 / 未登录 / 无行为用户的结果必须与改动前
- *   逐条一致。否则 sort=newest 的列表会被「按分数重排」偷偷换掉顺序，这是回归红线。
- * - 相等（含同为 1.0）时用原始下标兜底，保证排序稳定。
+ * - 兼容传入旧版 `ReadonlyMap<string, number>` 或完整 `PreferenceProfile`；
+ * - 没有任何条目拿到 ≠ 1 的倍率时原样返回：守住「默认关闭 / 未登录 / 无行为逐条一致」红线；
+ * - 多样性打散仅在传入 `PreferenceProfile`、`options.diversity !== false` 且候选包含 ≥ 3 个细分类时启用。
  */
 export function reorderByPreference<T>(
   items: readonly T[],
-  multipliers: ReadonlyMap<string, number>,
+  preference: ReadonlyMap<string, number> | PreferenceProfile,
   key: (item: T) => PersonalizeKey,
+  options: { diversity?: boolean } = {},
 ): T[] {
-  if (items.length < 2 || multipliers.size === 0) return items.slice();
+  if (items.length < 2) return items.slice();
+  const profile = isPreferenceProfile(preference) ? preference : null;
+  const legacyMap = isPreferenceProfile(preference) ? null : preference;
+  if (profile && !profile.active) return items.slice();
+  if (legacyMap && legacyMap.size === 0) return items.slice();
+
+  const distinctCategories = new Set<string>();
+  let minMult = Number.POSITIVE_INFINITY;
+  let maxMult = Number.NEGATIVE_INFINITY;
   const weighted = items.map((item, index) => {
-    const { category, score } = key(item);
-    const multiplier = (category ? multipliers.get(category) : undefined) ?? 1;
-    return { item, index, value: score * multiplier, changed: multiplier !== 1 };
+    const info = key(item);
+    if (info.category) distinctCategories.add(info.category);
+    const multiplier = profile
+      ? scoreItemMultiplier(profile, info)
+      : (info.category ? legacyMap!.get(info.category) : undefined) ?? 1;
+    minMult = Math.min(minMult, multiplier);
+    maxMult = Math.max(maxMult, multiplier);
+    return {
+      item,
+      index,
+      category: info.category ?? null,
+      sourceId: info.source_id ?? null,
+      value: info.score * multiplier,
+    };
   });
-  if (!weighted.some((entry) => entry.changed)) return items.slice();
-  weighted.sort((a, b) => b.value - a.value || a.index - b.index);
-  return weighted.map((entry) => entry.item);
+
+  // 全部候选拿到同一倍率（含全为 1.0 或全为 0.85）时无区分度，原样返回，不改原顺序也不触发多样性打散
+  if (maxMult - minMult <= 1e-9) return items.slice();
+
+  const applyDiversity = Boolean(profile) && options.diversity !== false && distinctCategories.size >= DIVERSITY_MIN_CATEGORIES;
+  if (!applyDiversity) {
+    weighted.sort((a, b) => b.value - a.value || a.index - b.index);
+    return weighted.map((entry) => entry.item);
+  }
+
+  // 贪心多样性重排：每选入一条，同细分类/同来源后续候选施加有上限温和衰减，防热点刷屏
+  const remaining = weighted.slice();
+  const result: T[] = [];
+  const catCounts = new Map<string, number>();
+  const srcCounts = new Map<string, number>();
+
+  while (remaining.length > 0) {
+    let bestIdx = 0;
+    let bestEffective = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < remaining.length; i += 1) {
+      const cand = remaining[i]!;
+      const cCount = cand.category ? (catCounts.get(cand.category) ?? 0) : 0;
+      const sCount = cand.sourceId ? (srcCounts.get(cand.sourceId) ?? 0) : 0;
+      const penalty =
+        DIVERSITY_CAT_DECAY ** Math.min(cCount, DIVERSITY_MAX_STEPS) *
+        DIVERSITY_SRC_DECAY ** Math.min(sCount, DIVERSITY_MAX_STEPS);
+      const effective = cand.value * penalty;
+      const best = remaining[bestIdx]!;
+      if (
+        effective > bestEffective + 1e-12 ||
+        (Math.abs(effective - bestEffective) <= 1e-12 &&
+          (cand.value > best.value + 1e-12 || (Math.abs(cand.value - best.value) <= 1e-12 && cand.index < best.index)))
+      ) {
+        bestIdx = i;
+        bestEffective = effective;
+      }
+    }
+    const chosen = remaining.splice(bestIdx, 1)[0]!;
+    result.push(chosen.item);
+    if (chosen.category) catCounts.set(chosen.category, (catCounts.get(chosen.category) ?? 0) + 1);
+    if (chosen.sourceId) srcCounts.set(chosen.sourceId, (srcCounts.get(chosen.sourceId) ?? 0) + 1);
+  }
+
+  return result;
 }

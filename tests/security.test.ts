@@ -939,3 +939,49 @@ test("R2-P1-3 R7：purge-global-state 必须把用户关闭的条目恢复成 ac
   }
 });
 
+test("v54 隐私与门禁：公开站脱敏 items.opened_at，管理员不得借 /api/items 写 opened，purge-global-state 一并清零", async () => {
+  const now = new Date().toISOString();
+  run(
+    `INSERT INTO items(id,source_id,external_id,url,url_key,title,title_key,category,kind,score,is_free,obtain,status,ai_keep,opened_at,content,summary,first_seen_at,last_seen_at,published_at)
+     VALUES(2210,'test','2210','https://example.com/v54/2210','example.com/v54/2210','V54 脱敏条目','v54-redact-2210','software','freebie',90,1,'free','active',1,?,'','',?,?,?)`,
+    stamp,
+    now,
+    now,
+    now,
+  );
+  try {
+    // 游客列表与详情不得看到站长的 opened_at / opened
+    const list = (await (await app.request("/api/items?merge=0&limit=200")).json()) as {
+      items: { id: number; opened?: boolean; opened_at?: unknown }[];
+    };
+    const row = list.items.find((it) => it.id === 2210)!;
+    assert.ok(row, "测试条目必须在列表里可见");
+    assert.equal(row.opened, false, "游客列表不得透出站长的 opened 状态");
+    assert.equal(row.opened_at ?? null, null, "游客列表不得透出站长的 opened_at 时间戳");
+
+    const detail = (await (await app.request("/api/items/2210")).json()) as { opened?: boolean; opened_at?: unknown };
+    assert.equal(detail.opened, false, "游客详情不得透出站长的 opened 状态");
+    assert.equal(detail.opened_at ?? null, null, "游客详情不得透出站长的 opened_at 时间戳");
+
+    // 公开站管理员 PATCH /api/items/:id 传 opened:true 必须 400 拒绝
+    const adminOpened = await app.request("/api/items/2210", {
+      method: "PATCH",
+      headers: { ...admin, "content-type": "application/json" },
+      body: JSON.stringify({ opened: true }),
+    });
+    assert.equal(adminOpened.status, 400, "公开站管理员不得通过 /api/items/:id 写个人 opened_at");
+
+    // purge-global-state 必须同步清零 items.opened_at
+    const purged = await app.request("/api/admin/items/purge-global-state", {
+      method: "POST",
+      headers: { ...admin, "content-type": "application/json" },
+      body: JSON.stringify({ restoreIgnored: false }),
+    });
+    assert.equal(purged.status, 200);
+    const after = get<{ opened_at: string | null }>("SELECT opened_at FROM items WHERE id = 2210")!;
+    assert.equal(after.opened_at, null, "purge-global-state 必须清零 items.opened_at");
+  } finally {
+    run("DELETE FROM items WHERE id = 2210");
+  }
+});
+

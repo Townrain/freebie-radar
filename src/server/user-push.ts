@@ -24,7 +24,7 @@ import { isBlocked, type BlockRule } from "./enrich/blocklist.ts";
 import { TitleDeduper, type DedupeEntry } from "./enrich/index.ts";
 import type { FreshItem } from "./collectors/index.ts";
 import { postWebhook as sendWebhook, validateWebhookUrl } from "./webhook.ts";
-import { buildCategoryMultipliers, reorderByPreference } from "./personalize.ts";
+import { buildPreferenceProfile, reorderByPreference } from "./personalize.ts";
 import { getAiSettings } from "./enrich/ai-settings.ts";
 import { broadcastPersonalPush, invalidatePersonalPushUserCache, pushSocketConnectionCount, toPushItemPayload } from "./push-ws.ts";
 
@@ -959,24 +959,26 @@ export type DailyDigestRow = {
 };
 
 /**
- * 个人日报选条：候选集先按个人偏好重排，再走原有的隐藏 / 屏蔽 / 推送过滤，
- * 最后按原有上限截取。没有偏好时 reorderByPreference 原样返回，结果与改动前逐条一致；
- * 重排不增删条目，block 与隐藏条目仍然在过滤阶段被丢弃。
+ * 个人日报选条：先走原有的隐藏 / 屏蔽 / 推送过滤得到真正合规的候选集，
+ * 再对合规候选按个人偏好与贪心多样性重排并按上限截取。
+ * 必须「先过滤、后重排」：否则已关闭/被屏蔽/不合规条目会在贪心多样性打散阶段提前耗尽
+ * 同分类/同来源配额并误触发 3 类打散阈值，污染真正可见条目的排序。
  */
 export function selectDailyDigestItems(
   user: Pick<ActiveUser, "userId" | "settings" | "useGlobalBlocks">,
   rows: readonly DailyDigestRow[],
   budget: number,
 ): { row: DailyDigestRow; item: FreshItem; subHits: string[] }[] {
+  const limit = Math.min(12, budget);
+  if (limit <= 0) return [];
   const s = user.settings;
-  const ordered = reorderByPreference(rows, buildCategoryMultipliers(user.userId), (row) => row);
   const rules = loadUserBlockRules(user.userId, user.useGlobalBlocks);
   const subKeywords = loadUserSubscriptions(user.userId);
   const hidden = new Set(all<{ item_id: number }>("SELECT item_id FROM user_item_states WHERE user_id = ? AND hidden = 1", user.userId).map((r) => r.item_id));
   // 事件级快照：一次日报选条目只读一次 AI 设置
   const aiSettings = getAiSettings();
-  const items: { row: DailyDigestRow; item: FreshItem; subHits: string[] }[] = [];
-  for (const r of ordered) {
+  const eligible: { row: DailyDigestRow; item: FreshItem; subHits: string[] }[] = [];
+  for (const r of rows) {
     if (hidden.has(r.id)) continue;
     if (isBlocked(r, rules)) continue;
     let codes: string[] = [];
@@ -1005,10 +1007,11 @@ export function selectDailyDigestItems(
       canonicalId: r.canonical_id,
     };
     if (!passesPushFilters({ ...item, sourceId: r.source_id }, s, aiSettings)) continue;
-    items.push({ row: r, item, subHits: matchUserSubscriptions(item, subKeywords) });
-    if (items.length >= Math.min(12, budget)) break;
+    eligible.push({ row: r, item, subHits: matchUserSubscriptions(item, subKeywords) });
   }
-  return items;
+  if (!eligible.length) return [];
+  const profile = buildPreferenceProfile(user.userId, Date.now(), config.siteMode === "selfhost");
+  return reorderByPreference(eligible, profile, (entry) => entry.row).slice(0, limit);
 }
 
 async function sendDailyDigest(user: ActiveUser): Promise<number> {
