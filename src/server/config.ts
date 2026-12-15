@@ -59,6 +59,8 @@ export const config = {
   telegramChatId: str("TELEGRAM_CHAT_ID"),
   telegramApiBase: str("TELEGRAM_API_BASE", "https://api.telegram.org"),
   telegramProxy: str("TELEGRAM_PROXY"),
+  /** 自建站全局 Bot 双向交互（内联反馈按钮 + /prefs 面板，走 getUpdates 长轮询） */
+  telegramInteractive: bool("TELEGRAM_INTERACTIVE", false),
 
   /** AI 协议：留空沿用 /chat/completions；response 使用 /responses；anthropic 使用 /messages。 */
   aiProtocol: str("AI_PROTOCOL"),

@@ -12,6 +12,7 @@ import { config } from "./config.ts";
 import { getDb, migrate, run } from "./db.ts";
 import { registerApi, warmClusterCache } from "./routes.ts";
 import { startPushScheduler } from "./push.ts";
+import { startTelegramBot, stopTelegramBot } from "./telegram-bot.ts";
 import { startPromptSync } from "./enrich/prompt-sync.ts";
 import { digestExists, runDaily } from "./digest.ts";
 import { startIntervalScheduler, startScheduler } from "./cron.ts";
@@ -147,6 +148,8 @@ if (config.enableScheduler) {
   // 聚类缓存预热挪到 listen 之前（见文件末尾），这里不再挂后台定时器。
   // 推送：攒批队列按 batchIntervalMin 定时合并发送（静默时段自动跳过）
   startPushScheduler();
+  // 自建站全局 Telegram Bot 双向交互（配了 TELEGRAM_INTERACTIVE=true 才启动）
+  startTelegramBot();
   // 云端提示词：配了 PROMPT_URL / PROMPT_EXTRA_URL 才启动
   startPromptSync();
   // 个人 Bot 攒批：各用户按自己的周期出队，与全局攒批互不干扰
@@ -220,6 +223,7 @@ if (server instanceof HttpServer) {
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => {
+    stopTelegramBot();
     server.close();
     Promise.race([releaseFlareSession(), new Promise((r) => setTimeout(r, 800))]).finally(() => {
       process.exit(0);

@@ -5,6 +5,7 @@ import { hasValueSignal, isNoiseTitle } from "./enrich/noise.ts";
 import { isBlocked, loadActiveBlockRules } from "./enrich/blocklist.ts";
 import { getPushSettings, passesPushFilters, sourceLabel } from "./push.ts";
 import { sendTelegram } from "./telegram.ts";
+import { buildBatchFooterKeyboard, telegramBotEnabled } from "./telegram-bot.ts";
 import { buildHotReport } from "./hot.ts";
 export { sendTelegram };
 export type DigestItem = {
@@ -230,7 +231,7 @@ export async function runDaily(options: { dryRun?: boolean; date?: Date; log?: (
     throw new Error("PUSH_CHANNEL=telegram 但缺少 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID");
   }
 
-  await sendTelegram(text);
+  await sendTelegram(text, telegramBotEnabled() ? { replyMarkup: buildBatchFooterKeyboard() } : undefined);
   run(
     "INSERT INTO digests (date, item_ids, payload, created_at, pushed_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(date) DO UPDATE SET item_ids = excluded.item_ids, payload = excluded.payload, pushed_at = excluded.pushed_at",
     key,
@@ -424,7 +425,7 @@ export async function runWeekly(options: { dryRun?: boolean; date?: Date; log?: 
     return { date: key, count: items.length, text, pushed: false, skippedReason: "push disabled" };
   }
 
-  await sendTelegram(text);
+  await sendTelegram(text, telegramBotEnabled() ? { replyMarkup: buildBatchFooterKeyboard() } : undefined);
   save(new Date().toISOString());
   log("[weekly] " + key + " 已推送 " + items.length + " 条到 Telegram");
   return { date: key, count: items.length, text, pushed: true };

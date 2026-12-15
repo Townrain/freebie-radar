@@ -9,6 +9,7 @@ import { KIND_LABEL, type ContentKind } from "./enrich/kind.ts";
 import { OBTAIN_LABEL } from "./enrich/obtain.ts";
 import { isBlocked, loadActiveBlockRules } from "./enrich/blocklist.ts";
 import { isPermanentTelegramError, sendTelegram } from "./telegram.ts";
+import { buildBatchFooterKeyboard, buildItemFeedbackKeyboard, telegramBotEnabled } from "./telegram-bot.ts";
 import type { FreshItem } from "./collectors/index.ts";
 import { CATEGORY_SET, KIND_ORDER, OBTAIN_SET } from "../shared/taxonomy.ts";
 import { broadcastGlobalPush, toPushItemPayload } from "./push-ws.ts";
@@ -1257,7 +1258,7 @@ export async function pushInstant(sourceId: string, fresh: FreshItem[]): Promise
     const lines = [prefix + reason, "", ...itemBlock(sourceId, it, s, undefined, subHits)];
     const text = lines.join("\n");
     try {
-      await sendTelegram(text);
+      await sendTelegram(text, telegramBotEnabled() ? { replyMarkup: buildItemFeedbackKeyboard(it.id) } : undefined);
       const now = new Date().toISOString();
       run("UPDATE items SET pushed_at = ?, title_key = ? WHERE id = ?", now, titleKey(it.title), it.id);
       logPush("instant", [it.id], text, 1, true, null, reason);
@@ -1513,7 +1514,11 @@ status: string;
       );
     }
     try {
-      await sendTelegram(segment.text);
+      const isLast = index === segments.length - 1;
+      await sendTelegram(
+        segment.text,
+        isLast && telegramBotEnabled() ? { replyMarkup: buildBatchFooterKeyboard() } : undefined,
+      );
       const now = new Date().toISOString();
       // 发送成功后**立刻**落库（同一个事务）：删待发行 + 删认领 + 标记 pushed_at，只针对**本段**的条目。
       // 崩溃窗口 = 「fetch 返回」到「事务提交」之间，已经压到最小；
