@@ -66,6 +66,8 @@ export const EN_EXTERNAL: Record<string, string> = {
     "Search third-party sites directly. Results are unverified and never enter the timeline, push queue, or scoring.",
   "搜 galgame、网盘资源、网页线索…": "Search galgame, cloud drive files, web leads…",
   "最近搜索": "Recent searches",
+  "当前只启用了 Galgame 专用源 SearchGal —— 搜任何关键词都只会在 galgame 站点里找。要搜通用资源，管理员请到「管理区 → 数据源运维 → 外部检索源 → 插件商店」启用 GitHub、Hacker News、npm 等纯配置通用源，或配好自建的 SearXNG / PanSou。":
+    "Only SearchGal (a galgame-only source) is enabled — every keyword is searched on galgame sites only. For general results, an admin can enable config-only sources such as GitHub, Hacker News and npm under Admin → Source ops → External sources → Plugin store, or configure self-hosted SearXNG / PanSou.",
   "输入关键词，并发查询上面这些来源。": "Type a keyword to query these sources concurrently.",
   "还没有启用任何外部源 —— 到「管理区 → 数据源运维 → 外部检索源」里启用一个。":
     "No external source is enabled yet — turn one on under Admin → Source ops → External sources.",

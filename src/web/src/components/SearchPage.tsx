@@ -132,7 +132,7 @@ export function SearchPage({
         </button>
       </form>
 
-      {enabled.length > 1 ? (
+      {enabled.length > 0 ? (
         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
           <span className="text-ink-400">{t("来源")}</span>
           <button
@@ -166,6 +166,12 @@ export function SearchPage({
             );
           })}
         </div>
+      ) : null}
+
+      {enabled.length === 1 && enabled[0]?.id === "searchgal" ? (
+        <p className="rounded-md border border-code-border bg-code-subtle px-2.5 py-1.5 text-[11px] leading-5 text-code">
+          {t("当前只启用了 Galgame 专用源 SearchGal —— 搜任何关键词都只会在 galgame 站点里找。要搜通用资源，管理员请到「管理区 → 数据源运维 → 外部检索源 → 插件商店」启用 GitHub、Hacker News、npm 等纯配置通用源，或配好自建的 SearXNG / PanSou。")}
+        </p>
       ) : null}
 
       {running ? (

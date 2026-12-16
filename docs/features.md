@@ -52,6 +52,8 @@
 
 - **独立页面「外部检索」（`#search`）**：跨第三方站点直接找资源，自带搜索框、来源勾选、URL 状态（`#search?q=&sources=`）与最近搜索；搜索框旁的按钮只是带着关键词跳过去的快捷方式。
 - **三个内置源都可自建**：SearchGal（galgame）、PanSou（网盘/磁力/ed2k）、SearXNG（网页兜底）。后两个需自行部署，在「管理区 → 数据源运维 → 外部检索源」填 `baseUrl` 后启用。
+- **开箱只有 SearchGal（galgame 专用）是启用的**：它只在 galgame 站点里搜，搜索页在只剩这一个源时会明确提示；搜通用资源要到插件商店安装 GitHub / Hacker News / npm 等纯配置源，或配好（自建并填 `baseUrl` 后启用）SearXNG / PanSou。
+- **SearchGal 相关度过滤**：部分 galgame 站没有匹配时会把整站最新目录当搜索结果返回（搜乱码也能回 200 条）；现在要求标题包含全部查询词（忽略大小写/全半角/词序，也兼容「千恋＊万花」「deep-seek」这类标点写法）。1–3 字符的拉丁字母/数字短词按整词匹配（`AI` 不会命中 `Detail`，`v2` 不会命中 `v2ex`），长词仍允许连写子串（`DeepSeekR1` 仍能命中 `deepseek`）；`C++` 保留符号不降级成 `c`。无关条目在占每站名额前就被丢掉，旧缓存也随缓存键升版失效。
 - **红线**：结果不落 `items`，不进时间线 / 每日精选 / RSS / 推送，不参与打分。仅当链接 `url_key` 命中已采集条目时，标绿置顶为「库内已有」。
 - **可分享**：每个源能导出脱敏 JSON（token 与鉴权 header 会清空），「导出全部」给一份 `{version:1, sources:[...]}` 索引；导入支持粘贴 JSON 或填索引 URL。把索引放到 GitHub raw 上就是别人能一键接入的源仓库；内置源不接受导入覆盖。
 - **插件商店**：「管理区 → 数据源运维 → 外部检索源 → 插件商店」里 13 个源一键安装（SearchGal / PanSou / SearXNG + Internet Archive、Steam、Hacker News、Stack Exchange、Crossref、Hugging Face、维基百科、iTunes、npm、GitHub）。纯配置式的装完立刻能用；需自建服务的给出部署命令，填了 `baseUrl` 再启用。每张卡片都有「检测」按钮，用当前配置真跑一次查询。

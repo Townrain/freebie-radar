@@ -26,6 +26,8 @@ const BUILTINS: Map<string, ExternalProvider> = new Map(
 /** 缓存有效期：热门关键词不必每次打上游。0 表示禁用缓存。 */
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_HITS = 120;
+/** 改 provider 的筛选/排序语义时 +1，让旧缓存（可能含已被过滤掉的噪声）立刻失效。 */
+const CACHE_KEY_REVISION = 2;
 
 type ProviderRow = {
   id: string;
@@ -173,7 +175,7 @@ export async function searchExternal(
     all_.map(async ({ provider, timeoutMs, config: cfg }) => {
       const started = Date.now();
       let status: ProviderStatus;
-      const providerQKey = `${normalizedQuery}|${perProvider}|${hashConfig(cfg)}`;
+      const providerQKey = `${normalizedQuery}|${perProvider}|${hashConfig(cfg)}|r${CACHE_KEY_REVISION}`;
       const cached = opts.skipCache ? null : readCache(provider.id, providerQKey);
       if (cached) {
         const existing = attachExisting(cached.hits);

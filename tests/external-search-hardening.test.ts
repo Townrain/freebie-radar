@@ -440,3 +440,49 @@ test("ExternalHitList：已知上游标签翻译为中文文案", async () => {
   assert.equal(tagText("NoSplDrive"), "不限速盘");
   assert.equal(tagText("Direct"), "Direct");
 });
+
+test("SearchPage：只启用 SearchGal 时显示单源提示，来源筛选条仍可见", async () => {
+  const { SearchPage } = (await tsImport("../src/web/src/components/SearchPage.tsx", import.meta.url)) as typeof import("../src/web/src/components/SearchPage.tsx");
+  const g = globalThis as unknown as Record<string, unknown>;
+  const prevEventSource = g.EventSource;
+  const prevFetch = g.fetch;
+  const prevLocation = g.location;
+  const prevHistory = g.history;
+  const internals = (React as unknown as { __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE: { H: unknown } }).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  const prevDispatcher = internals.H;
+  const harness = createHooksHarness(SearchPage, { initialQuery: "", initialSources: [] });
+  function treeText(node: unknown): string {
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (Array.isArray(node)) return node.map(treeText).join(" ");
+    if (node && typeof node === "object" && "props" in node) {
+      const props = (node as { props?: { children?: unknown } }).props;
+      return treeText(props?.children);
+    }
+    return "";
+  }
+  try {
+    FakeEventSource.instances = [];
+    g.EventSource = FakeEventSource;
+    g.fetch = async () => ({ ok: true, json: async () => ({ providers: [
+      { id: "searchgal", label: "SearchGal · Galgame", builtin: true, enabled: true },
+      { id: "pansou", label: "PanSou · 网盘资源", builtin: true, enabled: false },
+    ] }) });
+    g.location = { pathname: "/", search: "" };
+    g.history = { replaceState: () => {} };
+    internals.H = harness.dispatcher;
+    harness.flush();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    harness.flush();
+    const text = treeText(harness.tree);
+    assert.match(text, /当前只启用了 Galgame 专用源 SearchGal/);
+    assert.ok(findButton(harness.tree, "SearchGal · Galgame"), "单源时也要显示来源筛选条");
+    assert.equal(findButton(harness.tree, "PanSou · 网盘资源"), null, "未启用源不应出现在筛选条");
+    assert.equal(FakeEventSource.instances.length, 0, "空查询不应开 SSE");
+  } finally {
+    internals.H = prevDispatcher;
+    g.EventSource = prevEventSource;
+    g.fetch = prevFetch;
+    g.location = prevLocation;
+    g.history = prevHistory;
+  }
+});

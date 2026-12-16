@@ -19,8 +19,72 @@ const DEFAULT_CANDIDATES = [
   "https://vercel.api.searchgal.top",
 ];
 
+/**
+ * SearchGal 的「无结果」并不可靠：个别站点找不到时会回整站目录（而不是空数组）。
+ * 实测 2026-12：搜 deepseek 时真红小站回了 200 条与关键词毫无关系的 galgame；
+ * 搜一段乱码同样回 200 条。照单全收的话，「搜 deepseek」就变成了「看 galgame 网盘列表」。
+ * 所以每条结果必须真的在标题里含查询词，才被当作命中。
+ */
+const LATIN_TO_CJK = /([\p{Script=Latin}\p{N}])(?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/gu;
+const CJK_TO_LATIN = /([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])(?=[\p{Script=Latin}\p{N}])/gu;
+
+function foldForMatch(text: string): string {
+  return text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(LATIN_TO_CJK, "$1 ")
+    .replace(CJK_TO_LATIN, "$1 ");
+}
+
+/** 关键词切词：NFKC + 小写，并在拉丁字母与中日韩文字的交界处切开。C++ / C# 保留符号，不能降级成 "c"。 */
+export function queryTerms(query: string): string[] {
+  return [...new Set(foldForMatch(query).match(/[\p{L}\p{N}]+(?:\+\+|#)?/gu) ?? [])];
+}
+
+/** 短拉丁词（≤3 字符）按整词匹配：AI 命中 "AI 汉化"，不命中 "Detail"、"HENTAI"。 */
+function hasLatinWord(tokens: string[], term: string): boolean {
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i] === term) return true;
+    if (!/^[a-z0-9]+$/.test(tokens[i]!)) continue;
+    // 允许跨标点/空格的同一个词：deep-seek → deep seek → deepseek；A.I. → a i → ai。
+    let joined = tokens[i]!;
+    for (let j = i + 1; j < tokens.length && joined.length < term.length; j += 1) {
+      if (!/^[a-z0-9]+$/.test(tokens[j]!)) break;
+      joined += tokens[j]!;
+      if (joined === term) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 标题里必须出现全部查询词（词序不限）才算相关；如 deepseek-r1 同时匹配 “DeepSeek R1 补丁”和“DeepSeek-R1”。
+ * 短拉丁词（≤3 字符）只按整词匹配：AI/DL/v2/R18 不能命中 Detail/DLsite/v2ex/R180；
+ * 长词仍用子串，避免误伤 DeepSeekR1翻译补丁、ガンシスターdeepseek 这类连写标题。
+ * 中日韩词允许标点差异（千恋万花 → 千恋＊万花）；符号词 C++ 只按含 "c++" 的标题匹配。
+ */
+export function titleMatchesQuery(title: string, terms: string[]): boolean {
+  if (!terms.length) return false;
+  const hay = foldForMatch(title);
+  const tokens = hay.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  return terms.every((term) => {
+    if (/^[a-z0-9]+$/.test(term)) {
+      if (term.length <= 3) return hasLatinWord(tokens, term);
+      return hay.includes(term) || hay.replace(/[^\p{L}\p{N}]+/gu, "").includes(term);
+    }
+    if (/^[\p{L}\p{N}]+$/u.test(term)) {
+      return hay.includes(term) || hay.replace(/[^\p{L}\p{N}]+/gu, "").includes(term);
+    }
+    // 带符号的词（C++ / C#）：标点和加号原样保留，仅容忍空白差异。
+    return hay.includes(term) || hay.replace(/\s+/g, "").includes(term);
+  });
+}
+
 /** 一个候选入口跑一次；没解析到任何 SSE 帧就当成入口失效（CF 挑战页也是 200 + HTML）。 */
 async function tryBase(ctx: Parameters<ExternalProvider["search"]>[0], baseUrl: string, perSite: number): Promise<ExternalHit[]> {
+  const terms = queryTerms(ctx.query);
+  // 纯标点/表情的查询词切完为空：没有可判相关的词，直接当无结果；必须赶在 HTTP 请求之前，别空耗上游。
+  if (!terms.length) return [];
   const res = await ctx.http.raw(`${baseUrl}/gal`, {
     method: "POST",
     headers: {
@@ -56,8 +120,11 @@ async function tryBase(ctx: Parameters<ExternalProvider["search"]>[0], baseUrl: 
       if (taken >= perSite || out.length >= ctx.limit) break;
       const item = raw as { name?: unknown; url?: unknown };
       const url = safeUrl(item.url);
-      const title = pickStr(item.name, 200);
-      if (!url || !title) continue;
+      const rawTitle = typeof item.name === "string" ? item.name : typeof item.name === "number" ? String(item.name) : "";
+      if (!url || !rawTitle.trim()) continue;
+      // 用完整标题验相关度再截断：查询词出现在 200 字之后时不能被误滤；再占 perSite 名额。
+      if (!titleMatchesQuery(rawTitle, terms)) continue;
+      const title = pickStr(rawTitle, 200);
       const titleKey = title.toLowerCase();
       if (seen.has(url) || seen.has(titleKey)) continue;
       seen.add(url);
