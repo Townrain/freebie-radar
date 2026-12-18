@@ -894,75 +894,87 @@ export function ItemDetailDrawer({
         </div>
 
         {/* 底部动作栏 */}
-        <div className="flex flex-wrap items-center gap-2 border-t border-ink-100 bg-surface-hover px-4 py-3 sm:px-5 sm:py-3.5">
-          <a
-            href={item.url}
-            target="_blank"
-            rel="noreferrer noopener"
-            onClick={() => {
-              if (!item.read || (canLike && !item.opened)) {
-                onPatch(item.id, { ...(canLike ? { opened: true } : {}), ...(item.read ? {} : { read: true }) });
-              }
-            }}
-            className="inline-flex min-w-full flex-1 items-center justify-center gap-1.5 rounded-lg bg-solid px-4 py-2.5 text-[13px] font-medium text-on-solid transition-colors hover:bg-solid-hover sm:min-w-0 sm:py-2"
-          >
-            {item.kind === "news" || item.kind === "info" ? t("查看原文详情") : t("打开原帖领取")} <ArrowUpRight size={14} />
-          </a>
-          {canLike && (
-            <button
-              type="button"
-              aria-pressed={item.liked}
-              onClick={() => onPatch(item.id, { liked: !item.liked })}
-              className={
-                "inline-flex grow basis-[calc(50%-0.25rem)] items-center justify-center gap-1 rounded-lg border px-3 py-2.5 text-[13px] transition-colors sm:grow-0 sm:basis-auto sm:py-2 " +
-                (item.liked
-                  ? "border-brand-border bg-brand-subtle text-accent"
-                  : "border-ink-200 bg-surface text-ink-700 hover:bg-ink-100")
-              }
+        <div className="border-t border-ink-100 bg-surface-hover px-4 py-3 sm:px-5 sm:py-3.5">
+          <div className="flex flex-col gap-2">
+            {/* 上层：五键语义色无边框按钮行。<360px 移动优先走网格（5 键 3 列排 3+2，4 键 2 列排 2+2，消除 359px 断点空洞与落单）；≥360px 单行排列，移动端收紧到 12px / px-1 / gap-0.5 以容纳中英文激活态不溢出，sm 起恢复 13px。 */}
+            <div className={`grid items-center gap-x-0.5 gap-y-1 sm:gap-x-1 min-[360px]:flex min-[360px]:flex-nowrap ${canLike ? "grid-cols-3" : "grid-cols-2"}`}>
+              {canLike && (
+                <button
+                  type="button"
+                  aria-pressed={item.liked}
+                  onClick={() => onPatch(item.id, { liked: !item.liked })}
+                  className={
+                    "inline-flex min-h-10 items-center justify-center gap-0.5 rounded-lg px-1 text-[12px] whitespace-nowrap transition-colors sm:min-h-9 sm:gap-1 sm:px-2.5 sm:text-[13px] min-[360px]:flex-1 min-[360px]:basis-0 text-accent " +
+                    (item.liked
+                      ? "bg-brand-border/60 font-medium hover:bg-brand-border/70"
+                      : "bg-brand-subtle hover:bg-brand-border/50")
+                  }
+                >
+                  <ThumbsUp size={14} fill={item.liked ? "currentColor" : "none"} /> {item.liked ? t("已赞") : t("点赞")}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onPatch(item.id, { starred: !item.starred })}
+                className={
+                  "inline-flex min-h-10 items-center justify-center gap-0.5 rounded-lg px-1 text-[12px] whitespace-nowrap transition-colors sm:min-h-9 sm:gap-1 sm:px-2.5 sm:text-[13px] min-[360px]:flex-1 min-[360px]:basis-0 text-code " +
+                  (item.starred
+                    ? "bg-code-border/60 font-medium hover:bg-code-border/70"
+                    : "bg-code-subtle hover:bg-code-border/50")
+                }
+              >
+                <Star size={14} fill={item.starred ? "currentColor" : "none"} /> {item.starred ? t("已收藏") : t("收藏")}
+              </button>
+              <button
+                type="button"
+                onClick={() => onPatch(item.id, { read: !item.read })}
+                className={
+                  "inline-flex min-h-10 items-center justify-center gap-0.5 rounded-lg px-1 text-[12px] whitespace-nowrap transition-colors sm:min-h-9 sm:gap-1 sm:px-2.5 sm:text-[13px] min-[360px]:flex-1 min-[360px]:basis-0 text-deal-strong " +
+                  (item.read
+                    ? "bg-deal-border/60 font-medium hover:bg-deal-border/70"
+                    : "bg-deal-subtle hover:bg-deal-border/50")
+                }
+              >
+                <Eye size={14} /> {item.read ? t("标未读") : t("标已读")}
+              </button>
+              {/* 屏蔽 / 关闭：常显在辅助行里，与前面按钮一起保持统一的语义色块。屏蔽用浅红底与高对比红字保留危险提示，关闭用冷灰中性色。 */}
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onQuickBlock(item);
+                }}
+                className="inline-flex min-h-10 items-center justify-center gap-0.5 rounded-lg px-1 text-[12px] whitespace-nowrap transition-colors sm:min-h-9 sm:gap-1 sm:px-2.5 sm:text-[13px] min-[360px]:flex-1 min-[360px]:basis-0 bg-alert-subtle text-alert-strong hover:bg-alert-border/60"
+              >
+                <ShieldAlert size={14} /> {t("屏蔽")}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onPatch(item.id, { status: "ignored" });
+                  onClose();
+                }}
+                className="inline-flex min-h-10 items-center justify-center gap-0.5 rounded-lg px-1 text-[12px] whitespace-nowrap transition-colors sm:min-h-9 sm:gap-1 sm:px-2.5 sm:text-[13px] min-[360px]:flex-1 min-[360px]:basis-0 bg-ink-200/70 text-ink-700 hover:bg-ink-200 hover:text-ink-950"
+                title={t("单纯不想看，不进屏蔽词")}
+              >
+                <EyeOff size={14} /> {t("关闭")}
+              </button>
+            </div>
+            {/* 下层：唯一主操作，通栏渐变按钮（任何宽度都独占整行，不被辅助按钮挤压） */}
+            <a
+              href={item.url}
+              target="_blank"
+              rel="noreferrer noopener"
+              onClick={() => {
+                if (!item.read || (canLike && !item.opened)) {
+                  onPatch(item.id, { ...(canLike ? { opened: true } : {}), ...(item.read ? {} : { read: true }) });
+                }
+              }}
+              className="drawer-cta inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-lg px-4 text-[13px] font-medium text-on-solid"
             >
-              <ThumbsUp size={14} fill={item.liked ? "currentColor" : "none"} /> {item.liked ? t("已赞") : t("点赞")}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => onPatch(item.id, { starred: !item.starred })}
-            className={
-              "inline-flex grow basis-[calc(50%-0.25rem)] items-center justify-center gap-1 rounded-lg border px-3 py-2.5 text-[13px] transition-colors sm:grow-0 sm:basis-auto sm:py-2 " +
-              (item.starred
-                ? "border-code-border bg-code-subtle text-code"
-                : "border-ink-200 bg-surface text-ink-700 hover:bg-ink-100")
-            }
-          >
-            <Star size={14} fill={item.starred ? "currentColor" : "none"} /> {item.starred ? t("已收藏") : t("收藏")}
-          </button>
-          <button
-            type="button"
-            onClick={() => onPatch(item.id, { read: !item.read })}
-            className="inline-flex grow basis-[calc(50%-0.25rem)] items-center justify-center gap-1 rounded-lg border border-ink-200 bg-surface px-3 py-2.5 text-[13px] text-ink-700 hover:bg-ink-100 sm:grow-0 sm:basis-auto sm:py-2"
-          >
-            <Eye size={14} /> {item.read ? t("标未读") : t("标已读")}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onQuickBlock(item);
-            }}
-            className="inline-flex grow basis-[calc(50%-0.25rem)] items-center justify-center gap-1 rounded-lg border border-alert-border bg-alert-subtle px-3 py-2.5 text-[13px] text-alert hover:bg-alert-subtle/80 sm:grow-0 sm:basis-auto sm:py-2"
-          >
-            <ShieldAlert size={14} /> {t("屏蔽")}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onPatch(item.id, { status: "ignored" });
-              onClose();
-            }}
-            className="inline-flex grow basis-[calc(50%-0.25rem)] items-center justify-center gap-1 rounded-lg border border-ink-200 bg-surface px-3 py-2.5 text-[13px] text-ink-700 hover:bg-ink-100 sm:grow-0 sm:basis-auto sm:py-2"
-            title={t("单纯不想看，不进屏蔽词")}
-          >
-            <EyeOff size={14} /> {t("关闭")}
-          </button>
+              {item.kind === "news" || item.kind === "info" ? t("查看原文详情") : t("打开原帖领取")} <ArrowUpRight size={14} />
+            </a>
+          </div>
         </div>
       </aside>
     </div>

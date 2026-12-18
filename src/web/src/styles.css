@@ -50,6 +50,15 @@
   --color-accent-solid: #312e81;
   --color-deal-solid: #047857;
   --color-alert-solid: #dc2626;
+  /* 详情抽屉「标已读」文字：浅色 deal-border/70 激活 hover 下 --color-deal (#047857) 在 Chromium oklab 渲染实测仅 4.49:1，需加深以稳过 AA ≥ 4.5（7.29:1 / 6.53:1 / 6.43:1 / 6.29:1） */
+  --color-deal-strong: #065f46;
+  /* 详情抽屉「屏蔽」危险幽灵按钮文字：浅色 alert-subtle / hover(alert-border/60) 上需 AA ≥ 4.5（5.91:1 / 5.05:1） */
+  --color-alert-strong: #b91c1c;
+  /* 详情抽屉唯一主 CTA：通栏渐变（深墨蓝 → 靛蓝）。两端白字对比度 15.99:1 / 7.90:1（AA ≥ 4.5） */
+  --color-cta-from: #1e1b4b;
+  --color-cta-to: #4338ca;
+  --color-cta-from-hover: #312e81;
+  --color-cta-to-hover: #4f46e5;
 
   --shadow-panel: none;
   --shadow-drawer: -8px 0 32px rgba(17, 19, 24, 0.08), -1px 0 0 rgba(17, 19, 24, 0.06);
@@ -86,6 +95,15 @@ html[data-theme="dark"] {
   --color-accent-solid: #4f46e5;
   --color-deal-solid: #047857;
   --color-alert-solid: #b91c1c;
+  /* 深色下 deal (#34d399) 在全态上已有 5.84–8.11:1，直接复用 */
+  --color-deal-strong: #34d399;
+  /* 深色下 alert (#f87171) 在 alert-subtle / hover(alert-border/60) 上已有 6.23:1 / 5.56:1，直接复用 */
+  --color-alert-strong: #f87171;
+  /* 深色下实心主按钮走靛蓝，渐变对应靛蓝 → 紫；两端白字对比度 6.29:1 / 7.10:1（AA ≥ 4.5） */
+  --color-cta-from: #4f46e5;
+  --color-cta-to: #6d28d9;
+  --color-cta-from-hover: #4338ca;
+  --color-cta-to-hover: #7c3aed;
 
   --color-solid: #4f46e5;
   --color-solid-hover: #6366f1;
@@ -156,6 +174,17 @@ html[data-theme="dark"] {
 
 @utility drawer-shadow {
   box-shadow: var(--shadow-drawer);
+}
+
+/* 抽屉底部唯一主操作（打开原帖领取 / 查看原文详情）：通栏渐变成视觉焦点，辅助操作走上方无边框语义色行。 */
+.drawer-cta {
+  background-image: linear-gradient(100deg, var(--color-cta-from), var(--color-cta-to));
+}
+.drawer-cta:hover {
+  background-image: linear-gradient(100deg, var(--color-cta-from-hover), var(--color-cta-to-hover));
+}
+.drawer-cta:focus-visible {
+  background-image: linear-gradient(100deg, var(--color-cta-from-hover), var(--color-cta-to-hover));
 }
 
 /*
