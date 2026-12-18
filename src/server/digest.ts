@@ -18,6 +18,7 @@ export type DigestItem = {
   score: number;
   expires_at: string | null;
   published_at: string | null;
+  publishedAt?: string | null;
   price?: number | null;
   is_free?: number;
   obtain?: string | null;
@@ -56,7 +57,7 @@ function recentDigestPushed(day: string): { ids: Set<number>; seeds: DedupeEntry
   if (!ids.size) return { ids, seeds: [] };
   const placeholders = [...ids].map(() => "?").join(",");
   const seeds = all<DedupeEntry>(
-    `SELECT title, url_key AS urlKey FROM items WHERE id IN (${placeholders})`,
+    `SELECT title, url_key AS urlKey, category, COALESCE(published_at, first_seen_at) AS publishedAt FROM items WHERE id IN (${placeholders})`,
     ...ids,
   );
   return { ids, seeds };
@@ -84,7 +85,7 @@ export function pickDaily(date = new Date(), topN = config.dailyTopN): DigestIte
 
   const hidden = digestHiddenCategories();
   const rows = all<DigestItem>(
-    "SELECT id, source_id, title, url, url_key AS urlKey, category, kind, score, expires_at, published_at, price, is_free, obtain, ai, codes FROM items WHERE status = 'active' AND COALESCE(published_at, first_seen_at) >= ? AND (expires_at IS NULL OR expires_at > ?)" +
+    "SELECT id, source_id, title, url, url_key AS urlKey, category, kind, score, expires_at, published_at, COALESCE(published_at, first_seen_at) AS publishedAt, price, is_free, obtain, ai, codes FROM items WHERE status = 'active' AND COALESCE(published_at, first_seen_at) >= ? AND (expires_at IS NULL OR expires_at > ?)" +
       hiddenCategoryFilter(hidden) +
       " ORDER BY score DESC, COALESCE(published_at, first_seen_at) DESC LIMIT 400",
     lookback,
@@ -287,7 +288,7 @@ export function pickWeekly(date = new Date(), topN = 20): DigestItem[] {
   const now = new Date().toISOString();
   const rows = all<DigestItem>(
     `SELECT id, source_id, title, url, url_key AS urlKey, category, kind, score, expires_at, published_at,
-            price, is_free, obtain, ai, codes, ai_quality
+            COALESCE(published_at, first_seen_at) AS publishedAt, price, is_free, obtain, ai, codes, ai_quality
        FROM items
       WHERE status = 'active'
         AND ai_keep = 1

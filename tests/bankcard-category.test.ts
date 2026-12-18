@@ -15,7 +15,7 @@ const { CATEGORY_KEYS, CATEGORY_LABEL, CATEGORY_DESC, CATEGORY_GROUPS } = await 
 const { DEFAULT_CHANNELS, FREEBIE_CATEGORY_KEYS, isFactoryChannel, validateChannels } = await import("../src/shared/channels.ts");
 const { getChannelsSnapshot } = await import("../src/server/channels.ts");
 const { verifyRankClusterPartition, clusterOfCategory } = await import("../src/server/rank/clusters.ts");
-const { classify, demoteEditorialGoods, enforceFreebieEvidence, estimateBankcardRewardRmb, scoreItem } = await import("../src/server/enrich/index.ts");
+const { classify, demoteEditorialGoods, enforceFreebieEvidence, enrichItem, estimateBankcardRewardRmb, scoreItem } = await import("../src/server/enrich/index.ts");
 const { alignKindWithCategory } = await import("../src/server/enrich/kind.ts");
 const { bankcardPeriodicMergeKey, resolveDbMergeKey } = await import("../src/server/enrich/alias.ts");
 const { TitleDeduper } = await import("../src/server/enrich/dedup.ts");
@@ -218,6 +218,12 @@ test("bankcard 确定性周期去重：同银行同活动同自然月合并，�
   const td = new TitleDeduper([dec3, dec20, dec31, jan1], [], { maxGapHours: 48 });
   assert.equal(td.rootOf(dec3), td.rootOf(dec20), "同月 bc: 周期条目应突破 48h 窗口合并");
   assert.notEqual(td.rootOf(dec31), td.rootOf(jan1), "跨自然月周期条目即使仅差 24h 也不得合并");
+
+  // UTC+8（Asia/Shanghai）月界：2026-12-31T16:00:00Z = 北京时间 2027-01-01 00:00:00
+  assert.equal(bankcardPeriodicMergeKey("招行微信立减金", "2026-12-31T15:59:59Z"), "bc:cmb:wx-lijianjin:2026-12");
+  assert.equal(bankcardPeriodicMergeKey("招行微信立减金", "2026-12-31T16:00:00Z"), "bc:cmb:wx-lijianjin:2027-01");
+  assert.equal(bankcardPeriodicMergeKey("招行微信立减金", "2026-12-31 16:00:00"), "bc:cmb:wx-lijianjin:2027-01");
+  assert.notEqual(bankcardPeriodicMergeKey("招行 2026/13 微信立减金", null), "bc:cmb:wx-lijianjin:2026-13");
 });
 
 test("bankcard 分类防误杀、繁体港卡覆盖、积分/数字误估修复与多词品牌冲突", () => {
@@ -231,6 +237,37 @@ test("bankcard 分类防误杀、繁体港卡覆盖、积分/数字误估修复�
   assert.notEqual(classify("Git 提交行注释规范", "").category, "bankcard");
   assert.notEqual(classify("华为发布新款手机，广发邀请函", "").category, "bankcard");
   assert.equal(classify("恒生科技震荡走强，花旗看好下半年", "").category, "stock");
+  assert.notEqual(classify("迎新晚会", "").category, "bankcard");
+  assert.notEqual(classify("迎新晚会领红包抽奖", "").category, "bankcard");
+  assert.notEqual(classify("年会回赠礼品福利", "").category, "bankcard");
+
+  // 微信支付立减金与话费共现应归 bankcard，不被 goods 抢走
+  assert.equal(classify("微信支付立减金 5 元充话费", "").category, "bankcard");
+
+  // enrichItem：银行卡专源 categoryHint="bankcard" 可兜底落入 goods 的条目，但不覆盖 finance/stock
+  assert.equal(classify("招行 12 月话费充值优惠券", "").category, "goods");
+  const rescued = enrichItem(
+    {
+      externalId: "hint-1",
+      url: "https://bc-hint.test/1",
+      title: "招行 12 月话费充值优惠券",
+      summary: "限时领取",
+      publishedAt: "2026-12-10T08:00:00Z",
+    },
+    "tg-tossichannel",
+    { categoryHint: "bankcard" },
+  )!;
+  assert.equal(rescued.category, "bankcard");
+  assert.equal(
+    resolveDbMergeKey(rescued.title, rescued.summary ?? "", { category: rescued.category, publishedAt: rescued.publishedAt }),
+    "bc:cmb:topup:2026-12",
+  );
+  const finItem = enrichItem(
+    { externalId: "hint-fin", url: "https://bc-hint.test/fin", title: "招商银行发布 2026 年三季报财报营收增长", summary: "净利润与股价" },
+    "tg-tossichannel",
+    { categoryHint: "bankcard" },
+  )!;
+  assert.equal(finItem.category, "finance");
 
   // 繁体港卡主力源应正确归类为 bankcard
   assert.equal(classify("中銀香港 12 月微信立減金 10 港元", "").category, "bankcard");
@@ -253,6 +290,16 @@ test("bankcard 分类防误杀、繁体港卡覆盖、积分/数字误估修复�
   const sc = { title: "渣打信用卡迎新限时签账回赠优惠活动攻略", category: "bankcard" };
   const hkTd = new TitleDeduper([hsbcTrad, sc]);
   assert.notEqual(hkTd.rootOf(hsbcTrad), hkTd.rootOf(sc), "滙豐 与 渣打 必须触发品牌冲突");
+
+  // 短银行简称（招行/工行/建行/农行）同样触发品牌冲突，不被 Jaccard 合并
+  const cmbShort = { title: "招行信用卡新户限时消费达标领好礼活动攻略", category: "bankcard" };
+  const icbcShort = { title: "工行信用卡新户限时消费达标领好礼活动攻略", category: "bankcard" };
+  const shortTd1 = new TitleDeduper([cmbShort, icbcShort]);
+  assert.notEqual(shortTd1.rootOf(cmbShort), shortTd1.rootOf(icbcShort), "招行 与 工行 短简称不得误合并");
+  const ccbShort = { title: "建行信用卡新户限时消费达标领好礼活动攻略", category: "bankcard" };
+  const abcShort = { title: "农行信用卡新户限时消费达标领好礼活动攻略", category: "bankcard" };
+  const shortTd2 = new TitleDeduper([ccbShort, abcShort]);
+  assert.notEqual(shortTd2.rootOf(ccbShort), shortTd2.rootOf(abcShort), "建行 与 农行 短简称不得误合并");
 });
 
 test("bankcard 全链路 title_key 同步、push 不覆盖、dedup_bucket 重建与列表按月折叠", async () => {

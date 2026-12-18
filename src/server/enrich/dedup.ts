@@ -275,13 +275,36 @@ const BANKCARD_RECURRING_PATTERNS: Array<[RegExp, string]> = [
   [/[红紅]包/, "redpacket"],
 ];
 
+export const DEFAULT_BANKCARD_TIMEZONE = "Asia/Shanghai";
+const MONTH_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
+
+function formatYearMonthInZone(ms: number, timeZone = DEFAULT_BANKCARD_TIMEZONE): string {
+  const tz = timeZone && timeZone.trim() ? timeZone.trim() : DEFAULT_BANKCARD_TIMEZONE;
+  let fmt = MONTH_FORMATTERS.get(tz);
+  if (!fmt) {
+    try {
+      fmt = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit" });
+    } catch {
+      fmt = MONTH_FORMATTERS.get(DEFAULT_BANKCARD_TIMEZONE) ??
+        new Intl.DateTimeFormat("en-CA", { timeZone: DEFAULT_BANKCARD_TIMEZONE, year: "numeric", month: "2-digit" });
+    }
+    if (MONTH_FORMATTERS.size < 32) MONTH_FORMATTERS.set(tz, fmt);
+  }
+  return fmt.format(new Date(ms)).slice(0, 7);
+}
+
 /**
  * 银行卡周期活动确定性合并键：`bc:<发卡行/卡组织>:<活动名>:<自然月YYYY-MM>`。
  * 放在规则去重层（而非 ai-dedup.ts），确保同一银行同一周期活动在同自然月内稳定折叠，
  * 跨月自动分开不误合并，且不同银行（如招行 vs 工行）互不碰撞；
  * 开卡礼/商户 Offer 因同月可能对应不同卡种或商户，保留原 title 合并键避免误合并。
+ * 默认按 `Asia/Shanghai`（与仓库推送默认时区一致）切分自然月，避免 UTC 导致东八区每月 1 日 00:00–07:59 错落入上月。
  */
-export function bankcardPeriodicMergeKey(title: string, publishedAt?: string | null): string | null {
+export function bankcardPeriodicMergeKey(
+  title: string,
+  publishedAt?: string | null,
+  timeZone = DEFAULT_BANKCARD_TIMEZONE,
+): string | null {
   if (!title) return null;
   const issuer = BANKCARD_ISSUER_PATTERNS.find(([re]) => re.test(title))?.[1];
   if (!issuer) return null;
@@ -289,12 +312,17 @@ export function bankcardPeriodicMergeKey(title: string, publishedAt?: string | n
   if (!activity) return null;
   let month = "";
   if (publishedAt) {
-    const ms = Date.parse(publishedAt);
-    if (!Number.isNaN(ms)) month = new Date(ms).toISOString().slice(0, 7);
+    const trimmed = publishedAt.trim();
+    const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed) ? `${trimmed.replace(" ", "T")}Z` : trimmed;
+    const ms = Date.parse(normalized);
+    if (!Number.isNaN(ms)) month = formatYearMonthInZone(ms, timeZone);
   }
   if (!month) {
     const ym = /(20\d{2})\s*[-/.年]\s*(\d{1,2})/.exec(title);
-    month = ym ? `${ym[1]}-${ym[2]!.padStart(2, "0")}` : new Date().toISOString().slice(0, 7);
+    const mNum = ym ? Number(ym[2]) : NaN;
+    month = ym && mNum >= 1 && mNum <= 12
+      ? `${ym[1]}-${String(mNum).padStart(2, "0")}`
+      : formatYearMonthInZone(Date.now(), timeZone);
   }
   return `bc:${issuer}:${activity}:${month}`;
 }
@@ -387,8 +415,10 @@ const EXCLUSIVE_BRANDS = new Set([
   "京东", "淘宝", "天猫", "拼多多", "美团", "饿了么", "支付宝", "微信", "雷鸟",
   "中国银行", "招商银行", "建设银行", "工商银行", "农业银行", "交通银行", "中信银行",
   "浦发银行", "广发银行", "兴业银行", "平安银行", "邮储银行", "民生银行", "光大银行",
+  "招行", "工行", "农行", "農行", "建行", "中行", "交行", "中信", "浦发", "浦發", "广发", "廣發",
+  "兴业", "興業", "邮储", "郵儲", "光大", "平安卡", "中银", "中銀", "星展",
   "云闪付", "雲閃付", "银联", "銀聯", "unionpay", "汇丰", "滙豐", "hsbc", "恒生", "恆生", "渣打", "花旗", "citi",
-  "中银香港", "中銀香港", "bochk", "amex", "chase", "capital one", "bilt", "dbs", "ocbc", "uob",
+  "中银香港", "中銀香港", "bochk", "amex", "american express", "chase", "capital one", "bilt", "dbs", "ocbc", "uob",
   "racknerd", "dmit", "搬瓦工", "bandwagon", "ovh", "hetzner", "netcup", "dedirock", "inmotion", "deluxhost",
   "cloudflare", "github", "gitlab", "aws", "azure", "oracle", "甲骨文",
 ]);

@@ -292,15 +292,26 @@ export function createHttp(options: { proxy?: string; timeoutMs?: number; gapMs?
 
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeout);
+    // 用 Headers.set 大小写无关覆盖（避免 user-agent 与 User-Agent 被拼成两个值），
+    // 并与 buildCurlArgs 保持一致：携带凭据头且未显式要求 follow 时禁止自动跟随重定向防跨站泄密。
+    const headers = new Headers();
+    headers.set("user-agent", ua);
+    headers.set("accept-language", "zh-CN,zh;q=0.9,en;q=0.8");
+    headers.set("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.9,*/*;q=0.8");
+    let hasCredentials = false;
+    for (const [k, v] of Object.entries(opts.headers ?? {})) {
+      if (CTL_OR_NEWLINE_RE.test(k) || CTL_OR_NEWLINE_RE.test(v)) {
+        clearTimeout(timer);
+        throw new Error(`HTTP 请求头包含非法控制字符: ${k}`);
+      }
+      if (CREDENTIAL_HEADERS.has(k.toLowerCase()) && v.trim()) hasCredentials = true;
+      headers.set(k, v);
+    }
+    const followRedirects = opts.redirect === "follow" || (opts.redirect !== "manual" && !hasCredentials);
     const init: RequestInit & { dispatcher?: unknown } = {
       method: opts.method ?? "GET",
-      headers: {
-        "user-agent": ua,
-        "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
-        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.9,*/*;q=0.8",
-        ...opts.headers,
-      },
-      redirect: opts.redirect ?? "follow",
+      headers,
+      redirect: followRedirects ? "follow" : "manual",
       signal: ac.signal,
       body: opts.body,
     };

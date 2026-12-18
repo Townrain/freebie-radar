@@ -470,14 +470,20 @@ function sentLastHour(userId: number): number {
 
 function recentUserSeeds(userId: number, includeQueued = true): DedupeEntry[] {
   const since = new Date(Date.now() - 24 * 3_600_000).toISOString();
-  const rows = all<{ title: string; canonical_id: number | null }>(
-    `SELECT i.title AS title, i.canonical_id AS canonical_id
+  const rows = all<{ title: string; canonical_id: number | null; category: string | null; published_at: string | null }>(
+    `SELECT i.title AS title, i.canonical_id AS canonical_id, i.category AS category,
+            COALESCE(i.published_at, i.first_seen_at) AS published_at
        FROM user_push_deliveries d JOIN items i ON i.id = d.item_id
       WHERE d.user_id = ? AND d.queued_at >= ? ${includeQueued ? "" : "AND d.status = 'sent'"}`,
     userId,
     since,
   );
-  return rows.map((r) => ({ title: r.title, canonicalId: r.canonical_id ?? null }));
+  return rows.map((r) => ({
+    title: r.title,
+    canonicalId: r.canonical_id ?? null,
+    category: r.category ?? null,
+    publishedAt: r.published_at ?? null,
+  }));
 }
 
 /* ------------------------------------------------------------------ *
@@ -1212,11 +1218,12 @@ export function previewUserPush(userId: number, limit = 6): {
     obtain: string | null;
     expires_at: string | null;
     published_at: string | null;
+    first_seen_at: string;
     ai: string | null;
     canonical_id: number | null;
   }>(
     `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain,
-            expires_at, published_at, ai, canonical_id
+            expires_at, published_at, first_seen_at, ai, canonical_id
        FROM items WHERE status = 'active' AND NOT EXISTS (
          SELECT 1 FROM user_push_deliveries d WHERE d.user_id = ? AND d.item_id = items.id AND d.status = 'sent'
        ) ORDER BY COALESCE(published_at, first_seen_at) DESC LIMIT 180`,
@@ -1244,14 +1251,17 @@ export function previewUserPush(userId: number, limit = 6): {
   const hidden = new Set(all<{ item_id: number }>("SELECT item_id FROM user_item_states WHERE user_id = ? AND hidden = 1", userId).map((r) => r.item_id));
   // 事件级快照：试算预览扫一整批条目，AI 设置只读一次
   const aiSettings = getAiSettings();
-  const deduper = s.dedupeByTitle
-    ? new TitleDeduper(
-        rows.map((r) => ({ title: r.title, canonicalId: r.canonical_id ?? null })),
-        recentUserSeeds(userId, true),
-      )
-    : null;
+  const previewEntries: DedupeEntry[] = rows.map((r) => ({
+    title: r.title,
+    canonicalId: r.canonical_id ?? null,
+    category: r.category ?? null,
+    publishedAt: r.published_at ?? r.first_seen_at,
+  }));
+  const deduper = s.dedupeByTitle ? new TitleDeduper(previewEntries, recentUserSeeds(userId, true)) : null;
 
-  for (const r of rows) {
+  for (let i = 0; i < rows.length; i += 1) {
+    const r = rows[i]!;
+    const previewEntry = previewEntries[i]!;
     if (hidden.has(r.id)) { rejectedBy.hidden = (rejectedBy.hidden ?? 0) + 1; continue; }
     if (isBlocked(r, rules)) {
       rejectedBy.blocked = (rejectedBy.blocked ?? 0) + 1;
@@ -1287,7 +1297,7 @@ export function previewUserPush(userId: number, limit = 6): {
       rejectedBy[reason] = (rejectedBy[reason] ?? 0) + 1;
       continue;
     }
-    if (deduper?.isDuplicate({ title: item.title, canonicalId: item.canonicalId ?? null })) {
+    if (deduper?.isDuplicate(previewEntry)) {
       rejectedBy.duplicate = (rejectedBy.duplicate ?? 0) + 1;
       continue;
     }
@@ -1301,7 +1311,7 @@ export function previewUserPush(userId: number, limit = 6): {
       rejectedBy.lowScore = (rejectedBy.lowScore ?? 0) + 1;
       continue;
     }
-    deduper?.markSeen({ title: item.title, canonicalId: item.canonicalId ?? null });
+    deduper?.markSeen(previewEntry);
     const line = `[${sourceLabel(r.source_id)}] ${r.title.slice(0, 60)} · ${Math.round(r.score)} 分`;
     if (d.push) instant.push(line);
     else batch.push(line);

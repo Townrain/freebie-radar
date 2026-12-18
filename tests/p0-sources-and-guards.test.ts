@@ -33,7 +33,8 @@ const {
 const { registerApi } = await import("../src/server/routes.ts");
 const { saveAiSettings } = await import("../src/server/enrich/ai-settings.ts");
 const { enqueueForAi, aiQueueStats } = await import("../src/server/enrich/ai-queue.ts");
-const { savePushSettings } = await import("../src/server/push.ts");
+const { flushBatch, previewPush, resetPushQueueForTests, restorePending, savePushSettings } = await import("../src/server/push.ts");
+const { dispatchUserPush, previewUserPush, saveUserPushConfig } = await import("../src/server/user-push.ts");
 
 function startLocalServer(
   handler: (req: IncomingMessage, res: ServerResponse) => void,
@@ -509,4 +510,264 @@ test("P0 SEEDS、rss-ggdeals 双 feed 拆分与 /api/sources region 元数据契
   assert.equal(body.sources.find((s) => s.id === "rss-uscardforum-cc")?.region, "US");
   assert.equal(body.sources.find((s) => s.id === "rss-milelion-sg")?.region, "SG");
   assert.equal(body.sources.find((s) => s.id === "rss-openalternative")?.region, null);
+});
+
+test("http fetch 回退：凭据头（ITAD-API-Key）默认不跟随重定向，且 User-Agent 大小写无关覆盖", async () => {
+  let targetHits = 0;
+  let leakedKey: string | undefined;
+  let seenUa: string | undefined;
+  const targetSrv = await startLocalServer((req, res) => {
+    targetHits += 1;
+    leakedKey = typeof req.headers["itad-api-key"] === "string" ? req.headers["itad-api-key"] : undefined;
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("target");
+  });
+  const srv = await startLocalServer((req, res) => {
+    if (req.url === "/redir") {
+      res.writeHead(302, { location: `http://127.0.0.1:${targetSrv.port}/leak` });
+      res.end();
+      return;
+    }
+    seenUa = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : undefined;
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("ok");
+  });
+  try {
+    const http = createHttp({ gapMs: 0, disableCurl: true });
+    const r302 = await http.raw(`http://127.0.0.1:${srv.port}/redir`, {
+      headers: { "ITAD-API-Key": "secret-itad-key" },
+    });
+    assert.equal(r302.status, 302, "携带 ITAD-API-Key 时 fetch 回退不得自动跟随重定向");
+    assert.equal(targetHits, 0, "不得向重定向目标发起请求");
+    assert.equal(leakedKey, undefined, "不得向重定向目标转发 ITAD-API-Key");
+
+    const customUa = "smzdm_android_V10.4.1 rv:841";
+    const rUa = await http.raw(`http://127.0.0.1:${srv.port}/ua`, {
+      headers: { "User-Agent": customUa },
+    });
+    assert.equal(rUa.status, 200);
+    assert.equal(seenUa, customUa, "User-Agent 应覆盖默认 user-agent，不得拼接成两个 UA");
+  } finally {
+    await srv.close();
+    await targetSrv.close();
+  }
+});
+
+test("首轮静默（AI 开启）：跳过同步审核与即时/补推，仅入低优队列", async () => {
+  const sourceId = "rss-first-run-ai-test";
+  db.run("DELETE FROM items WHERE source_id = ?", sourceId);
+  db.run("DELETE FROM runs WHERE source_id = ?", sourceId);
+  db.run("DELETE FROM source_health WHERE source_id = ?", sourceId);
+  db.run("DELETE FROM sources WHERE id = ?", sourceId);
+  db.run(
+    "INSERT INTO sources (id, name, kind, enabled, config, interval_sec, created_at) VALUES (?, 'AI首轮测试', 'rss', 1, ?, 1800, ?)",
+    sourceId,
+    JSON.stringify({ feeds: [{ id: "ai-first", url: "https://ai-first.test/rss" }] }),
+    new Date().toISOString(),
+  );
+  savePushSettings({
+    enabled: true,
+    instantScore: 1,
+    batchScore: 1,
+    quietEnabled: false,
+    kinds: [],
+    obtainModes: [],
+    categories: [],
+    pushTiming: "wait_ai",
+    pushAfterBackfill: true,
+    onlyAiKeep: false,
+  });
+  saveAiSettings({ enabled: true, baseUrl: "http://127.0.0.1:9/v1", model: "silent-ai", batchSize: 10, concurrency: 1, timeoutSec: 5, aiDedupEnabled: false });
+
+  let telegramCalls = 0;
+  let releaseAi!: () => void;
+  const aiGate = new Promise<void>((r) => { releaseAi = r; });
+  let aiCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const u = String(input);
+    if (u.includes("api.telegram.org")) {
+      telegramCalls += 1;
+      return new Response(JSON.stringify({ ok: true, result: { message_id: telegramCalls } }), { status: 200 });
+    }
+    aiCalls += 1;
+    await aiGate;
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: JSON.stringify([{ index: 0, keep: true, kind: "freebie", category: "software", obtain: "free", quality: 5, reason: "ok" }]) } }],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const xml = `<?xml version="1.0"?><rss version="2.0"><channel><title>T</title><item><title>免费领取 AI 首轮测试软件激活码</title><link>https://ai-first.test/1</link><description>0元免费领取</description></item></channel></rss>`;
+    const fakeHttp = {
+      raw: async () => { throw new Error("unused"); },
+      json: async () => { throw new Error("unused"); },
+      text: async (url: string) => ({ status: 200, url, headers: new Headers(), bytes: Buffer.from(xml), body: xml, contentType: "application/xml" }),
+    } as unknown as HttpClient;
+
+    // 即使 AI 响应尚未释放，runSource 也必须立即返回（证明走了异步低优队列而非同步 reviewFreshNow）
+    const summary = await runSource(sourceId, { http: fakeHttp, log: () => {} });
+    assert.equal(summary.status, "ok");
+    assert.equal(summary.inserted, 1);
+    assert.equal(telegramCalls, 0);
+
+    releaseAi();
+    for (let i = 0; i < 80 && (aiCalls === 0 || aiQueueStats().running || aiQueueStats().queued > 0); i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(aiCalls >= 1, "低优异步队列应完成审核");
+    assert.equal(telegramCalls, 0, "首轮静默条目 pushOnApprove=false，AI 通过后也不得补推");
+    const row = db.get<{ pushed_at: string | null; ai_keep: number | null }>("SELECT pushed_at, ai_keep FROM items WHERE source_id = ?", sourceId)!;
+    assert.equal(row.pushed_at, null);
+    assert.equal(row.ai_keep, 1);
+  } finally {
+    releaseAi();
+    globalThis.fetch = origFetch;
+    saveAiSettings({ enabled: false, baseUrl: "", model: "" });
+    savePushSettings({ enabled: false });
+    db.run("DELETE FROM items WHERE source_id = ?", sourceId);
+    db.run("DELETE FROM runs WHERE source_id = ?", sourceId);
+    db.run("DELETE FROM source_health WHERE source_id = ?", sourceId);
+    db.run("DELETE FROM sources WHERE id = ?", sourceId);
+  }
+});
+
+test("bankcard 周期去重：全局攒批/预览与个人推送/预览均命中 bc: 周期键且保留 title_key", async () => {
+  resetPushQueueForTests();
+  const src = "tg-tossichannel";
+  const nowIso = new Date().toISOString();
+  db.run("DELETE FROM user_push_deliveries");
+  db.run("DELETE FROM user_push_configs");
+  db.run("DELETE FROM users WHERE username = 'bc-dedup-user'");
+  db.run("DELETE FROM items WHERE source_id = ?", src);
+
+  const insertItem = (ext: string, title: string, score: number, pushedAt: string | null) =>
+    Number(
+      db.run(
+        `INSERT INTO items (source_id, external_id, url, url_key, title, title_key, category, kind, score, status, is_free, obtain, ai_keep, published_at, first_seen_at, last_seen_at, pushed_at)
+         VALUES (?, ?, ?, ?, ?, '', 'bankcard', 'freebie', ?, 'active', 1, 'free', 1, ?, ?, ?, ?)`,
+        src, ext, `https://bc-push.test/${ext}`, `bc-push.test/${ext}`, title, score, nowIso, nowIso, nowIso, pushedAt,
+      ).lastInsertRowid,
+    );
+
+  const sentId = insertItem("p-sent", "招行 微信立减金 2 元活动", 90, nowIso);
+  const dupBatchId = insertItem("p-dup", "招商银行 微信立减金 5 元领取", 65, null);
+  const otherBankId = insertItem("p-icbc", "工商银行 微信立减金 5 元领取", 65, null);
+
+  // 1) 全局预览 & 攒批去重
+  savePushSettings({
+    enabled: true,
+    instantScore: 85,
+    batchScore: 60,
+    batchIntervalMin: 30,
+    quietEnabled: false,
+    dedupeByTitle: true,
+    kinds: [],
+    obtainModes: [],
+    categories: [],
+    aiFallbackMode: "ignore_ai",
+    onlyAiKeep: false,
+  });
+  const globalPrev = previewPush(20);
+  assert.ok(globalPrev.rejectedBy.duplicate >= 1, "全局预览应将同月同银行周期重复项计为 duplicate");
+
+  const sentBodies: string[] = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("api.telegram.org")) {
+      sentBodies.push(String(init?.body ?? ""));
+      return new Response(JSON.stringify({ ok: true, result: { message_id: sentBodies.length } }), { status: 200 });
+    }
+    throw new Error("unexpected fetch: " + String(input));
+  }) as typeof fetch;
+
+  try {
+    // 直写 push_pending 绕过 pushInstant，验证 flushBatch 二次回查后会带上 category/publishedAt 与已推种子去重
+    db.run("DELETE FROM push_pending");
+    db.run("DELETE FROM push_pending_claims");
+    resetPushQueueForTests();
+    db.run(
+      "INSERT INTO push_pending (item_id, source_id, payload, created_at) VALUES (?, ?, ?, ?)",
+      dupBatchId,
+      src,
+      JSON.stringify({
+        item: { id: dupBatchId, title: "招商银行 微信立减金 5 元领取", url: "https://bc-push.test/p-dup", score: 65, codes: [], expiresAt: null },
+        subHits: [],
+        route: null,
+        reason: "batch",
+      }),
+      nowIso,
+    );
+    db.run(
+      "INSERT INTO push_pending (item_id, source_id, payload, created_at) VALUES (?, ?, ?, ?)",
+      otherBankId,
+      src,
+      JSON.stringify({
+        item: { id: otherBankId, title: "工商银行 微信立减金 5 元领取", url: "https://bc-push.test/p-icbc", score: 65, codes: [], expiresAt: null },
+        subHits: [],
+        route: null,
+        reason: "batch",
+      }),
+      nowIso,
+    );
+    restorePending();
+    sentBodies.length = 0;
+    const flushed = await flushBatch(true);
+    assert.equal(flushed, 1, "全局攒批应拦截同月招行周期重复项，仅发送工行项");
+    const dupRow = db.get<{ pushed_at: string | null }>("SELECT pushed_at FROM items WHERE id = ?", dupBatchId)!;
+    const icbcRow = db.get<{ pushed_at: string | null; title_key: string | null }>("SELECT pushed_at, title_key FROM items WHERE id = ?", otherBankId)!;
+    assert.equal(dupRow.pushed_at, null);
+    assert.ok(icbcRow.pushed_at);
+    assert.ok(icbcRow.title_key?.startsWith("bc:icbc:wx-lijianjin:"), `攒批推送落库应写入 bc: 周期键，实际 ${icbcRow.title_key}`);
+
+    // 2) 个人推送 & 个人预览：recentUserSeeds 与 previewEntries 带上 category/publishedAt 且传同一引用
+    const userId = Number(
+      db.run(
+        `INSERT INTO users (linuxdo_id, username, name, trust_level, disabled, rss_token, created_at, last_login_at)
+         VALUES (88801, 'bc-dedup-user', 'BC User', 2, 0, 'tok-bc-dedup', ?, ?)`,
+        nowIso, nowIso,
+      ).lastInsertRowid,
+    );
+    saveUserPushConfig(userId, {
+      enabled: true,
+      botToken: "123456:fake_test_token_0123456789",
+      chatId: "777777",
+      instantScore: 60,
+      batchScore: 50,
+      quietEnabled: false,
+      dedupeByTitle: true,
+      kinds: [],
+      obtainModes: [],
+      categories: [],
+      aiFallbackMode: "ignore_ai",
+      onlyAiKeep: false,
+    });
+    db.run(
+      `INSERT INTO user_push_deliveries (user_id, item_id, title_key, status, reason, route_name, queued_at, sent_at)
+       VALUES (?, ?, 'bc:cmb', 'sent', 'instant', NULL, ?, ?)`,
+      userId, sentId, nowIso, nowIso,
+    );
+
+    const userPrev = previewUserPush(userId, 20);
+    assert.ok((userPrev.rejectedBy.duplicate ?? 0) >= 1, "个人预览应识别同月招行周期重复项");
+
+    const userDupId = insertItem("p-user-dup", "招商银行 微信立减金 8 元", 90, null);
+    sentBodies.length = 0;
+    const userSent = await dispatchUserPush(src, [
+      { id: userDupId, title: "招商银行 微信立减金 8 元", url: "https://bc-push.test/p-user-dup", score: 90, codes: [], expiresAt: null, isFree: true, aiKeep: true, kind: "freebie", category: "bankcard", obtain: "free", publishedAt: nowIso },
+    ]);
+    assert.equal(userSent, 0, "个人推送 recentUserSeeds 应拦截同月招行周期重复项");
+    assert.equal(sentBodies.length, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    resetPushQueueForTests();
+    savePushSettings({ enabled: false });
+    db.run("DELETE FROM user_push_deliveries");
+    db.run("DELETE FROM user_push_configs");
+    db.run("DELETE FROM users WHERE username = 'bc-dedup-user'");
+    db.run("DELETE FROM items WHERE source_id = ?", src);
+  }
 });

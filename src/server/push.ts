@@ -1440,12 +1440,13 @@ async function deliverClaimedBatch(rawTake: QueueItem[], s: PushSettings): Promi
     obtain: string | null;
     expires_at: string | null;
     published_at: string | null;
+    first_seen_at: string;
     pushed_at: string | null;
 status: string;
     ai: string | null;
     canonical_id: number | null;
   }>(
-    `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain, expires_at, published_at, pushed_at, status, ai, canonical_id
+    `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain, expires_at, published_at, first_seen_at, pushed_at, status, ai, canonical_id
        FROM items WHERE id IN (${ph})`,
     ...ids,
   );
@@ -1497,7 +1498,13 @@ status: string;
 
   let take = refreshed;
   if (s.dedupeByTitle && refreshed.length) {
-    const entries = refreshed.map((q) => ({ title: q.item.title, q }));
+    const entries = refreshed.map((q) => ({
+      title: q.item.title,
+      canonicalId: q.item.canonicalId ?? null,
+      category: q.item.category ?? null,
+      publishedAt: q.item.publishedAt ?? rowMap.get(q.id)?.first_seen_at ?? null,
+      q,
+    }));
     const deduper = new TitleDeduper(entries, recentPushedSeeds(false));
     take = [];
     for (const entry of entries) {
@@ -1755,10 +1762,13 @@ export function previewPush(limit = 6): {
     expires_at: string | null;
     pushed_at: string | null;
 published_at: string | null;
+    publishedAt: string | null;
+    canonicalId: number | null;
     ai: string | null;
     canonical_id: number | null;
   }>(
-    `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain, expires_at, pushed_at, published_at, ai, canonical_id
+    `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain, expires_at, pushed_at, published_at,
+            COALESCE(published_at, first_seen_at) AS publishedAt, canonical_id AS canonicalId, ai, canonical_id
      FROM items WHERE status = 'active' AND pushed_at IS NULL AND COALESCE(published_at, first_seen_at) >= ?
      ORDER BY score DESC LIMIT 180`,
     new Date(Date.now() - lookbackHours * 3_600_000).toISOString(),

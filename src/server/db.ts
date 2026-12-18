@@ -932,7 +932,8 @@ const MIGRATIONS: MigrationEntry[] = [
    *   2. 将 P0 阶段暂挂 `goods` 的 11 个银行卡源历史条目迁移至 `bankcard`（跳过人工纠正行）。
    * 幂等可重放：已含 `bankcard` 的频道与已迁移条目不会被重复写入。
    */
-  guarded((conn) => repairBankcardCategoryMigration(conn)),
+  // v57 含数据写入（settings.channels 与 items），不使用 guarded()，避免吞掉 duplicate column 推进 user_version
+  (conn) => repairBankcardCategoryMigration(conn),
 ];
 /**
  * 迁移链的段数 = 最新 user_version。
