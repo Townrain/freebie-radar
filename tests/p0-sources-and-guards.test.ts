@@ -33,7 +33,7 @@ const {
 const { registerApi } = await import("../src/server/routes.ts");
 const { saveAiSettings } = await import("../src/server/enrich/ai-settings.ts");
 const { enqueueForAi, aiQueueStats } = await import("../src/server/enrich/ai-queue.ts");
-const { flushBatch, previewPush, resetPushQueueForTests, restorePending, savePushSettings } = await import("../src/server/push.ts");
+const { flushBatch, previewPush, pushInstant, resetPushQueueForTests, restorePending, savePushSettings } = await import("../src/server/push.ts");
 const { dispatchUserPush, previewUserPush, saveUserPushConfig } = await import("../src/server/user-push.ts");
 
 function startLocalServer(
@@ -768,6 +768,101 @@ test("bankcard 周期去重：全局攒批/预览与个人推送/预览均命中
     db.run("DELETE FROM user_push_deliveries");
     db.run("DELETE FROM user_push_configs");
     db.run("DELETE FROM users WHERE username = 'bc-dedup-user'");
+    db.run("DELETE FROM items WHERE source_id = ?", src);
+  }
+});
+
+test("push 落库保留既有非空 title_key（即时与攒批均不覆盖，空串仍回填）", async () => {
+  const src = "tg-tossichannel";
+  const nowIso = new Date().toISOString();
+  db.run("DELETE FROM push_pending");
+  db.run("DELETE FROM push_pending_claims");
+  db.run("DELETE FROM items WHERE source_id = ?", src);
+  resetPushQueueForTests();
+
+  const insertItem = (ext: string, title: string, score: number, presetKey: string) =>
+    Number(
+      db.run(
+        `INSERT INTO items (source_id, external_id, url, url_key, title, title_key, category, kind, score, status, is_free, obtain, ai_keep, published_at, first_seen_at, last_seen_at, pushed_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'bankcard', 'freebie', ?, 'active', 1, 'free', 1, ?, ?, ?, NULL)`,
+        src, ext, `https://bc-keep.test/${ext}`, `bc-keep.test/${ext}`, title, presetKey, score, nowIso, nowIso, nowIso,
+      ).lastInsertRowid,
+    );
+
+  const instBcId = insertItem("k-inst-bc", "招商银行 微信立减金 6 元领取", 92, "bc:cmb:preset-keep");
+  const instPlainId = insertItem("k-inst-plain", "交通银行 信用卡首刷达标免费领取 50 元", 92, "plain-key-inst");
+  const instEmptyId = insertItem("k-inst-empty", "农业银行 微信立减金 3 元领取", 92, "");
+  const batchBcId = insertItem("k-batch-bc", "工商银行 微信立减金 6 元领取", 68, "bc:icbc:preset-keep");
+  const batchPlainId = insertItem("k-batch-plain", "浦发银行 信用卡消费达标免费领取 50 元", 68, "plain-key-batch");
+  const batchEmptyId = insertItem("k-batch-empty", "建设银行 微信立减金 3 元领取", 68, "");
+
+  savePushSettings({
+    enabled: true,
+    instantScore: 85,
+    batchScore: 60,
+    batchIntervalMin: 30,
+    maxPerInstant: 10,
+    maxPerHour: 100,
+    quietEnabled: false,
+    dedupeByTitle: true,
+    kinds: [],
+    obtainModes: [],
+    categories: [],
+    aiFallbackMode: "ignore_ai",
+    onlyAiKeep: false,
+  });
+
+  const origFetch = globalThis.fetch;
+  let msgSeq = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    if (String(input).includes("api.telegram.org")) {
+      msgSeq += 1;
+      return new Response(JSON.stringify({ ok: true, result: { message_id: msgSeq } }), { status: 200 });
+    }
+    throw new Error("unexpected fetch: " + String(input));
+  }) as typeof fetch;
+
+  try {
+    // 1) 即时推送路径（push.ts:1301）
+    const sent = await pushInstant(src, [
+      { id: instBcId, title: "招商银行 微信立减金 6 元领取", url: "https://bc-keep.test/k-inst-bc", score: 92, codes: [], expiresAt: null, isFree: true, aiKeep: true, kind: "freebie", category: "bankcard", obtain: "free", publishedAt: nowIso },
+      { id: instPlainId, title: "交通银行 信用卡首刷达标免费领取 50 元", url: "https://bc-keep.test/k-inst-plain", score: 92, codes: [], expiresAt: null, isFree: true, aiKeep: true, kind: "freebie", category: "bankcard", obtain: "free", publishedAt: nowIso },
+      { id: instEmptyId, title: "农业银行 微信立减金 3 元领取", url: "https://bc-keep.test/k-inst-empty", score: 92, codes: [], expiresAt: null, isFree: true, aiKeep: true, kind: "freebie", category: "bankcard", obtain: "free", publishedAt: nowIso },
+    ]);
+    assert.equal(sent, 3);
+    const getRow = (id: number) => db.get<{ pushed_at: string | null; title_key: string }>("SELECT pushed_at, title_key FROM items WHERE id = ?", id)!;
+    assert.ok(getRow(instBcId).pushed_at);
+    assert.equal(getRow(instBcId).title_key, "bc:cmb:preset-keep", "即时推送不得覆盖既有 bc: title_key");
+    assert.equal(getRow(instPlainId).title_key, "plain-key-inst", "即时推送不得覆盖既有普通 title_key");
+    assert.ok(getRow(instEmptyId).title_key.startsWith("bc:abc:wx-lijianjin:"), `即时推送应对空 title_key 回填，实际 ${getRow(instEmptyId).title_key}`);
+
+    // 2) 攒批推送路径（push.ts:1579）
+    for (const [id, ext, title] of [
+      [batchBcId, "k-batch-bc", "工商银行 微信立减金 6 元领取"],
+      [batchPlainId, "k-batch-plain", "浦发银行 信用卡消费达标免费领取 50 元"],
+      [batchEmptyId, "k-batch-empty", "建设银行 微信立减金 3 元领取"],
+    ] as const) {
+      db.run(
+        "INSERT INTO push_pending (item_id, source_id, payload, created_at) VALUES (?, ?, ?, ?)",
+        id,
+        src,
+        JSON.stringify({ item: { id, title, url: `https://bc-keep.test/${ext}`, score: 68, codes: [], expiresAt: null }, subHits: [], route: null, reason: "batch" }),
+        nowIso,
+      );
+    }
+    restorePending();
+    const flushed = await flushBatch(true);
+    assert.equal(flushed, 3);
+    assert.ok(getRow(batchBcId).pushed_at);
+    assert.equal(getRow(batchBcId).title_key, "bc:icbc:preset-keep", "攒批推送不得覆盖既有 bc: title_key");
+    assert.equal(getRow(batchPlainId).title_key, "plain-key-batch", "攒批推送不得覆盖既有普通 title_key");
+    assert.ok(getRow(batchEmptyId).title_key.startsWith("bc:ccb:wx-lijianjin:"), `攒批推送应对空 title_key 回填，实际 ${getRow(batchEmptyId).title_key}`);
+  } finally {
+    globalThis.fetch = origFetch;
+    db.run("DELETE FROM push_pending");
+    db.run("DELETE FROM push_pending_claims");
+    resetPushQueueForTests();
+    savePushSettings({ enabled: false });
     db.run("DELETE FROM items WHERE source_id = ?", src);
   }
 });

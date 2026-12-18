@@ -181,7 +181,7 @@ export function penaltyFactor(title: string, summary = "", category?: string | n
     notes.push("疑问/求助");
   }
   // 「微信立减金 / 微信支付」不是加微引流；银行卡/支付分类下的「返现」也不是返利推广话术
-  let lureText = `${title} ${summary}`.replace(/微信(?:立减金|支付)/g, " ");
+  let lureText = `${title} ${summary}`.replace(/微信(?:立[减減]金|支付)/g, " ");
   if (category === "bankcard") lureText = lureText.replace(/返现/g, " ");
   if (LURE_RE.test(lureText)) {
     factor *= 0.6;

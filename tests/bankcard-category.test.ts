@@ -179,8 +179,10 @@ test("bankcard 分类规则、降级隔离、分层评分与引流惩罚豁免",
   assert.match(small.reason, /小额立减/);
   assert.match(big.reason, /大额奖励/);
 
-  // 「微信立减金」与 bankcard「返现」不误吃 0.6x 引流惩罚；真正「加微信私信」仍惩罚
+  // 「微信立减金 / 微信立減金」与 bankcard「返现」不误吃 0.6x 引流惩罚；真正「加微信私信」仍惩罚
   assert.equal(penaltyFactor("招行免费领 5 元微信立减金", "", "bankcard").factor, 1);
+  assert.deepEqual(penaltyFactor("微信立减金 5 元", "", "bankcard"), { factor: 1, notes: [] });
+  assert.deepEqual(penaltyFactor("微信立減金 5 元", "", "bankcard"), { factor: 1, notes: [] });
   assert.equal(penaltyFactor("Amex 信用卡返现 $200", "", "bankcard").factor, 1);
   assert.ok(penaltyFactor("免费领立减金，加微信私信进群", "", "bankcard").factor < 1);
   assert.ok(penaltyFactor("返现推广链接点击购买", "", "goods").factor < 1);
