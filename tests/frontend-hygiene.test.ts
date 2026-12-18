@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { tsImport } from "tsx/esm/api";
@@ -313,7 +312,9 @@ describe("推送面板组件行为（真实浏览器）", () => {
     const port = await freePort();
     const { createServer } = await import("vite");
     const react = (await import("@vitejs/plugin-react")).default;
-    viteCacheDir = join(tmpdir(), `radar-vite-harness-${process.pid}`);
+    // 放在仓库 node_modules/.vite-harness-*（Vite 默认缓存根，避免 Windows 临时目录权限/沙箱限制），
+    // 并关闭 chokidar watch，防止一次性浏览器测试去监听 Chromium 锁住的临时文件导致 EBUSY。
+    viteCacheDir = join(repoRoot, "node_modules", `.vite-harness-${process.pid}`);
     viteServer = await createServer({
       configFile: false,
       root: repoRoot,
@@ -324,6 +325,7 @@ describe("推送面板组件行为（真实浏览器）", () => {
         port,
         strictPort: true,
         host: "127.0.0.1",
+        watch: null,
         fs: { allow: [repoRoot, resolve(repoRoot, "..")] },
       },
     });

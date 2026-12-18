@@ -1382,9 +1382,9 @@ test("P2 信号纯净化：手动标已读不产生 +0.2 正反馈，点击外�
  * P2 新能力：7 同质兴趣簇分层借力 + 多因子(kind/obtain) + 来源门控 + UCB + 多样性打散
  * ------------------------------------------------------------------ */
 
-test("P2 同质兴趣簇：26 个内置分类构成严格真分区，ai/vps 与 game/lottery 不再混桶", () => {
+test("P2 同质兴趣簇：27 个内置分类构成严格真分区，ai/vps 与 game/lottery 不再混桶", () => {
   const check = verifyRankClusterPartition();
-  assert.equal(check.ok, true, `26 细分类分区必须完整无重复：${JSON.stringify(check)}`);
+  assert.equal(check.ok, true, `27 细分类分区必须完整无重复：${JSON.stringify(check)}`);
   assert.equal(clusterOfCategory("ai"), clusterOfCategory("vps"));
   assert.equal(clusterOfCategory("ai"), clusterOfCategory("cloud"));
   assert.notEqual(clusterOfCategory("ai"), clusterOfCategory("game"));

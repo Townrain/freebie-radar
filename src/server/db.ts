@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { config } from "./config.ts";
 import { noteQuery, slowQueryEnabled } from "./slowlog.ts";
+import { bankcardPeriodicMergeKey } from "./enrich/dedup.ts";
 
 let db: DatabaseSync | null = null;
 let dbGeneration = 0;
@@ -907,6 +908,31 @@ const MIGRATIONS: MigrationEntry[] = [
    * 全部使用 PRAGMA table_info 守卫的 nullable TEXT 列，回拨 user_version 重放幂等安全。
    */
   guarded((conn) => repairPersonalizeSignalColumns(conn)),
+  /**
+   * v55：数据源健康与首次成功建基线表（`source_health`）。
+   *
+   * 为什么不复用 `sources.last_run_at` 也不靠查 `runs` 表：
+   *   1. `sources.last_run_at` 在采集失败时也会写入，首轮超时的新源第二轮成功时已非空，首轮静默会失效；
+   *   2. `runs` 表默认 30 天由 retention.ts 清理，不适合承载「是否已完成过首次成功采集」的永久基线；
+   *   3. 使用独立表（CREATE TABLE IF NOT EXISTS + INSERT OR IGNORE 回填）天然可重放、不给老表 ADD COLUMN，
+   *      同时为 P1 的连续失败指数退避与一次性告警预留 `consecutive_fails` / `alerted_at` 字段。
+   */
+  guarded((conn) => repairSourceHealthTable(conn)),
+  /**
+   * v56：为 `source_health` 补 `first_fail_at` 列（连续失败起始时间），
+   * 用于 P1 源健康熔断的「连续失败持续 ≥ 24 小时发一次管理员告警」判定。
+   * 使用 PRAGMA table_info 守卫的 nullable TEXT 列，回拨 user_version 重放幂等安全。
+   */
+  guarded((conn) => repairSourceHealthBackoffColumns(conn)),
+  /**
+   * v57：拆分第 27 分类 `bankcard`（银行卡/支付）的幂等老库迁移：
+   *   1. 为已持久化的 `settings.channels` 中仍匹配升级前出厂分类集合（或含 `goods`）的
+   *      `verified` / `free` / `deal` / `info` 频道追加 `bankcard`，防止 `isFactoryChannel()`
+   *      因 `sameSet` 失效而静默退化并漏掉新分类；不改动用户自定义的其它频道或字段。
+   *   2. 将 P0 阶段暂挂 `goods` 的 11 个银行卡源历史条目迁移至 `bankcard`（跳过人工纠正行）。
+   * 幂等可重放：已含 `bankcard` 的频道与已迁移条目不会被重复写入。
+   */
+  guarded((conn) => repairBankcardCategoryMigration(conn)),
 ];
 /**
  * 迁移链的段数 = 最新 user_version。
@@ -1114,6 +1140,11 @@ const REQUIRED_COLUMNS: { table: string; column: string }[] = [
   { table: "user_item_states", column: "starred_at" },
   { table: "user_item_states", column: "liked_at" },
   { table: "user_item_states", column: "hidden_at" },
+  // v55/v56：数据源健康与退避告警状态（cron.ts 与 collectors/index.ts 启动后无条件读写）
+  { table: "source_health", column: "first_ok_at" },
+  { table: "source_health", column: "consecutive_fails" },
+  { table: "source_health", column: "first_fail_at" },
+  { table: "source_health", column: "alerted_at" },
 ];
 
 function tableColumns(conn: DatabaseSync, table: string): string[] {
@@ -1277,19 +1308,31 @@ function repairItemsLikedColumn(conn: DatabaseSync): void {
 
 /** items.dedup_bucket 的表达式（虚拟生成列的定义；SQL 里能直接引用的地方就用这一列）。 */
 export const DEDUP_BUCKET_EXPR =
-  "CASE WHEN category = 'game' THEN -1 ELSE CAST(julianday(COALESCE(published_at, first_seen_at)) / 2 AS INTEGER) END";
+  "CASE WHEN category = 'game' OR (category = 'bankcard' AND SUBSTR(title_key, 1, 3) = 'bc:') THEN -1 ELSE CAST(julianday(COALESCE(published_at, first_seen_at)) / 2 AS INTEGER) END";
 
 /**
- * v49：把聚类时间桶物化成一列，并给「(status, title_key, 桶, 分数, id)」建索引。
+ * v49 / v57：把聚类时间桶物化成一列，并给「(status, title_key, 桶, 分数, id)」建索引。
  *
  * 幂等：生成列**不会**出现在 `PRAGMA table_info` 里（它是 hidden 列），所以用 `table_xinfo` 判断；
- * 索引照旧 `CREATE INDEX IF NOT EXISTS`。重放（测试回拨 user_version）只会空转。
+ * 若老库仍是旧表达式（不含 `bankcard` `bc:` 周期键 `-1` 桶），则先删索引再重建虚拟列。
  */
 function repairItemsDedupBucket(conn: DatabaseSync): void {
+  const cols = tableColumns(conn, "items");
+  if (!["category", "title_key", "published_at", "first_seen_at", "status", "score", "deleted_at"].every((c) => cols.includes(c))) {
+    return;
+  }
   const exists = (conn.prepare("PRAGMA table_xinfo(items)").all() as { name: string }[]).some(
     (r) => r.name === "dedup_bucket",
   );
-  if (!exists) {
+  const tableSql =
+    (conn.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'items'").get() as { sql?: string } | undefined)
+      ?.sql ?? "";
+  const needsRebuild = exists && !tableSql.includes("SUBSTR(title_key, 1, 3) = 'bc:'");
+  if (needsRebuild) {
+    conn.exec("DROP INDEX IF EXISTS idx_items_title_bucket");
+    conn.exec("ALTER TABLE items DROP COLUMN dedup_bucket");
+  }
+  if (!exists || needsRebuild) {
     conn.exec(
       `ALTER TABLE items ADD COLUMN dedup_bucket INTEGER GENERATED ALWAYS AS (${DEDUP_BUCKET_EXPR}) VIRTUAL`,
     );
@@ -1333,6 +1376,155 @@ function repairPersonalizeSignalColumns(conn: DatabaseSync): void {
     const stateCols = tableColumns(conn, "user_item_states");
     for (const name of ["opened_at", "starred_at", "liked_at", "hidden_at"]) {
       if (!stateCols.includes(name)) conn.exec(`ALTER TABLE user_item_states ADD COLUMN ${name} TEXT`);
+    }
+  }
+}
+
+/**
+ * v55：建 `source_health` 表，并对老库已有成功运行记录或已有条目的源幂等回填 `first_ok_at`，
+ * 避免升级后把存量活跃源误判为「新源首轮」而静默。
+ */
+function repairSourceHealthTable(conn: DatabaseSync): void {
+  conn.exec(`
+    CREATE TABLE IF NOT EXISTS source_health (
+      source_id          TEXT PRIMARY KEY,
+      first_ok_at        TEXT,
+      consecutive_fails  INTEGER NOT NULL DEFAULT 0,
+      alerted_at         TEXT
+    );
+  `);
+  if (tableExists(conn, "runs")) {
+    // 仅回填 status = 'ok'：markSourceFailure 上报的 degraded 不代表成功采集；
+    // 若老库某源仅在 degraded 轮次中部分成功并实际入库，下方 items 回填仍会兜底写入 first_ok_at。
+    conn.exec(`
+      INSERT OR IGNORE INTO source_health (source_id, first_ok_at, consecutive_fails)
+      SELECT source_id, MIN(started_at), 0
+        FROM runs
+       WHERE status = 'ok'
+       GROUP BY source_id;
+    `);
+  }
+  if (tableExists(conn, "items")) {
+    conn.exec(`
+      INSERT OR IGNORE INTO source_health (source_id, first_ok_at, consecutive_fails)
+      SELECT source_id, MIN(first_seen_at), 0
+        FROM items
+       GROUP BY source_id;
+    `);
+  }
+}
+
+/** v56：为 `source_health` 补 `first_fail_at`（连续失败起始时间），重放安全。 */
+function repairSourceHealthBackoffColumns(conn: DatabaseSync): void {
+  if (!tableExists(conn, "source_health")) repairSourceHealthTable(conn);
+  if (tableColumns(conn, "source_health").includes("first_fail_at")) return;
+  conn.exec("ALTER TABLE source_health ADD COLUMN first_fail_at TEXT");
+}
+
+const PRE_V57_FREEBIE_CATS = new Set([
+  "ai", "software", "game", "cloud", "vps", "domain", "media", "design", "dev", "edu", "goods", "lottery", "invite", "opensource", "security", "hardware", "other",
+]);
+const PRE_V57_CHANNEL_CATS: Record<string, Set<string>> = {
+  verified: PRE_V57_FREEBIE_CATS,
+  free: PRE_V57_FREEBIE_CATS,
+  deal: new Set(["vps", "carpool", "trade", "game", "software", "cloud", "domain", "ai", "media", "hardware", "goods", "design", "dev", "security", "edu", "other"]),
+  info: new Set(["finance", "stock", "tech", "ai", "dev", "hardware", "security", "cloud", "software", "game", "opensource", "design", "edu", "news", "goods", "other"]),
+};
+const BANKCARD_SEED_IDS = [
+  "tg-tossichannel",
+  "rss-flyformiles-hk",
+  "rss-pointstalent",
+  "rss-uscreditcardguide-zh",
+  "rss-uscreditcards101",
+  "rss-uscardforum-cc",
+  "rss-uscardforum-bank",
+  "rss-milelion-sg",
+  "rss-doctorofcredit",
+  "rss-dannydealguru",
+  "rss-awardwallet",
+];
+
+function sameStringSet(arr: unknown[], expected: Set<string>): boolean {
+  if (arr.length !== expected.size) return false;
+  return arr.every((v) => typeof v === "string" && expected.has(v));
+}
+
+/** v57：老库 `settings.channels` 追加 `bankcard`（防 isFactoryChannel 静默退化）并迁移 P0 银行卡源历史条目。 */
+function repairBankcardCategoryMigration(conn: DatabaseSync): void {
+  if (tableExists(conn, "settings")) {
+    const row = conn.prepare("SELECT value FROM settings WHERE key = 'channels'").get() as { value?: string } | undefined;
+    if (row?.value) {
+      try {
+        const parsed = JSON.parse(row.value) as unknown;
+        const isObj = Boolean(parsed) && typeof parsed === "object" && !Array.isArray(parsed);
+        const list = isObj ? (parsed as { channels?: unknown }).channels : parsed;
+        if (Array.isArray(list)) {
+          let changed = false;
+          for (const rawCh of list) {
+            if (!rawCh || typeof rawCh !== "object" || Array.isArray(rawCh)) continue;
+            const ch = rawCh as { key?: unknown; categories?: unknown; exclude?: unknown };
+            const key = typeof ch.key === "string" ? ch.key : "";
+            const expected = PRE_V57_CHANNEL_CATS[key];
+            if (!expected || !Array.isArray(ch.categories)) continue;
+            if (ch.categories.includes("bankcard")) continue;
+            const exclude = Array.isArray(ch.exclude) ? ch.exclude : [];
+            if (exclude.includes("bankcard") || exclude.includes("goods")) continue;
+            if (sameStringSet(ch.categories, expected) || ch.categories.includes("goods")) {
+              const goodsIdx = ch.categories.indexOf("goods");
+              if (goodsIdx >= 0) ch.categories.splice(goodsIdx + 1, 0, "bankcard");
+              else ch.categories.push("bankcard");
+              changed = true;
+            }
+          }
+          if (changed) {
+            const prevRev = isObj && typeof (parsed as { rev?: unknown }).rev === "number" ? (parsed as { rev: number }).rev : 1;
+            const nextVal = isObj
+              ? JSON.stringify({ ...(parsed as Record<string, unknown>), channels: list, rev: prevRev + 1 })
+              : JSON.stringify({ channels: list, rev: 2 });
+            conn.prepare("UPDATE settings SET value = ?, updated_at = ? WHERE key = 'channels'").run(
+              nextVal,
+              new Date().toISOString(),
+            );
+          }
+        }
+      } catch {
+        /* 坏 JSON 留给 channels.ts 原有回退与告警逻辑处理，不阻塞迁移 */
+      }
+    }
+  }
+  if (tableExists(conn, "items")) {
+    const hasOverrides = tableExists(conn, "item_classification_overrides");
+    const placeholders = BANKCARD_SEED_IDS.map(() => "?").join(", ");
+    const overrideClause = hasOverrides
+      ? " AND NOT EXISTS (SELECT 1 FROM item_classification_overrides o WHERE o.item_id = items.id AND o.category IS NOT NULL)"
+      : "";
+    conn
+      .prepare(
+        `UPDATE items
+            SET category = 'bankcard',
+                ai = CASE
+                  WHEN json_valid(ai) AND json_type(ai) = 'object' AND json_extract(ai, '$.category') = 'goods'
+                  THEN json_set(ai, '$.category', 'bankcard')
+                  ELSE ai
+                END
+          WHERE category = 'goods' AND source_id IN (${placeholders})${overrideClause}`,
+      )
+      .run(...BANKCARD_SEED_IDS);
+    repairItemsDedupBucket(conn);
+    const itemCols = tableColumns(conn, "items");
+    if (itemCols.includes("title_key") && itemCols.includes("published_at")) {
+      const bcRows = conn
+        .prepare(
+          "SELECT id, title, published_at FROM items WHERE category = 'bankcard' AND (title_key IS NULL OR SUBSTR(title_key, 1, 3) != 'bc:')",
+        )
+        .all() as Array<{ id: number; title: string; published_at: string | null }>;
+      if (bcRows.length) {
+        const upd = conn.prepare("UPDATE items SET title_key = ? WHERE id = ?");
+        for (const r of bcRows) {
+          const periodic = bankcardPeriodicMergeKey(r.title, r.published_at);
+          if (periodic) upd.run(periodic, r.id);
+        }
+      }
     }
   }
 }
@@ -1424,6 +1616,13 @@ function structureRepairMigration(conn: DatabaseSync): void {
   repairRunsDropsColumn(conn);
   // v54：点开原文与多用户分字段行为时间戳
   repairPersonalizeSignalColumns(conn);
+  // v55：数据源健康与首次成功建基线表
+  repairSourceHealthTable(conn);
+  // v56：数据源连续失败起始时间（24h 告警判定）
+  repairSourceHealthBackoffColumns(conn);
+  // v49/v57：仅自愈 dedup_bucket 虚拟列与索引（纯 DDL）；
+  // repairBankcardCategoryMigration 属于一次性数据迁移，不挂入结构自愈，避免覆盖管理员后续手动取消勾选的 bankcard。
+  repairItemsDedupBucket(conn);
 }
 
 /**

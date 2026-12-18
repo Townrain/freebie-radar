@@ -1,7 +1,7 @@
 import { CATEGORY_KEYS, type Category } from "../../shared/taxonomy.ts";
 
 /**
- * 排序专用同质兴趣簇（7 簇，与 26 个 CATEGORY_KEYS 构成严格真分区）。
+ * 排序专用同质兴趣簇（7 簇，与 27 个 CATEGORY_KEYS 构成严格真分区）。
  *
  * 为什么不直接复用 shared/taxonomy.ts 的 CATEGORY_GROUPS（5 大组）：
  * CATEGORY_GROUPS 是前端下拉与推送白名单的展示分组，其中 `freebie` 一组塞了 13/26 个细分类，
@@ -29,7 +29,7 @@ export const RANK_CLUSTERS: readonly { key: RankClusterKey; categories: readonly
   { key: "infra_ai", categories: ["ai", "cloud", "vps", "domain"] },
   { key: "dev_tools", categories: ["opensource", "dev", "software", "design", "security", "hardware"] },
   { key: "gaming_media", categories: ["game", "media"] },
-  { key: "life_deals", categories: ["goods", "offline"] },
+  { key: "life_deals", categories: ["goods", "bankcard", "offline"] },
   { key: "chance_trade", categories: ["lottery", "trade", "carpool", "invite"] },
   { key: "learn_pan", categories: ["pan", "course", "edu"] },
   { key: "news_fin", categories: ["finance", "stock", "tech", "news", "other"] },
@@ -44,7 +44,7 @@ for (const cluster of RANK_CLUSTERS) {
 
 /**
  * 细分类 → 排序兴趣簇。
- * 已知 26 细分类映射到 7 个同质簇；未知或测试自定义分类按 `custom:<cat>` 独立成簇，
+ * 已知 27 细分类映射到 7 个同质簇；未知或测试自定义分类按 `custom:<cat>` 独立成簇，
  * 避免与真实分类互相串扰。
  */
 export function clusterOfCategory(category: string | null | undefined): string | null {
@@ -52,7 +52,7 @@ export function clusterOfCategory(category: string | null | undefined): string |
   return CATEGORY_TO_CLUSTER.get(category) ?? `custom:${category}`;
 }
 
-/** 自检：确认 26 个内置 CATEGORY_KEYS 全覆盖、无重复、无遗漏。 */
+/** 自检：确认 27 个内置 CATEGORY_KEYS 全覆盖、无重复、无遗漏。 */
 export function verifyRankClusterPartition(): { ok: boolean; missing: string[]; duplicates: string[] } {
   const seen = new Set<string>();
   const duplicates: string[] = [];

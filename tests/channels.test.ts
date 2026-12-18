@@ -160,11 +160,12 @@ test("改过分类的出厂频道保留时效/形态口径，并按新集合重�
   assert.equal(q.excludeCategory, "pan");
 });
 
-test("categoriesForPreset：出厂真福利 15 项、未知 preset 全部分类", () => {
-  // FREEBIE_CATEGORY_KEYS 有 17 项，其中出现在排除里的只有 lottery 与 opensource → 15
-  assert.equal(categoriesForPreset("verified").length, 15);
+test("categoriesForPreset：出厂真福利 16 项、未知 preset 全部分类", () => {
+  // FREEBIE_CATEGORY_KEYS 有 18 项（含 bankcard），其中出现在排除里的只有 lottery 与 opensource → 16
+  assert.equal(categoriesForPreset("verified").length, 16);
+  assert.equal(categoriesForPreset("verified").includes("bankcard"), true);
   assert.equal(categoriesForPreset("verified").includes("lottery"), false);
-  assert.equal(categoriesForPreset("nope").length, 26);
+  assert.equal(categoriesForPreset("nope").length, 27);
 });
 
 /* ------------------------------------------------------------------ *

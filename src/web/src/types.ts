@@ -68,11 +68,16 @@ export type Source = {
   kind: string;
   enabled: boolean;
   builtIn?: boolean;
+  region?: string | null;
   interval_sec: number;
   config: Record<string, unknown>;
   last_run_at: string | null;
   last_status: string | null;
   last_error: string | null;
+  consecutive_fails?: number;
+  first_fail_at?: string | null;
+  alerted_at?: string | null;
+  backoff_sec?: number | null;
   items: number;
   latest_item_at: string | null;
 };

@@ -1,7 +1,7 @@
 import { config, pushEnabled } from "./config.ts";
 import { all, get, run, tx } from "./db.ts";
 import { aiReady, matchesEntryNoise } from "./enrich/ai.ts";
-import { mergeKey, TitleDeduper, type DedupeEntry } from "./enrich/index.ts";
+import { bankcardPeriodicMergeKey, mergeKey, TitleDeduper, type DedupeEntry } from "./enrich/index.ts";
 import { hasValueSignal, URGENT } from "./enrich/noise.ts";
 import { filterPushDuplicatesWithAi, type DedupCandidate } from "./enrich/ai-dedup.ts";
 import { getAiSettings, type AiSettings } from "./enrich/ai-settings.ts";
@@ -339,7 +339,14 @@ export function detectLang(text: string): "zh" | "en" {
   return cjk / Math.max(cjk + latin, 1) > 0.15 ? "zh" : "en";
 }
 
-export function titleKey(title: string): string {
+export function titleKey(
+  title: string,
+  opts?: { category?: string | null; publishedAt?: string | null },
+): string {
+  if (opts?.category === "bankcard") {
+    const periodic = bankcardPeriodicMergeKey(title, opts.publishedAt);
+    if (periodic) return periodic;
+  }
   return mergeKey(title);
 }
 
@@ -553,6 +560,7 @@ export const SOURCE_SHORT: Record<string, string> = {
   "gog-free": "GOG 限免",
   "cheapshark-free": "CheapShark",
   "rss-isthereanydeal": "ITAD 喜加一",
+  "itad-bundles": "ITAD 慈善包",
   "rss-indiegamebundles": "IndieGameBundles",
   "rss-ggdeals": "GG.deals",
   "rss-reddit-freegames": "Reddit 游戏",
@@ -575,6 +583,25 @@ export const SOURCE_SHORT: Record<string, string> = {
   "rss-iplaysoft": "异次元软件",
   "tg-freegames": "TG 游戏情报",
   "tg-cn-deals": "TG 中文羊毛",
+  "tg-tossichannel": "TG 港卡优惠",
+  "rss-flyformiles-hk": "小斯港卡",
+  "rss-pointstalent": "抛因特达人",
+  "rss-uscreditcardguide-zh": "美卡指南",
+  "rss-uscreditcards101": "美卡101",
+  "rss-uscardforum-cc": "美卡论坛信用卡",
+  "rss-uscardforum-bank": "美卡论坛银行",
+  "rss-milelion-sg": "MileLion 新卡",
+  "rss-doctorofcredit": "Doctor of Credit",
+  "rss-dannydealguru": "DannyDealGuru",
+  "rss-awardwallet": "AwardWallet",
+  "rss-openalternative": "OpenAlternative",
+  "rss-selfhst-weekly": "selfh.st 周报",
+  "rss-github-changelog": "GitHub 变更",
+  "rss-vercel-changelog": "Vercel 变更",
+  "rss-google-dev-blog": "Google 开发者",
+  "rss-tldr-tech": "TLDR Tech",
+  "rss-huggingface-blog": "Hugging Face",
+  "rss-supabase-blog": "Supabase",
   "bsky-gamedeals": "Bluesky 游戏",
   "bsky-plugins": "Bluesky 插件",
   "rss-nodeseek": "NodeSeek",
@@ -583,6 +610,7 @@ export const SOURCE_SHORT: Record<string, string> = {
   "rss-fuliba": "福利吧",
   "rss-52pojie": "吾爱破解",
   "rss-smzdm": "什么值得买",
+  "api-smzdm-deals": "值得买好价",
   "github-free-for-dev": "GitHub",
 };
 
@@ -711,7 +739,15 @@ function recentPushedEntries(windowHours = 48): DedupCandidate[] {
 function recentPushedSeeds(includeQueue = true): DedupeEntry[] {
   const rows = recentPushedEntries(24);
   if (!includeQueue || !queue.length) return rows;
-  return [...rows, ...queue.map((q) => ({ title: q.item.title, canonicalId: q.item.canonicalId ?? null }))];
+  return [
+    ...rows,
+    ...queue.map((q) => ({
+      title: q.item.title,
+      canonicalId: q.item.canonicalId ?? null,
+      category: q.item.category ?? null,
+      publishedAt: q.item.publishedAt ?? null,
+    })),
+  ];
 }
 
 function pushedLastHour(): number {
@@ -1260,7 +1296,13 @@ export async function pushInstant(sourceId: string, fresh: FreshItem[]): Promise
     try {
       await sendTelegram(text, telegramBotEnabled() ? { replyMarkup: buildItemFeedbackKeyboard(it.id) } : undefined);
       const now = new Date().toISOString();
-      run("UPDATE items SET pushed_at = ?, title_key = ? WHERE id = ?", now, titleKey(it.title), it.id);
+      // 保留已落库的规范/周期 title_key（避免旧快照或普通 mergeKey 覆盖 bc: 周期键与双语别名主键）
+      run(
+        "UPDATE items SET pushed_at = ?, title_key = COALESCE(NULLIF(title_key, ''), ?) WHERE id = ?",
+        now,
+        titleKey(it.title, { category: it.category, publishedAt: it.publishedAt }),
+        it.id,
+      );
       logPush("instant", [it.id], text, 1, true, null, reason);
       broadcastGlobalPushSafely([it]);
       sent += 1;
@@ -1526,7 +1568,12 @@ status: string;
       // 见 docs/deploy.md「推送语义」。
       tx(() => {
         for (const q of segmentItems) {
-          run("UPDATE items SET pushed_at = ?, title_key = ? WHERE id = ?", now, titleKey(q.item.title), q.id);
+          run(
+            "UPDATE items SET pushed_at = ?, title_key = COALESCE(NULLIF(title_key, ''), ?) WHERE id = ?",
+            now,
+            titleKey(q.item.title, { category: q.item.category, publishedAt: q.item.publishedAt }),
+            q.id,
+          );
         }
         removePending(segmentIds);
         logPush("batch", segmentIds, segment.text, segmentItems.length, true, null, summarizeReasons(segmentItems.map((q) => q.reason)));

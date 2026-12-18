@@ -1,0 +1,512 @@
+import assert from "node:assert/strict";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { after, before, test } from "node:test";
+import { Hono } from "hono";
+import type { HttpClient } from "../src/server/http.ts";
+
+process.env.DATABASE_PATH = ":memory:";
+process.env.SITE_MODE = "selfhost";
+process.env.NODE_ENV = "test";
+process.env.ADMIN_TOKEN = "";
+process.env.AI_BASE_URL = "";
+process.env.AI_MODEL = "";
+process.env.PUSH_CHANNEL = "telegram";
+process.env.TELEGRAM_BOT_TOKEN = "123456:TEST_BOT_TOKEN_FOR_SILENCE_CHECK";
+process.env.TELEGRAM_CHAT_ID = "999999";
+process.env.ENABLE_SCHEDULER = "false";
+
+const db = await import("../src/server/db.ts");
+const { config } = await import("../src/server/config.ts");
+const mutableConfig = config as { -readonly [K in keyof typeof config]: typeof config[K] };
+const { createHttp, MaxBytesError } = await import("../src/server/http.ts");
+const { flaresolverrGet, releaseFlareSession } = await import("../src/server/flaresolverr.ts");
+const { rssCollector, parseFeed, DEFAULT_RSS_MAX_BYTES } = await import("../src/server/collectors/rss.ts");
+const { normalizeUrl } = await import("../src/server/enrich/normalize.ts");
+const {
+  SEEDS,
+  SOURCE_REGION_BY_ID,
+  ensureSources,
+  getSourceHealth,
+  runSource,
+} = await import("../src/server/collectors/index.ts");
+const { registerApi } = await import("../src/server/routes.ts");
+const { saveAiSettings } = await import("../src/server/enrich/ai-settings.ts");
+const { enqueueForAi, aiQueueStats } = await import("../src/server/enrich/ai-queue.ts");
+const { savePushSettings } = await import("../src/server/push.ts");
+
+function startLocalServer(
+  handler: (req: IncomingMessage, res: ServerResponse) => void,
+): Promise<{ port: number; close: () => Promise<void> }> {
+  return new Promise((resolve) => {
+    const server = createServer(handler);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address() as AddressInfo;
+      resolve({
+        port: addr.port,
+        close: () => new Promise<void>((done) => server.close(() => done())),
+      });
+    });
+  });
+}
+
+const app = new Hono();
+
+before(() => {
+  db.migrate();
+  ensureSources();
+  registerApi(app);
+});
+
+after(async () => {
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ status: "ok" }), { status: 200 })) as typeof fetch;
+  try {
+    await releaseFlareSession();
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  db.closeDb();
+});
+
+test("http：超限抛出 MaxBytesError 且 curl 不回退到 fetch 二次请求", async () => {
+  let hits = 0;
+  const srv = await startLocalServer((req, res) => {
+    hits += 1;
+    if (req.url === "/chunked") {
+      res.writeHead(200, { "content-type": "application/xml" });
+      for (let i = 0; i < 16; i += 1) res.write("X".repeat(1024));
+      res.end();
+      return;
+    }
+    const payload = "A".repeat(8192);
+    res.writeHead(200, { "content-type": "text/plain", "content-length": String(payload.length) });
+    res.end(payload);
+  });
+  try {
+    const http = createHttp({ gapMs: 0, maxResponseBytes: 1024 });
+    hits = 0;
+    await assert.rejects(
+      () => http.raw(`http://127.0.0.1:${srv.port}/sized`),
+      (err: unknown) => err instanceof MaxBytesError && err.maxBytes === 1024,
+    );
+    assert.equal(hits, 1, "带 Content-Length 超限时不得回退 fetch 重拉第二遍");
+
+    hits = 0;
+    await assert.rejects(
+      () => http.raw(`http://127.0.0.1:${srv.port}/chunked`),
+      (err: unknown) => err instanceof MaxBytesError && err.maxBytes === 1024,
+    );
+    assert.equal(hits, 1, "分块流式超限时不得回退 fetch 重拉第二遍");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("flaresolverr：响应流超限时在 JSON.parse 前中止抛出 MaxBytesError 且不重放无 session 请求", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevUrl = config.flaresolverrUrl;
+  mutableConfig.flaresolverrUrl = "http://flare.maxbytes.local:8191/v1";
+  let requestGetCalls = 0;
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { cmd?: string };
+    if (body.cmd === "sessions.create" || body.cmd === "sessions.destroy") {
+      return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+    }
+    requestGetCalls += 1;
+    const huge = JSON.stringify({ status: "ok", solution: { status: 200, url: "https://big.test/rss", response: "Z".repeat(8192) } });
+    return new Response(huge, { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+
+  try {
+    await releaseFlareSession();
+    requestGetCalls = 0;
+    await assert.rejects(
+      () => flaresolverrGet("https://big.test/rss", 5_000, 1024),
+      (err: unknown) => err instanceof MaxBytesError && err.maxBytes === 1024,
+    );
+    assert.equal(requestGetCalls, 1, "MaxBytesError 不得触发无 session 回退重试");
+  } finally {
+    await releaseFlareSession();
+    globalThis.fetch = prevFetch;
+    mutableConfig.flaresolverrUrl = prevUrl;
+  }
+});
+
+test("rss：解码 <link> XML 实体（修复 &amp;utm_medium 残留）、支持 RDF 1.0（rdf:about / dc:subject）及 maxBytes 透传", async () => {
+  assert.equal(DEFAULT_RSS_MAX_BYTES, 4 * 1024 * 1024);
+
+  const openAltXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>OpenAlternative</title>
+      <item>
+        <title>Curbox</title>
+        <link>https://openalternative.co/curbox?utm_source=openalternative.co&amp;utm_medium=rss&amp;ref=feed</link>
+        <description>Open source alternative</description>
+        <pubDate>Mon, 14 Dec 2026 15:00:00 GMT</pubDate>
+      </item>
+    </channel></rss>`;
+
+  let seenMaxResponseBytes: number | undefined;
+  const fakeHttp = {
+    raw: async () => { throw new Error("unused"); },
+    json: async () => { throw new Error("unused"); },
+    text: async (url: string, opts?: { maxResponseBytes?: number }) => {
+      seenMaxResponseBytes = opts?.maxResponseBytes;
+      return { status: 200, url, headers: new Headers(), bytes: Buffer.from(openAltXml), body: openAltXml, contentType: "application/xml" };
+    },
+  } as unknown as HttpClient;
+
+  const out = await rssCollector.collect({
+    sourceId: "rss-openalternative",
+    config: { feeds: [{ id: "openalternative", url: "https://openalternative.co/rss.xml", limit: 10 }] },
+    cursor: null,
+    maxItems: 50,
+    http: fakeHttp,
+    log: () => {},
+  });
+  assert.equal(seenMaxResponseBytes, config.rssMaxBytes, "应默认透传 config.rssMaxBytes");
+  assert.equal(out.items.length, 1);
+  assert.equal(out.items[0]!.url, "https://openalternative.co/curbox?utm_source=openalternative.co&utm_medium=rss&ref=feed");
+  assert.equal(normalizeUrl(out.items[0]!.url), "https://openalternative.co/curbox", "解码后 UTM/ref 全部剥干净，不残留 amp;utm_medium");
+
+  // RDF 1.0：无 <link>，走 @_rdf:about，分类走 dc:subject，时间走 dc:date
+  const rdfXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+             xmlns="http://purl.org/rss/1.0/"
+             xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <channel rdf:about="https://rdf.example.test/"><title>RDF Feed</title></channel>
+      <item rdf:about="https://rdf.example.test/post/1?a=1&amp;b=2">
+        <title>RDF 限免测试条目</title>
+        <description>免费领取测试</description>
+        <dc:creator>tester</dc:creator>
+        <dc:date>2026-12-15T05:41:11+09:00</dc:date>
+        <dc:subject>deals</dc:subject>
+      </item>
+      <item rdf:about="https://rdf.example.test/post/2">
+        <title>无关分类条目</title>
+        <dc:subject>noise</dc:subject>
+      </item>
+    </rdf:RDF>`;
+
+  const parsedRdf = parseFeed(rdfXml);
+  assert.equal(parsedRdf.title, "RDF Feed");
+  assert.equal(parsedRdf.items.length, 2);
+
+  const rdfHttp = {
+    raw: async () => { throw new Error("unused"); },
+    json: async () => { throw new Error("unused"); },
+    text: async (url: string) => ({ status: 200, url, headers: new Headers(), bytes: Buffer.from(rdfXml), body: rdfXml, contentType: "application/rdf+xml" }),
+  } as unknown as HttpClient;
+
+  const rdfOut = await rssCollector.collect({
+    sourceId: "rss-rdf-demo",
+    config: { feeds: [{ id: "rdf-demo", url: "https://rdf.example.test/index.rdf", includeCategories: ["deals"] }] },
+    cursor: null,
+    maxItems: 20,
+    http: rdfHttp,
+    log: () => {},
+  });
+  assert.equal(rdfOut.items.length, 1);
+  assert.equal(rdfOut.items[0]!.url, "https://rdf.example.test/post/1?a=1&b=2");
+  assert.equal(rdfOut.items[0]!.author, "tester");
+  assert.ok(rdfOut.items[0]!.publishedAt?.startsWith("2026-12-14T20:41:11"), `dc:date 应解析为 UTC ISO，实际 ${rdfOut.items[0]!.publishedAt}`);
+
+  // 单 feed maxBytes 超限拦截（兜底未实现 maxResponseBytes 的 http mock）
+  const hugeBody = "<rss><channel><title>Big</title><item><title>A</title><link>https://a.test/1</link><description>" + "X".repeat(2048) + "</description></item></channel></rss>";
+  const hugeHttp = {
+    raw: async () => { throw new Error("unused"); },
+    json: async () => { throw new Error("unused"); },
+    text: async (url: string) => ({ status: 200, url, headers: new Headers(), bytes: Buffer.from(hugeBody), body: hugeBody, contentType: "application/xml" }),
+  } as unknown as HttpClient;
+  await assert.rejects(
+    () =>
+      rssCollector.collect({
+        sourceId: "rss-big-demo",
+        config: { feeds: [{ id: "big", url: "https://big.test/rss", maxBytes: 512 }] },
+        cursor: null,
+        maxItems: 20,
+        http: hugeHttp,
+        log: () => {},
+      }),
+    /响应体超过上限/,
+  );
+});
+
+test("source_health 与首轮静默：首轮失败不误标完成、首次成功静默不写 pushed_at、次轮恢复正常推送（含无日期条目）", async () => {
+  const sourceId = "rss-first-run-test";
+  db.run("DELETE FROM items WHERE source_id = ?", sourceId);
+  db.run("DELETE FROM runs WHERE source_id = ?", sourceId);
+  db.run("DELETE FROM source_health WHERE source_id = ?", sourceId);
+  db.run("DELETE FROM sources WHERE id = ?", sourceId);
+  db.run(
+    "INSERT INTO sources (id, name, kind, enabled, config, interval_sec, created_at) VALUES (?, '首轮测试源', 'rss', 1, ?, 1800, ?)",
+    sourceId,
+    JSON.stringify({ feeds: [{ id: "first-run", url: "https://first-run.test/rss" }] }),
+    new Date().toISOString(),
+  );
+
+  savePushSettings({
+    enabled: true,
+    instantScore: 1,
+    batchScore: 1,
+    quietEnabled: false,
+    kinds: [],
+    obtainModes: [],
+    categories: [],
+    aiFallbackMode: "ignore_ai",
+    onlyAiKeep: false,
+  });
+
+  let telegramSendCount = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    if (String(input).includes("api.telegram.org")) {
+      telegramSendCount += 1;
+      return new Response(JSON.stringify({ ok: true, result: { message_id: telegramSendCount } }), { status: 200 });
+    }
+    throw new Error("unexpected fetch: " + String(input));
+  }) as typeof fetch;
+
+  try {
+    // 1) 第 1 轮失败：sources.last_run_at 被写入，但 source_health.first_ok_at 必须仍为 NULL
+    const failingHttp = {
+      raw: async () => { throw new Error("network down"); },
+      json: async () => { throw new Error("network down"); },
+      text: async () => { throw new Error("network down"); },
+    } as unknown as HttpClient;
+    const r1 = await runSource(sourceId, { http: failingHttp, log: () => {} });
+    assert.equal(r1.status, "failed");
+    const srcAfterFail = db.get<{ last_run_at: string | null }>("SELECT last_run_at FROM sources WHERE id = ?", sourceId)!;
+    assert.ok(srcAfterFail.last_run_at, "失败轮次也会写入 sources.last_run_at");
+    const healthAfterFail = getSourceHealth(sourceId)!;
+    assert.equal(healthAfterFail.first_ok_at, null, "失败不能标记 first_ok_at");
+    assert.equal(healthAfterFail.consecutive_fails, 1);
+
+    // 2) 第 2 轮首次成功：条目入库但静默不推送，且绝不写 pushed_at
+    const xmlRun2 = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0"><channel><title>FirstRun</title>
+        <item>
+          <title>免费领取限时正版软件激活码 CODE-FIRST-1</title>
+          <link>https://first-run.test/item-1</link>
+          <description>0元免费领取，无需付款</description>
+        </item>
+      </channel></rss>`;
+    const okHttp2 = {
+      raw: async () => { throw new Error("unused"); },
+      json: async () => { throw new Error("unused"); },
+      text: async (url: string) => ({ status: 200, url, headers: new Headers(), bytes: Buffer.from(xmlRun2), body: xmlRun2, contentType: "application/xml" }),
+    } as unknown as HttpClient;
+    const r2 = await runSource(sourceId, { http: okHttp2, log: () => {} });
+    assert.equal(r2.status, "ok");
+    assert.equal(r2.inserted, 1);
+    assert.equal(telegramSendCount, 0, "首次成功轮次必须静默，不得触发即时推送");
+
+    const item1 = db.get<{ pushed_at: string | null }>("SELECT pushed_at FROM items WHERE source_id = ? AND url LIKE '%item-1'", sourceId)!;
+    assert.equal(item1.pushed_at, null, "首轮静默绝不能写 pushed_at（否则会消耗 maxPerHour 配额）");
+    const healthAfterOk = getSourceHealth(sourceId)!;
+    assert.ok(healthAfterOk.first_ok_at, "首次成功后应写入 first_ok_at");
+    assert.equal(healthAfterOk.consecutive_fails, 0, "成功后连续失败计数应清零");
+
+    // 3) 第 3 轮新增一条无日期条目：基线已建好，应正常触发即时推送（同时验证无日期条目未被全局误杀）
+    const xmlRun3 = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0"><channel><title>FirstRun</title>
+        <item>
+          <title>免费领取限时正版软件激活码 CODE-FIRST-1</title>
+          <link>https://first-run.test/item-1</link>
+          <description>0元免费领取，无需付款</description>
+        </item>
+        <item>
+          <title>免费领取无日期 Steam 喜加一激活码 CODE-SECOND-2</title>
+          <link>https://first-run.test/item-2</link>
+          <description>限时 0 元免费入库</description>
+        </item>
+      </channel></rss>`;
+    const okHttp3 = {
+      raw: async () => { throw new Error("unused"); },
+      json: async () => { throw new Error("unused"); },
+      text: async (url: string) => ({ status: 200, url, headers: new Headers(), bytes: Buffer.from(xmlRun3), body: xmlRun3, contentType: "application/xml" }),
+    } as unknown as HttpClient;
+    const r3 = await runSource(sourceId, { http: okHttp3, log: () => {} });
+    assert.equal(r3.inserted, 1);
+    assert.equal(telegramSendCount, 1, "次轮新发现的无日期条目应正常即时推送");
+  } finally {
+    globalThis.fetch = origFetch;
+    savePushSettings({ enabled: false });
+    db.run("DELETE FROM items WHERE source_id = ?", sourceId);
+    db.run("DELETE FROM runs WHERE source_id = ?", sourceId);
+    db.run("DELETE FROM source_health WHERE source_id = ?", sourceId);
+    db.run("DELETE FROM sources WHERE id = ?", sourceId);
+  }
+});
+
+test("ai-queue：双优先级队列始终先消费实时队列，低优队列溢出不挤丢实时条目", async () => {
+  const stamp = new Date().toISOString();
+  db.run("DELETE FROM items WHERE source_id = 'rss-queue-prio'");
+  const insert = (ext: string, title: string) => {
+    const res = db.run(
+      `INSERT INTO items (source_id, external_id, url, url_key, title, title_key, category, kind, score, status, is_free, obtain, first_seen_at, last_seen_at)
+       VALUES ('rss-queue-prio', ?, ?, ?, ?, ?, 'software', 'freebie', 70, 'active', 1, 'free', ?, ?)`,
+      ext,
+      `https://queue-prio.test/${ext}`,
+      `queue-prio.test/${ext}`,
+      title,
+      `key-${ext}`,
+      stamp,
+      stamp,
+    );
+    return Number(res.lastInsertRowid);
+  };
+  const idGate = insert("gate", "免费领取网关触发条目");
+  const idLow = insert("low-1", "免费领取低优首轮条目");
+  const idHigh = insert("high-1", "免费领取实时高优条目");
+
+  const processedWaves: string[][] = [];
+  let releaseFirstWave!: () => void;
+  const firstWaveGate = new Promise<void>((resolve) => { releaseFirstWave = resolve; });
+  let waveIdx = 0;
+
+  saveAiSettings({ enabled: true, baseUrl: "http://127.0.0.1:9/v1", model: "prio-model", batchSize: 12, concurrency: 1, timeoutSec: 5, aiDedupEnabled: false });
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    waveIdx += 1;
+    const reqBody = JSON.parse(String(init?.body ?? "{}")) as { messages?: { content: string }[] };
+    const userMsg = reqBody.messages?.find((m) => m.content.includes("免费领取"))?.content ?? "";
+    const hits: string[] = [];
+    if (userMsg.includes("网关触发")) hits.push("gate");
+    if (userMsg.includes("实时高优")) hits.push("high");
+    if (userMsg.includes("低优首轮")) hits.push("low");
+    processedWaves.push(hits);
+    if (waveIdx === 1) await firstWaveGate;
+    return new Response(
+      JSON.stringify({
+        choices: [{
+          message: {
+            content: JSON.stringify([{ index: 0, keep: true, kind: "freebie", category: "software", obtain: "free", quality: 4, reason: "测试" }]),
+          },
+        }],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    enqueueForAi([{ itemId: idGate, sourceId: "rss-queue-prio", url: "https://queue-prio.test/gate", title: "免费领取网关触发条目", summary: "免费" }]);
+    await new Promise((r) => setTimeout(r, 25));
+
+    // 在第 1 波执行期间，先塞低优再塞实时高优，并用 >500 条低优溢满低优队列验证绝不挤丢实时条目
+    const lowFlood = Array.from({ length: 505 }, (_, i) => ({
+      itemId: 900_000 + i,
+      sourceId: "rss-queue-prio",
+      url: `https://queue-prio.test/flood-${i}`,
+      title: `低优占位 ${i}`,
+      summary: "静默",
+      priority: "low" as const,
+    }));
+    enqueueForAi([
+      ...lowFlood,
+      { itemId: idLow, sourceId: "rss-queue-prio", url: "https://queue-prio.test/low-1", title: "免费领取低优首轮条目", summary: "免费", priority: "low" },
+    ]);
+    enqueueForAi([{ itemId: idHigh, sourceId: "rss-queue-prio", url: "https://queue-prio.test/high-1", title: "免费领取实时高优条目", summary: "免费", priority: "normal" }]);
+
+    const midStats = aiQueueStats();
+    assert.equal(midStats.realtimeQueued, 1, "低优队列溢出绝不能挤丢实时条目");
+    assert.equal(midStats.backfillQueued, 500, "低优队列应独立限制在 500 上限");
+
+    releaseFirstWave();
+    for (let i = 0; i < 40 && processedWaves.length < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.deepEqual(processedWaves.slice(0, 2), [["gate"], ["high"]], "第 2 波必须先消费实时队列，绝不被 500 条低优条目阻塞");
+    // 等待队列排空避免影响后续用例（模拟失败快速排空无需真实网络）
+    saveAiSettings({ enabled: false, baseUrl: "", model: "" });
+    for (let i = 0; i < 120 && (aiQueueStats().running || aiQueueStats().queued > 0); i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  } finally {
+    releaseFirstWave();
+    globalThis.fetch = origFetch;
+    saveAiSettings({ enabled: false, baseUrl: "", model: "" });
+    db.run("DELETE FROM items WHERE source_id = 'rss-queue-prio'");
+  }
+});
+
+test("v55 迁移回填：老库已有成功运行或已有条目的源自动回填 first_ok_at，仅失败过的源保持 NULL 且重放幂等", () => {
+  const now = new Date().toISOString();
+  db.run("DELETE FROM source_health WHERE source_id IN ('v55-has-run', 'v55-has-item', 'v55-only-fail', 'v55-only-degraded')");
+  db.run("DELETE FROM runs WHERE source_id IN ('v55-has-run', 'v55-has-item', 'v55-only-fail', 'v55-only-degraded')");
+  db.run("DELETE FROM items WHERE source_id IN ('v55-has-run', 'v55-has-item', 'v55-only-fail', 'v55-only-degraded')");
+
+  db.run("INSERT INTO runs (source_id, started_at, finished_at, status) VALUES ('v55-has-run', ?, ?, 'ok')", now, now);
+  db.run("INSERT INTO runs (source_id, started_at, finished_at, status) VALUES ('v55-only-fail', ?, ?, 'failed')", now, now);
+  db.run("INSERT INTO runs (source_id, started_at, finished_at, status) VALUES ('v55-only-degraded', ?, ?, 'degraded')", now, now);
+  db.run(
+    `INSERT INTO items (source_id, external_id, url, url_key, title, title_key, category, kind, score, status, first_seen_at, last_seen_at)
+     VALUES ('v55-has-item', 'e1', 'https://v55.test/1', 'v55.test/1', '老库已有条目', 'v55-k1', 'software', 'freebie', 60, 'active', ?, ?)`,
+    now,
+    now,
+  );
+
+  // 回拨 user_version 到 54 再跑 migrate()，验证 v55 回填与幂等性
+  db.run("PRAGMA user_version = 54");
+  const ver = db.migrate();
+  assert.equal(ver, db.MIGRATION_VERSION);
+  assert.ok(getSourceHealth("v55-has-run")?.first_ok_at, "老库已有 ok 运行记录的源必须回填 first_ok_at");
+  assert.ok(getSourceHealth("v55-has-item")?.first_ok_at, "老库已有入库条目的源必须回填 first_ok_at");
+  assert.equal(getSourceHealth("v55-only-fail"), null, "从未成功过的源不应被回填 first_ok_at");
+  assert.equal(getSourceHealth("v55-only-degraded"), null, "仅有 degraded 且无入库条目的源不应被误回填 first_ok_at");
+
+  // 再次回拨重放：幂等不报错
+  db.run("PRAGMA user_version = 54");
+  assert.equal(db.migrate(), db.MIGRATION_VERSION);
+
+  db.run("DELETE FROM source_health WHERE source_id IN ('v55-has-run', 'v55-has-item', 'v55-only-fail', 'v55-only-degraded')");
+  db.run("DELETE FROM runs WHERE source_id IN ('v55-has-run', 'v55-has-item', 'v55-only-fail', 'v55-only-degraded')");
+  db.run("DELETE FROM items WHERE source_id IN ('v55-has-run', 'v55-has-item', 'v55-only-fail', 'v55-only-degraded')");
+});
+
+test("P0 SEEDS、rss-ggdeals 双 feed 拆分与 /api/sources region 元数据契约", async () => {
+  const ids = SEEDS.map((s) => s.id);
+  assert.equal(new Set(ids).size, ids.length, "SEEDS 中不得有重复 id");
+  assert.equal(SEEDS.length, 138, "基线 117 + P0 新增 19 + P1 新增 2 = 138");
+  assert.equal(SEEDS.filter((s) => s.enabled !== false).length, 57, "默认开启：52 + 5 + 0 = 57");
+  assert.equal(SEEDS.filter((s) => s.enabled === false).length, 81, "默认关闭：65 + 14 + 2 = 81");
+
+  const bankcardIds = [
+    "tg-tossichannel",
+    "rss-flyformiles-hk",
+    "rss-pointstalent",
+    "rss-uscreditcardguide-zh",
+    "rss-uscreditcards101",
+    "rss-uscardforum-cc",
+    "rss-uscardforum-bank",
+    "rss-milelion-sg",
+    "rss-doctorofcredit",
+    "rss-dannydealguru",
+    "rss-awardwallet",
+  ];
+  for (const id of bankcardIds) {
+    const seed = SEEDS.find((s) => s.id === id);
+    assert.ok(seed, `应包含银行卡源 ${id}`);
+    assert.equal(seed.config?.categoryHint, "bankcard", `${id} 应挂独立第 27 分类 bankcard，严禁挂 finance`);
+    assert.ok(seed.region && SOURCE_REGION_BY_ID.get(id) === seed.region, `${id} 必须声明顶层 region`);
+    assert.equal("region" in (seed.config ?? {}), false, `${id} 的 region 不得塞入 config`);
+  }
+
+  const gg = SEEDS.find((s) => s.id === "rss-ggdeals")!;
+  const ggFeeds = gg.config?.feeds as Array<{ id: string; url: string; kindHint?: string; categoryHint?: string }>;
+  assert.equal(ggFeeds.length, 2);
+  assert.equal(ggFeeds[0]!.id, "ggdeals-freebies");
+  assert.equal(ggFeeds[0]!.kindHint, "freebie");
+  assert.equal(ggFeeds[1]!.id, "ggdeals-bundles");
+  assert.equal(ggFeeds[1]!.kindHint, "deal");
+
+  const res = await app.request("/api/sources");
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { sources: Array<{ id: string; region?: string | null }> };
+  assert.equal(body.sources.find((s) => s.id === "tg-tossichannel")?.region, "HK");
+  assert.equal(body.sources.find((s) => s.id === "rss-flyformiles-hk")?.region, "HK");
+  assert.equal(body.sources.find((s) => s.id === "rss-uscardforum-cc")?.region, "US");
+  assert.equal(body.sources.find((s) => s.id === "rss-milelion-sg")?.region, "SG");
+  assert.equal(body.sources.find((s) => s.id === "rss-openalternative")?.region, null);
+});

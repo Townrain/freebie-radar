@@ -1,5 +1,5 @@
 import { all, get, run, tx } from "./db.ts";
-import { calibrateScoreByObtain } from "./enrich/alias.ts";
+import { calibrateScoreByObtain, resolveDbMergeKey } from "./enrich/alias.ts";
 import { demoteEditorialGoods, demoteOfflineCategory, enforceFreebieEvidence, enrichItem, FREEBIE_ONLY_SOURCES, isCategory, resolveKind, type ContentKind } from "./enrich/index.ts";
 import { guessObtain } from "./enrich/obtain.ts";
 import { isBlocked, loadActiveBlockRules } from "./enrich/blocklist.ts";
@@ -47,9 +47,11 @@ function updateAi(
   quality: number | null,
   price: number | null,
   isFree: boolean,
+  titleKey?: string,
 ): void {
+  const updateTitleKey = titleKey !== undefined;
   run(
-    "UPDATE items SET ai = ?, ai_keep = ?, score = ?, category = ?, obtain = ?, kind = ?, ai_quality = COALESCE(?, ai_quality), ai_reviewed_at = ?, price = ?, is_free = ? WHERE id = ?",
+    "UPDATE items SET ai = ?, ai_keep = ?, score = ?, category = ?, obtain = ?, kind = ?, ai_quality = COALESCE(?, ai_quality), ai_reviewed_at = ?, price = ?, is_free = ?, title_key = CASE WHEN ? THEN ? ELSE title_key END WHERE id = ?",
     ai,
     keep,
     score,
@@ -60,6 +62,8 @@ function updateAi(
     new Date().toISOString(),
     price,
     isFree ? 1 : 0,
+    updateTitleKey ? 1 : 0,
+    titleKey ?? null,
     id,
   );
   liveStatsCache = null;
@@ -370,10 +374,19 @@ if (!v.keep) rejected += 1;
           summary: row.summary ?? "",
           publishedAt: row.published_at,
           sourceId: row.source_id,
+          category: finalCategory,
           codes: baseEnriched?.codes ?? [],
           price: baseEnriched?.price ?? null,
         });
-        updateAi(row.id, ai, keep, score, finalCategory, finalObtain, kind, quality, priceInfo.price, priceInfo.isFree);
+        const titleKeyChanged =
+          finalCategory !== row.category && (finalCategory === "bankcard" || row.category === "bankcard");
+        const nextTitleKey = titleKeyChanged
+          ? resolveDbMergeKey(row.title, row.summary ?? "", {
+              category: finalCategory,
+              publishedAt: row.published_at ?? null,
+            })
+          : undefined;
+        updateAi(row.id, ai, keep, score, finalCategory, finalObtain, kind, quality, priceInfo.price, priceInfo.isFree, nextTitleKey);
       }
     }
     finishAiJob(jobId, {
@@ -455,8 +468,9 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
     base_score: number | null;
     price: number | null;
     is_free: number;
+    title_key: string | null;
   }>(
-    `SELECT id, source_id, external_id, url, title, summary, SUBSTR(content,1,12000) AS content, category, kind, obtain, ai_keep, ai_quality, ai, score, base_score, price, is_free, published_at, expires_at
+    `SELECT id, source_id, external_id, url, title, summary, SUBSTR(content,1,12000) AS content, category, kind, obtain, ai_keep, ai_quality, ai, score, base_score, price, is_free, published_at, expires_at, title_key
        FROM items WHERE ${where} ORDER BY id DESC LIMIT ?`,
     ...(options.sourceId ? [options.sourceId] : []),
     ...(options.itemId ? [options.itemId] : []),
@@ -553,9 +567,18 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
       summary: e.summary ?? "",
       publishedAt: e.publishedAt ?? null,
       sourceId: r.source_id,
+      category: nextCat,
       codes: e.codes,
       price: e.price,
     });
+
+    const nextTitleKey =
+      nextCat === "bankcard" || r.category === "bankcard"
+        ? resolveDbMergeKey(e.title, e.summary ?? "", {
+            category: nextCat,
+            publishedAt: e.publishedAt ?? null,
+          })
+        : (r.title_key ?? null);
 
     if (
       nextCat !== r.category ||
@@ -564,7 +587,8 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
       nextScore !== r.score ||
       e.price !== r.price ||
       Number(e.isFree) !== r.is_free ||
-      e.baseScore !== (r.base_score ?? null)
+      e.baseScore !== (r.base_score ?? null) ||
+      nextTitleKey !== (r.title_key ?? null)
     ) {
       if (nextCat !== r.category || nextKind !== r.kind) {
         rerouted += 1;
@@ -590,6 +614,7 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
         ai,
         e.price,
         e.isFree ? 1 : 0,
+        nextTitleKey,
         r.id,
       ]);
       updated += 1;
@@ -602,7 +627,7 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
     tx(() => {
       for (const write of pendingWrites) {
         run(
-          "UPDATE items SET category = ?, kind = ?, obtain = ?, base_score = ?, score = ?, ai = ?, price = ?, is_free = ? WHERE id = ?",
+          "UPDATE items SET category = ?, kind = ?, obtain = ?, base_score = ?, score = ?, ai = ?, price = ?, is_free = ?, title_key = ? WHERE id = ?",
           ...write,
         );
       }

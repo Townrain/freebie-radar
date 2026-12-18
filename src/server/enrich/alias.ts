@@ -1,6 +1,8 @@
 import { all, get, run } from "../db.ts";
-import { extractAliasPairs, extractMergeKeys, setTitleAliasMap } from "./dedup.ts";
+import { bankcardPeriodicMergeKey, extractAliasPairs, extractMergeKeys, setTitleAliasMap } from "./dedup.ts";
 import { combineScore, type ScoreBreakdown, type ScoreCtx } from "./score.ts";
+
+export { bankcardPeriodicMergeKey } from "./dedup.ts";
 
 /**
  * 结合 title_aliases 字典把单条标题映射到统一的 canonical title_key。
@@ -48,7 +50,15 @@ export function refreshTitleAliasMap(): void {
   }
 }
 
-export function resolveDbMergeKey(title: string, summary = ""): string {
+export function resolveDbMergeKey(
+  title: string,
+  summary = "",
+  opts?: { category?: string | null; publishedAt?: string | null },
+): string {
+  if (opts?.category === "bankcard") {
+    const periodic = bankcardPeriodicMergeKey(title, opts.publishedAt);
+    if (periodic) return periodic;
+  }
   if (summary) learnTitleAliases(summary);
   const keys = extractMergeKeys(title);
   if (!keys.length) return "";

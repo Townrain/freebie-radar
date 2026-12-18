@@ -208,7 +208,7 @@ function coerceNonNewsKind(fallbackInput: Parameters<typeof guessKind>[0]): Cont
   return guessed === "noise" || (guessed === "news" && !isAuthoritativeNewsSource(fallbackInput.sourceId, fallbackInput.kindHint)) ? "info" : guessed;
 }
 
-const TRADE_LIKE_CATEGORIES = new Set(["trade", "carpool", "goods"]);
+const TRADE_LIKE_CATEGORIES = new Set(["trade", "carpool", "goods", "bankcard"]);
 
 /**
  * 分类与形态的一致性约束（最后一道闸）。

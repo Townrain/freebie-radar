@@ -144,6 +144,39 @@ const RULES: Rule[] = [
     exclude: OFFLINE_EXCLUDE_RE,
   },
   {
+    // 银行卡/支付羊毛（强特征词，兼容简繁体）：与宏观财经新闻（finance）及行情（stock）隔离
+    category: "bankcard",
+    weight: 1.1,
+    keywords: [
+      "信用卡", "借记卡", "借記卡", "储蓄卡", "儲蓄卡", "银行卡", "銀行卡", "银联", "銀聯", "云闪付", "雲閃付",
+      "立减金", "立減金", "微信立减金", "微信立減金", "支付宝立减金", "支付寶立減金",
+      "开卡礼", "開卡禮", "迎新", "回赠", "回贈", "刷卡金", "签账", "簽賬", "开户奖励", "開戶獎勵", "开户奖", "開戶獎",
+      "招商银行", "招商銀行", "工商银行", "工商銀行", "农业银行", "農業銀行", "建设银行", "建設銀行", "建行亚洲", "建行亞洲",
+      "中国银行", "中國銀行", "交通银行", "交通銀行", "中信银行", "中信銀行", "浦发银行", "浦發銀行", "广发银行", "廣發銀行",
+      "兴业银行", "興業銀行", "平安银行", "平安銀行", "邮储银行", "郵儲銀行", "民生银行", "民生銀行", "光大银行", "光大銀行",
+      "汇丰", "滙豐", "hsbc", "恒生银行", "恒生銀行", "恒生信用卡", "恆生銀行", "恆生信用卡", "渣打",
+      "花旗银行", "花旗銀行", "花旗信用卡", "citibank", "中银香港", "中銀香港", "bochk", "东亚银行", "東亞銀行", "大新银行", "大新銀行",
+      "amex", "american express", "chase sapphire", "chase freedom", "chase ink", "chase bank",
+      "amex offer", "amex offers", "chase offer", "chase offers", "capital one", "bilt",
+      "sign-up bonus", "signup bonus", "welcome bonus", "bank bonus", "checking bonus", "savings bonus",
+      "credit card", "debit card", "cash back", "avios", "asia miles", "亚洲万里通", "亞洲萬里通", "里数", "里數",
+      "hyatt", "marriott", "hilton", "dbs", "ocbc", "uob", "krisflyer", "payme", "八达通", "八達通", "港卡", "美卡",
+    ],
+    exclude: /财报|財報|营收|營收|股价|股價|涨停|漲停|跌停|ipo|上市|并购|併購|收购|收購|监管处罚|立案|降准|降息|加息|美联储|gdp|宏观经济|宏觀經濟|指数|指數|港股|a股|收涨|收漲|收跌|震荡|震盪|目标价|目標價|评级|評級/,
+  },
+  {
+    // 银行简称与泛词（招行/中行/建行/交行/工行/恒生/花旗/返现等）：必须同时出现银行卡/支付语境，
+    // 避免误杀「RTX 5090 新卡」「Git 提交行」「表格新建行」「VPS 返现」「华为广发邀请函」「恒生科技」等高频标题。
+    category: "bankcard",
+    weight: 1.05,
+    keywords: [
+      "招行", "工行", "农行", "農行", "建行", "中行", "交行", "浦发", "浦發", "广发", "廣發",
+      "邮储", "郵儲", "恒生", "恆生", "花旗", "citi", "返现", "返現", "chase", "miles",
+    ],
+    require: /信用卡|借[记記]卡|[储儲]蓄卡|[银銀]行卡|[银銀]行|卡[种種]|立[减減]金|[开開]卡|[开開][户戶]|迎新|回[赠贈]|刷卡|[签簽][账賬]|年[费費]|还款|還款|账单|賬單|[积積]分|里程|里[数數]|[红紅]包|[话話][费費]|优惠券|優惠券|[云雲][闪閃]付|[银銀][联聯]|visa|mastercard|amex|bonus|cash\s*back|cashback|card|points?|rewards?|offer/i,
+    exclude: /财报|財報|营收|營收|股价|股價|涨停|漲停|跌停|ipo|上市|并购|併購|收购|收購|监管处罚|立案|降准|降息|加息|美联储|gdp|宏观经济|宏觀經濟|指数|指數|港股|a股|收涨|收漲|收跌|震荡|震盪|目标价|目標價|评级|評級|显卡|顯卡|rtx|vps|esim|流量卡|电话卡|手机卡|手機卡|\bsim\b/,
+  },
+  {
     category: "goods",
     weight: 0.95,
     keywords: ["包邮", "free shipping", "优惠券", "优惠码", "券码", "满减", "零元", "一分钱", "实物", "试用装", "小样", "京东", "淘宝", "拼多多", "天猫", "羊毛", "折扣", "降价", "元起", "% off", "deal", "clearance", "bogo", "话费", "流量", "立减金", "红包", "外卖", "奶茶", "咖啡", "充值卡", "京豆", "cashback", "gift card"],
@@ -251,6 +284,7 @@ export type EnrichedItem = RawItem & {
   reason: string;
 };
 export {
+  bankcardPeriodicMergeKey,
   mergeKey,
   extractMergeKeys,
   TitleDeduper,
@@ -490,6 +524,63 @@ export const FREEBIE_ONLY_SOURCES = new Set([
   "rss-tickcoupon",
   "rss-indiegamebundles",
 ]);
+const BANKCARD_FX: Record<string, number> = {
+  $: 7.2, usd: 7.2, 美元: 7.2, 刀: 7.2,
+  "hk$": 0.92, hkd: 0.92, 港币: 0.92, 港幣: 0.92, 港元: 0.92,
+  "s$": 5.4, sgd: 5.4, 新币: 5.4, 新幣: 5.4,
+  "€": 7.8, eur: 7.8, 欧元: 7.8, 歐元: 7.8,
+  "£": 9.1, gbp: 9.1, 英镑: 9.1, 英鎊: 9.1,
+  "¥": 1, "￥": 1, rmb: 1, cny: 1, 元: 1, 块: 1, 塊: 1,
+};
+
+/** 估算银行卡/支付活动奖励金额（折合人民币，兼容简繁体），跳过「满/消费/簽賬/存款/spend/deposit」等门槛数字。 */
+export function estimateBankcardRewardRmb(text: string): number | null {
+  if (!text) return null;
+  // 先剥除刷卡/存款门槛片段，避免把消费或存款门槛当成奖励额
+  const cleaned = text.replace(
+    /(?:[满滿]|[消][费費][满滿]?|需刷|刷卡[满滿]?|[签簽][账賬][满滿]?|存入|存款|[转轉]入|\bspend(?:ing)?\b|\bdeposit(?:ing)?\b)\s*(?:hk\$|s\$|[¥￥$€£])?\s*\d[\d,]*(?:\.\d+)?\s*(?:元|[块塊]|[万萬]|k|usd|hkd|sgd|eur|gbp|港[币幣]|港元|美元|刀|新[币幣]|[欧歐]元|英[镑鎊])?/gi,
+    " ",
+  );
+  let best: number | null = null;
+  const record = (rmb: number) => {
+    if (!Number.isFinite(rmb) || rmb <= 0) return;
+    if (best === null || rmb > best) best = rmb;
+  };
+
+  // 模式 1：金额 + 奖励词（如 2元微信立减金 / 500港元回赠 / HK$800 現金 / $200 bonus）；必须显式带币种符号或单位，避免把「2026 返现」当 ¥2026
+  const reBefore = /(hk\$|s\$|[¥￥$€£])?\s*(\d[\d,]*(?:\.\d+)?)\s*(元|[块塊]|美元|刀|港[币幣]|港元|新[币幣]|[欧歐]元|英[镑鎊]|usd|hkd|sgd|eur|gbp)?\s*(?:(?:微信|支付[宝寶]|[云雲][闪閃]付|[银銀]行)?(?:立[减減]金|[红紅]包|返[现現]|回[赠贈]|刷卡金|[开開]卡[礼禮]|[开開][户戶][奖獎](?:[励勵])?|[奖獎][励勵]|[现現]金)|(?:bonus|cash\s*back|cashback|back)\b)/gi;
+  for (const m of cleaned.matchAll(reBefore)) {
+    const unit = (m[3] || m[1] || "").toLowerCase();
+    if (!unit) continue;
+    const val = Number(m[2]!.replace(/,/g, ""));
+    record(val * (BANKCARD_FX[unit] ?? 1));
+  }
+  // 模式 2：奖励词 + 金额（如 立减金 2 元 / 返现 $200 / bonus $300 / 回贈 HK$800 / 高達 HK$1,200）
+  const reAfter = /(?:立[减減]金|[红紅]包|返[现現]|回[赠贈]|刷卡金|[开開]卡[礼禮]|[开開][户戶][奖獎](?:[励勵])?|[奖獎][励勵]|[现現]金|(?:bonus|cash\s*back|cashback|earn|get)\b)[\s:：约約高达高達至最up to-]{0,12}(hk\$|s\$|[¥￥$€£])?\s*(\d[\d,]*(?:\.\d+)?)\s*(元|[块塊]|美元|刀|港[币幣]|港元|新[币幣]|[欧歐]元|英[镑鎊]|usd|hkd|sgd|eur|gbp)?/gi;
+  for (const m of cleaned.matchAll(reAfter)) {
+    const unit = (m[3] || m[1] || "").toLowerCase();
+    if (!unit) continue;
+    const val = Number(m[2]!.replace(/,/g, ""));
+    record(val * (BANKCARD_FX[unit] ?? 1));
+  }
+  // 模式 3a：国际里程/通用积分（如 60,000 points / 75k miles / 20,000 里數，按 1 分 ≈ ¥0.07 估算）
+  const reMiles = /(\d[\d,]*(?:\.\d+)?)\s*(k)?\s*(?:(?:points?|miles?|avios|mr|ur|krisflyer)\b|里[数數]|里程)/gi;
+  for (const m of cleaned.matchAll(reMiles)) {
+    const raw = Number(m[1]!.replace(/,/g, ""));
+    const pts = m[2] ? raw * 1000 : raw;
+    if (pts >= 1000) record(pts * 0.07);
+  }
+  // 模式 3b：国内银行积分（如 10,000 积分，普遍约 1000 分 ≈ ¥1.5–2，按 ¥0.002/分保守估算，避免把 1 万积分高估成 ¥700）
+  const reCnPoints = /(\d[\d,]*(?:\.\d+)?)\s*(k|[万萬])?\s*[积積]分/gi;
+  for (const m of cleaned.matchAll(reCnPoints)) {
+    const raw = Number(m[1]!.replace(/,/g, ""));
+    const mult = !m[2] ? 1 : m[2].toLowerCase() === "k" ? 1000 : 10000;
+    const pts = raw * mult;
+    if (pts >= 1000) record(pts * 0.002);
+  }
+  return best;
+}
+
 export function scoreItem(input: {
   title: string;
   summary: string;
@@ -591,6 +682,24 @@ export function scoreItem(input: {
   }
 
   score += SOURCE_BONUS[input.sourceId] ?? 0;
+
+  // 银行卡/支付分层评分：1-5 元小额立减金适度降权，百元/五百元以上开卡礼与大额返现提权。
+  // 注：仅作用于 AI 未审条目（score.ts 的 qualityScore 在 AI 给出 ai_quality 后会直接替代 ruleScore）。
+  if (input.category === "bankcard") {
+    const rewardRmb = estimateBankcardRewardRmb(`${input.title} ${input.summary}`);
+    if (rewardRmb !== null) {
+      if (rewardRmb >= 500) {
+        score += 12;
+        notes.push("大额奖励 ≥¥500");
+      } else if (rewardRmb >= 100) {
+        score += 6;
+        notes.push("中额奖励 ≥¥100");
+      } else if (rewardRmb > 0 && rewardRmb <= 5) {
+        score -= 4;
+        notes.push("小额立减 ≤¥5");
+      }
+    }
+  }
 
   if (input.title.length < 6) {
     score -= 10;

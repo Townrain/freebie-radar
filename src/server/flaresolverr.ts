@@ -1,5 +1,6 @@
 import { config } from "./config.ts";
 import { decodeEntities } from "./enrich/normalize.ts";
+import { MAX_HTTP_RESPONSE_BYTES, MaxBytesError, readBoundedResponse } from "./http.ts";
 
 export type FlareResult = { status: number; body: string; url: string };
 
@@ -28,14 +29,19 @@ type FlarePayload = {
   solution?: { status?: number; url?: string; response?: string };
 };
 
-async function post(endpoint: string, body: Record<string, unknown>, timeoutMs = config.flaresolverrTimeoutMs + 15_000): Promise<FlarePayload> {
+async function post(
+  endpoint: string,
+  body: Record<string, unknown>,
+  timeoutMs = config.flaresolverrTimeoutMs + 15_000,
+  maxResponseBytes = MAX_HTTP_RESPONSE_BYTES,
+): Promise<FlarePayload> {
   const res = await fetch(endpoint, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  const text = await res.text();
+  const text = (await readBoundedResponse(res, maxResponseBytes)).toString("utf8");
   try {
     return JSON.parse(text) as FlarePayload;
   } catch {
@@ -97,11 +103,17 @@ export async function releaseFlareSession(): Promise<void> {
   await dropSession(endpointOf(config.flaresolverrUrl));
 }
 
-async function request(endpoint: string, url: string, timeoutMs: number, session: string | null): Promise<FlareResult> {
+async function request(
+  endpoint: string,
+  url: string,
+  timeoutMs: number,
+  session: string | null,
+  maxResponseBytes?: number,
+): Promise<FlareResult> {
   const payloadBody: Record<string, unknown> = { cmd: "request.get", url, maxTimeout: timeoutMs };
   if (session) payloadBody.session = session;
 
-  const payload = await post(endpoint, payloadBody, timeoutMs + 15_000);
+  const payload = await post(endpoint, payloadBody, timeoutMs + 15_000, maxResponseBytes);
   if (payload.status !== "ok" || !payload.solution) {
     throw new Error(
       `FlareSolverr 失败: ${payload.message ?? payload.status ?? "unknown"} (${JSON.stringify(payload).slice(0, 120)})`,
@@ -118,23 +130,28 @@ async function request(endpoint: string, url: string, timeoutMs: number, session
 }
 
 /**
- * 通过 FlareSolverr 取页面。使用 session 复用并在空闲 90 秒后自动销毁释放浏览器内存。
+ * 通过 FlareSolverr 取页面。使用 session 复用并在空闲 15 分钟后自动销毁释放浏览器内存。
  */
-export async function flaresolverrGet(url: string, timeoutMs = config.flaresolverrTimeoutMs): Promise<FlareResult> {
+export async function flaresolverrGet(
+  url: string,
+  timeoutMs = config.flaresolverrTimeoutMs,
+  maxResponseBytes?: number,
+): Promise<FlareResult> {
   if (!config.flaresolverrUrl) throw new Error("FLARESOLVERR_URL 未配置，无法访问被 Cloudflare 保护的源");
   const endpoint = endpointOf(config.flaresolverrUrl);
 
   await ensureSession(endpoint);
   try {
-    return await request(endpoint, url, timeoutMs, SESSION);
+    return await request(endpoint, url, timeoutMs, SESSION, maxResponseBytes);
   } catch (err) {
+    if (err instanceof MaxBytesError) throw err;
     const message = err instanceof Error ? err.message : String(err);
     if (/session|not found|invalid/i.test(message)) {
       await dropSession(endpoint);
       await ensureSession(endpoint);
-      return request(endpoint, url, timeoutMs, SESSION);
+      return request(endpoint, url, timeoutMs, SESSION, maxResponseBytes);
     }
-    return request(endpoint, url, timeoutMs, null);
+    return request(endpoint, url, timeoutMs, null, maxResponseBytes);
   }
 }
 

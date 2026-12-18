@@ -1,7 +1,11 @@
 import { XMLParser } from "fast-xml-parser";
-import { cleanText, extractImageFromHtml, parseDate, sanitizeImageUrl } from "../enrich/normalize.ts";
+import { config } from "../config.ts";
+import { cleanText, decodeEntities, extractImageFromHtml, parseDate, sanitizeImageUrl } from "../enrich/normalize.ts";
 import { flaresolverrGet, hasFlare } from "../flaresolverr.ts";
+import { MAX_HTTP_RESPONSE_BYTES, MaxBytesError } from "../http.ts";
 import type { Collector, RawItem } from "./types.ts";
+
+export const DEFAULT_RSS_MAX_BYTES = 4 * 1024 * 1024;
 
 type FeedSpec = {
   id: string;
@@ -9,6 +13,8 @@ type FeedSpec = {
   categoryHint?: string;
   kindHint?: string;
   limit?: number;
+  /** 单源可选覆盖响应体积上限（字节），默认走 config.rssMaxBytes（4 MiB） */
+  maxBytes?: number;
   via?: "direct" | "flaresolverr";
   /** 仅保留命中指定 RSS <category> 的条目（如 NodeSeek 的 info / promotion） */
   includeCategories?: string[];
@@ -122,7 +128,7 @@ function linkOf(v: unknown): string {
 
 type FeedItem = Record<string, unknown>;
 
-function parseFeed(xml: string): { title: string; items: FeedItem[] } {
+export function parseFeed(xml: string): { title: string; items: FeedItem[] } {
   const doc = parser.parse(xml) as Record<string, unknown>;
   const rss = doc.rss as { channel?: { title?: unknown; item?: FeedItem | FeedItem[] } } | undefined;
   if (rss?.channel) {
@@ -135,7 +141,11 @@ function parseFeed(xml: string): { title: string; items: FeedItem[] } {
   if (feed) {
     return { title: textOf(feed.title), items: asArray(feed.entry) };
   }
-  throw new Error("无法识别的 feed 格式（既不是 rss 也不是 atom）");
+  const rdf = doc["rdf:RDF"] as { channel?: { title?: unknown }; item?: FeedItem | FeedItem[] } | undefined;
+  if (rdf) {
+    return { title: textOf(rdf.channel?.title), items: asArray(rdf.item) };
+  }
+  throw new Error("无法识别的 feed 格式（既不是 rss/rdf 也不是 atom）");
 }
 
 export const rssCollector: Collector = {
@@ -152,16 +162,24 @@ export const rssCollector: Collector = {
 
     for (const feed of feeds) {
       const limit = Math.min(feed.limit ?? 30, ctx.maxItems);
+      const configuredMax = Math.min(config.rssMaxBytes || DEFAULT_RSS_MAX_BYTES, MAX_HTTP_RESPONSE_BYTES);
+      const maxBytes =
+        typeof feed.maxBytes === "number" && Number.isFinite(feed.maxBytes) && feed.maxBytes > 0
+          ? Math.min(Math.floor(feed.maxBytes), MAX_HTTP_RESPONSE_BYTES)
+          : configuredMax;
       const viaFlare = feed.via === "flaresolverr" || (feed.via !== "direct" && hasFlare() && Boolean(ctx.config.preferFlare));
       try {
         let body: string;
         if (viaFlare) {
-          const res = await flaresolverrGet(feed.url);
+          const flareLimit = Math.min(maxBytes * 2 + 1024 * 1024, MAX_HTTP_RESPONSE_BYTES);
+          const res = await flaresolverrGet(feed.url, undefined, flareLimit);
           if (res.status !== 200) throw new Error("HTTP " + res.status);
+          if (Buffer.byteLength(res.body, "utf8") > maxBytes) throw new MaxBytesError(maxBytes);
           body = res.body;
         } else {
-          const res = await ctx.http.text(feed.url);
+          const res = await ctx.http.text(feed.url, { maxResponseBytes: maxBytes });
           if (res.status !== 200) throw new Error("HTTP " + res.status);
+          if (Buffer.byteLength(res.body, "utf8") > maxBytes) throw new MaxBytesError(maxBytes);
           body = res.body;
         }
 
@@ -181,11 +199,14 @@ export const rssCollector: Collector = {
         for (const it of scanPool) {
           if (keptForFeed >= limit) break;
           const title = textOf(it.title);
-          const link = linkOf(it.link) || textOf(it.guid) || textOf(it.id);
+          // processEntities: false 下 <link> 可能保留 XML 实体（如 &amp;utm_medium=rss），
+          // 必须先解码再交给 normalizeUrl，否则 query 参数会残留 amp; 前缀。
+          const rawLink = linkOf(it.link) || textOf(it["@_rdf:about"]) || textOf(it.guid) || textOf(it.id);
+          const link = decodeEntities(rawLink).trim();
           if (!title || !link) continue;
 
           if (incCats.length || excCats.size) {
-            const cats = categoriesOf(it.category);
+            const cats = categoriesOf(it.category ?? it["dc:subject"]);
             if (incCats.length && !cats.some((c) => incCats.includes(c))) continue;
             if (excCats.size && cats.some((c) => excCats.has(c))) continue;
           }

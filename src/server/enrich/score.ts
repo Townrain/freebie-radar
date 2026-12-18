@@ -31,6 +31,7 @@ export type ScoreCtx = {
   summary?: string;
   publishedAt?: string | null;
   sourceId?: string;
+  category?: string | null;
   codes?: string[];
   price?: number | null;
 };
@@ -172,14 +173,17 @@ const LURE_RE =
   /加微|加\s*V|微信|私信|关注(?:后|领|即可|才)|评论区?\s*扣|扣\s*1|返利|返现|\baff\b|扫码进群|进群领|付费解锁/i;
 
 /** 乘性惩罚：标题党与引流话术的通用指纹。 */
-export function penaltyFactor(title: string, summary = ""): { factor: number; notes: string[] } {
+export function penaltyFactor(title: string, summary = "", category?: string | null): { factor: number; notes: string[] } {
   const notes: string[] = [];
   let factor = 1;
   if (isNoiseTitle(title)) {
     factor *= 0.55;
     notes.push("疑问/求助");
   }
-  if (LURE_RE.test(`${title} ${summary}`)) {
+  // 「微信立减金 / 微信支付」不是加微引流；银行卡/支付分类下的「返现」也不是返利推广话术
+  let lureText = `${title} ${summary}`.replace(/微信(?:立减金|支付)/g, " ");
+  if (category === "bankcard") lureText = lureText.replace(/返现/g, " ");
+  if (LURE_RE.test(lureText)) {
     factor *= 0.6;
     notes.push("引流话术");
   }
@@ -238,6 +242,6 @@ export function combineScore(
   }
   const base = knownWeight > 0 ? weighted / knownWeight : 50;
 
-  const { factor, notes } = penaltyFactor(ctx.title ?? "", ctx.summary ?? "");
+  const { factor, notes } = penaltyFactor(ctx.title ?? "", ctx.summary ?? "", ctx.category);
   return { total: clamp(Math.round(base * factor)), ...dims, penalty: factor, notes };
 }

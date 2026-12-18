@@ -24,6 +24,7 @@ import {
   X,
   Zap,
   Code,
+  CreditCard,
   CheckCheck,
   Flame,
   Globe,
@@ -257,6 +258,7 @@ const CHANNEL_ICONS: Record<string, typeof Sparkles> = {
   deal: Flame,
   info: TrendingUp,
   pan: FolderOpen,
+  bankcard: CreditCard,
 };
 
 function iconFor(key: string): typeof Sparkles {

@@ -2,7 +2,7 @@ import { getAiSettings, reviewItems, type AiVerdict } from "./ai-settings.ts";
 import { normalizeAiTags } from "./ai-settings.ts";
 import { dedupeKeptItemsWithAi } from "./ai-dedup.ts";
 import { demoteEditorialGoods, demoteOfflineCategory, enforceFreebieEvidence, FREEBIE_ONLY_SOURCES, isCategory, resolveKind, type ContentKind } from "./index.ts";
-import { calibrateScoreByObtain } from "./alias.ts";
+import { calibrateScoreByObtain, resolveDbMergeKey } from "./alias.ts";
 import type { RawItem } from "../collectors/types.ts";
 import { get, run } from "../db.ts";
 import { invalidateAiStatsCache } from "../ai-admin.ts";
@@ -30,6 +30,8 @@ function parseCodes(raw: string | null): string[] {
  * - 审核通过（aiKeep=true）且尚未推送的条目，可通过回调触发补推（进即时或攒批队列）
  */
 
+export type AiQueuePriority = "normal" | "low";
+
 export type AiQueueJob = {
   itemId: number;
   sourceId?: string;
@@ -38,38 +40,91 @@ export type AiQueueJob = {
   summary: string;
   content?: string | null;
   pushOnApprove?: boolean;
+  /** 队列优先级：normal = 实时新条目（优先消费）；low = 新源首轮静默建基线条目（绝不挤占实时队列） */
+  priority?: AiQueuePriority;
 };
 
 type PostReviewHandler = (sourceId: string, itemIds: number[]) => Promise<unknown>;
 
-const queue: AiQueueJob[] = [];
+const realtimeQueue: AiQueueJob[] = [];
+const backfillQueue: AiQueueJob[] = [];
 let running = false;
 let processed = 0;
 let dropped = 0;
-const MAX_QUEUE = 500;
+const MAX_REALTIME_QUEUE = 500;
+const MAX_BACKFILL_QUEUE = 500;
 let postReviewHandler: PostReviewHandler | null = null;
 
 export function setPostReviewHandler(handler: PostReviewHandler | null): void {
   postReviewHandler = handler;
 }
 
-/** 采集侧调用：把新条目排进队列，立刻返回。 */
+/** 采集侧调用：按优先级排进实时队列或低优静默队列，立刻返回。 */
 export function enqueueForAi(items: AiQueueJob[]): void {
   if (!items.length) return;
-  const existingIds = new Set(queue.map((q) => q.itemId));
-  const fresh = items.filter((it) => !existingIds.has(it.itemId));
-  if (!fresh.length) return;
-  if (queue.length + fresh.length > MAX_QUEUE) {
-    const overflow = queue.length + fresh.length - MAX_QUEUE;
-    queue.splice(0, overflow);
-    dropped += overflow;
+  const realtimeIds = new Set(realtimeQueue.map((q) => q.itemId));
+  const backfillIds = new Set(backfillQueue.map((q) => q.itemId));
+  const freshRealtime: AiQueueJob[] = [];
+  const freshBackfill: AiQueueJob[] = [];
+
+  for (const it of items) {
+    const isLow = it.priority === "low";
+    if (realtimeIds.has(it.itemId)) continue;
+    if (isLow) {
+      if (backfillIds.has(it.itemId)) continue;
+      backfillIds.add(it.itemId);
+      freshBackfill.push(it);
+      continue;
+    }
+    // 同一条目若已在低优队列（或本批前面刚加入 freshBackfill），收到实时入队请求时直接提级到实时队列
+    if (backfillIds.has(it.itemId)) {
+      const idx = backfillQueue.findIndex((q) => q.itemId === it.itemId);
+      if (idx >= 0) backfillQueue.splice(idx, 1);
+      const freshIdx = freshBackfill.findIndex((q) => q.itemId === it.itemId);
+      if (freshIdx >= 0) freshBackfill.splice(freshIdx, 1);
+      backfillIds.delete(it.itemId);
+    }
+    realtimeIds.add(it.itemId);
+    freshRealtime.push(it);
   }
-  queue.push(...fresh);
+
+  if (!freshRealtime.length && !freshBackfill.length) return;
+
+  if (freshRealtime.length) {
+    realtimeQueue.push(...freshRealtime);
+    if (realtimeQueue.length > MAX_REALTIME_QUEUE) {
+      const overflow = realtimeQueue.length - MAX_REALTIME_QUEUE;
+      realtimeQueue.splice(0, overflow);
+      dropped += overflow;
+    }
+  }
+  if (freshBackfill.length) {
+    backfillQueue.push(...freshBackfill);
+    if (backfillQueue.length > MAX_BACKFILL_QUEUE) {
+      const overflow = backfillQueue.length - MAX_BACKFILL_QUEUE;
+      backfillQueue.splice(0, overflow);
+      dropped += overflow;
+    }
+  }
   void drain();
 }
 
-export function aiQueueStats(): { queued: number; processed: number; dropped: number; running: boolean } {
-  return { queued: queue.length, processed, dropped, running };
+export function aiQueueStats(): {
+  queued: number;
+  realtimeQueued: number;
+  backfillQueued: number;
+  processed: number;
+  dropped: number;
+  running: boolean;
+} {
+  return {
+    queued: realtimeQueue.length + backfillQueue.length,
+    realtimeQueued: realtimeQueue.length,
+    backfillQueued: backfillQueue.length,
+    processed,
+    dropped,
+    running,
+  };
 }
 
 export type AppliedVerdict = {
@@ -190,6 +245,7 @@ function applyVerdictToItem(itemId: number, verdict: AiVerdict): AppliedVerdict 
             summary: cur.summary ?? "",
             publishedAt: cur.published_at ?? null,
             sourceId: cur.source_id,
+            category: effectiveCategory,
 codes: parseCodes(cur.codes),
             price: priceInfo.price,
           },
@@ -203,6 +259,14 @@ codes: parseCodes(cur.codes),
       curTags = [];
     }
     const mergedTags = JSON.stringify([...new Set([...normalizeAiTags(verdict.tags), ...(Array.isArray(curTags) ? curTags : [])])].slice(0, 8));
+    const titleKeyChanged =
+      effectiveCategory !== cur.category && (effectiveCategory === "bankcard" || cur.category === "bankcard");
+    const nextTitleKey = titleKeyChanged
+      ? resolveDbMergeKey(cur.title, cur.summary ?? "", {
+          category: effectiveCategory,
+          publishedAt: cur.published_at ?? null,
+        })
+      : null;
     run(
       `UPDATE items
           SET ai = ?,
@@ -215,6 +279,7 @@ codes: parseCodes(cur.codes),
               price = ?,
               is_free = ?,
               tags = ?,
+              title_key = CASE WHEN ? THEN ? ELSE title_key END,
               status = ?,
               -- 关闭来源（审查必改第 1 条）：AI 把条目从 review 推进到 ignored 时落 'ai'，
               -- 保留策略据此硬删；用户亲手关闭的行保持 'user'（AI 复判不改写别人的来源）。
@@ -232,6 +297,8 @@ codes: parseCodes(cur.codes),
       priceInfo.price,
       priceInfo.isFree ? 1 : 0,
       mergedTags,
+      titleKeyChanged ? 1 : 0,
+      nextTitleKey,
       nextStatus,
       // 本次是否「由 AI 关闭」：只有 review → ignored 这一跳算。已经 ignored 的行（用户关的）
       // 传 NULL，SQL 里的 COALESCE 会把原来源留在行上（审查必改第 1 条）。
@@ -343,10 +410,12 @@ async function drain(): Promise<void> {
   if (running) return;
   running = true;
   try {
-    while (queue.length) {
+    while (realtimeQueue.length || backfillQueue.length) {
       const s = getAiSettings();
       const waveSize = Math.min(Math.max(s.batchSize * s.concurrency, 12), 48);
-      const batch = queue.splice(0, waveSize);
+      // 始终优先消化实时队列，防止新源首轮静默条目阻塞存量源实时审核
+      const fromRealtime = realtimeQueue.length > 0;
+      const batch = fromRealtime ? realtimeQueue.splice(0, waveSize) : backfillQueue.splice(0, waveSize);
       const raws = batch.map((j) => ({
         externalId: String(j.itemId),
         url: j.url,

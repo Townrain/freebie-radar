@@ -36,6 +36,8 @@ export type SourceSeed = {
   enabled?: boolean;
   /** 采集间隔（秒）。越小越及时；送码类源建议 60-120 秒 */
   intervalSec?: number;
+  /** 地区适用性标签（只读元数据，不写入 config、不参与种子指纹计算），用于后台展示与地区扩展包分组 */
+  region?: string;
   config?: Record<string, unknown>;
 };
 

@@ -10,6 +10,8 @@ import { syncBlockedForItems } from "../enrich/blocked-store.ts";
 import { getRetention } from "../retention.ts";
 import { hasCookieConfiguredForSource } from "../cookie-store.ts";
 import { getPushSettings, pushInstant, pushReviewedByIds } from "../instant.ts";
+import { sendTelegram } from "../telegram.ts";
+import { redactLogLine } from "../log-redact.ts";
 import { dispatchUserPush, dispatchUserPushByIds, hasEnabledUserPush } from "../user-push.ts";
 
 // AI 后台补审通过后：先走全局推送，再按每个用户的个人规则派发一次
@@ -39,6 +41,8 @@ import { cookieIngestCollector } from "./cookie.ts";
 import { ngaCollector } from "./nga.ts";
 import { biliCollector } from "./bili.ts";
 import { weiboCollector } from "./weibo.ts";
+import { itadCollector } from "./itad.ts";
+import { smzdmDealsCollector } from "./smzdm.ts";
 import type { Collector, RawItem, SourceSeed } from "./types.ts";
 import { getSourceHints, applyManualClassification } from "../source-settings.ts";
 import { categoryForSource } from "../../shared/source-classification.ts";
@@ -48,7 +52,7 @@ export { getSourceHints } from "../source-settings.ts";
 export const COLLECTORS: Collector[] = [
   mockCollector, linuxdoCollector, v2exCollector, githubCollector, rssCollector, telegramCollector,
   gamerpowerCollector, epicCollector, gogCollector, steamCollector, cheapsharkCollector, bskyCollector, openrouterCollector, cctvCollector, cookieIngestCollector,
-  ngaCollector, biliCollector, weiboCollector,
+  ngaCollector, biliCollector, weiboCollector, itadCollector, smzdmDealsCollector,
 ];
 const BY_KIND = new Map(COLLECTORS.map((c) => [c.kind, c]));
 
@@ -151,10 +155,39 @@ export const SEEDS: SourceSeed[] = [
   { id: "gamerpower-loot", name: "GamerPower · 免费礼包与 Key", kind: "gamerpower", enabled: true, intervalSec: 1800, config: { query: "type=loot", limit: 40 } },
   { id: "cheapshark-free", name: "CheapShark · 免费与 ≤$1 游戏", kind: "cheapshark", enabled: false, intervalSec: 900, config: { upperPrice: 1, pageSize: 40 } },
   { id: "rss-itch-free", name: "itch.io · 100% 限免游戏", kind: "rss", enabled: true, intervalSec: 1800, config: { feeds: [{ id: "itch-free", url: "https://itch.io/games/on-sale.xml", limit: 25, only100Off: true }] } },
-  { id: "rss-isthereanydeal", name: "IsThereAnyDeal · 喜加一", kind: "rss", enabled: true, intervalSec: 900, config: { feeds: [{ id: "itad", url: "https://isthereanydeal.com/feeds/US/giveaways.rss", limit: 30 }] } },
+  // 沿用原 id（在 FREEBIE_ONLY_SOURCES / SOURCE_BONUS 中）仅拉 giveaways；无 ITAD_API_KEY 自动回退官方 RSS
+  {
+    id: "rss-isthereanydeal",
+    name: "IsThereAnyDeal · 喜加一",
+    kind: "itad",
+    enabled: true,
+    intervalSec: 900,
+    config: { mode: "giveaways", limit: 30, fallbackRssUrl: "https://isthereanydeal.com/feeds/US/giveaways.rss" },
+  },
+  // 独立付费慈善包源（不进 FREEBIE_ONLY_SOURCES），需配置 ITAD_API_KEY 后开启
+  {
+    id: "itad-bundles",
+    name: "IsThereAnyDeal · 游戏慈善包",
+    kind: "itad",
+    enabled: false,
+    intervalSec: 3600,
+    config: { mode: "bundles", country: "US", limit: 30, kindHint: "deal", categoryHint: "game" },
+  },
   { id: "rss-indiegamebundles", name: "IndieGameBundles · 免费游戏", kind: "rss", enabled: true, intervalSec: 1800, config: { feeds: [{ id: "indiegamebundles", url: "https://www.indiegamebundles.com/category/free/feed/", limit: 25 }] } },
   { id: "rss-freesteamkeys", name: "FreeSteamKeys · Steam 限免", kind: "rss", enabled: true, intervalSec: 3600, config: { feeds: [{ id: "freesteamkeys", url: "https://freesteamkeys.com/feed/", limit: 25 }] } },
-  { id: "rss-ggdeals", name: "GG.deals · 免费与动态", kind: "rss", enabled: true, intervalSec: 1800, config: { feeds: [{ id: "ggdeals", url: "https://gg.deals/news/feed/", limit: 25 }] } },
+  {
+    id: "rss-ggdeals",
+    name: "GG.deals · 限免与慈善包",
+    kind: "rss",
+    enabled: true,
+    intervalSec: 1800,
+    config: {
+      feeds: [
+        { id: "ggdeals-freebies", url: "https://gg.deals/us/news/freebies/feed/", limit: 25, kindHint: "freebie", categoryHint: "game" },
+        { id: "ggdeals-bundles", url: "https://gg.deals/us/news/bundles/feed/", limit: 25, kindHint: "deal", categoryHint: "game" },
+      ],
+    },
+  },
   { id: "rss-keylol", name: "其乐 Keylol", kind: "rss", enabled: true, intervalSec: 1800, config: { feeds: [{ id: "keylol", url: "https://keylol.com/forum.php?mod=rss", limit: 30 }] } },
   { id: "tg-freegames", name: "TG · 免费游戏情报", kind: "telegram", enabled: true, intervalSec: 300, config: { channels: ["freegamesnews", "steamfreebies"] } },
   { id: "tg-pan-yunpan", name: "TG · 网盘资源收藏（迅雷/阿里/夸克）", kind: "telegram", enabled: true, intervalSec: 600, config: { channels: ["yunpanxunlei", "sharealiyun", "yunpans"], fixedCategory: "pan" } },
@@ -280,6 +313,16 @@ export const SEEDS: SourceSeed[] = [
   { id: "rss-solidot", name: "Solidot · 极客科技", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "solidot", url: "https://www.solidot.org/index.rss", limit: 20 }] } },
   { id: "rss-ithome", name: "IT之家", kind: "rss", enabled: false, config: { feeds: [{ id: "ithome", url: "https://www.ithome.com/rss/", limit: 25 }] } },
   { id: "rss-smzdm", name: "什么值得买", kind: "rss", enabled: false, config: { feeds: [{ id: "smzdm", url: "https://www.smzdm.com/rss/", limit: 20 }] } },
+  // 2026-12-16 实测 api.smzdm.com/v1/list 免登录直出 JSON，默认严格过滤 article_channel_id="2"（发现好价）
+  {
+    id: "api-smzdm-deals",
+    name: "什么值得买 · 发现好价 (API)",
+    kind: "smzdm-deals",
+    enabled: false,
+    intervalSec: 1800,
+    region: "CN",
+    config: { channels: ["2"], limit: 25, kindHint: "deal", categoryHint: "goods" },
+  },
   { id: "rss-fuliba", name: "福利吧", kind: "rss", enabled: false, config: { feeds: [{ id: "fuliba", url: "https://fuliba.net/feed", limit: 30 }] } },
   // 52pojie 全站 RSS 实测为破解教程与求资源混排（2026-11-15），福利纯度不足，故保持关闭
   { id: "rss-52pojie", name: "吾爱破解", kind: "rss", enabled: false, config: { feeds: [{ id: "52pojie", url: "https://www.52pojie.cn/forum.php?mod=rss", limit: 20 }] } },
@@ -291,14 +334,195 @@ export const SEEDS: SourceSeed[] = [
   { id: "github-public-apis", name: "GitHub · 免费公开 API", kind: "github-readme", enabled: false, config: { repos: [{ repo: "public-apis/public-apis", limit: 40 }] } },
   { id: "github-awesome-ai", name: "GitHub · AI 工具清单", kind: "github-readme", enabled: false, config: { repos: [{ repo: "mahseema/awesome-ai-tools", limit: 40 }] } },
   { id: "github-selfhosted", name: "GitHub · 开源自托管清单", kind: "github-readme", enabled: false, config: { repos: [{ repo: "awesome-selfhosted/awesome-selfhosted", limit: 40 }] } },
+  // === 银行卡、信用卡与跨境支付羊毛（独立第 27 分类 bankcard，与 finance 财经新闻隔离）===
+  { id: "tg-tossichannel", name: "TG · 港卡/银联/跨境优惠", kind: "telegram", enabled: true, intervalSec: 900, region: "HK", config: { categoryHint: "bankcard", channels: ["tossichannel"] } },
+  { id: "rss-flyformiles-hk", name: "小斯 FlyForMiles · 香港信用卡", kind: "rss", enabled: true, intervalSec: 1800, region: "HK", config: { categoryHint: "bankcard", feeds: [{ id: "flyformiles-hk", url: "https://flyformiles.hk/feed/", limit: 15, categoryHint: "bankcard" }] } },
+  { id: "rss-pointstalent", name: "抛因特达人 · 信用卡与常旅客羊毛", kind: "rss", enabled: true, intervalSec: 3600, region: "GLOBAL", config: { categoryHint: "bankcard", feeds: [{ id: "pointstalent", url: "https://www.pointstalent.com/feed", limit: 15, categoryHint: "bankcard" }] } },
+  { id: "rss-uscreditcardguide-zh", name: "美国信用卡指南 · 中文精选", kind: "rss", enabled: false, intervalSec: 3600, region: "US", config: { categoryHint: "bankcard", feeds: [{ id: "uscreditcardguide-zh", url: "https://www.uscreditcardguide.com/zh/feed/", limit: 15, categoryHint: "bankcard" }] } },
+  { id: "rss-uscreditcards101", name: "美国信用卡 101 · 美卡与开户奖", kind: "rss", enabled: false, intervalSec: 3600, region: "US", config: { categoryHint: "bankcard", feeds: [{ id: "uscreditcards101", url: "https://www.uscreditcards101.com/feed/", limit: 20, categoryHint: "bankcard" }] } },
+  { id: "rss-uscardforum-cc", name: "美卡论坛 · 信用卡专版", kind: "rss", enabled: false, intervalSec: 1800, region: "US", config: { categoryHint: "bankcard", feeds: [{ id: "uscardforum-cc", url: "https://www.uscardforum.com/c/rewards/5.rss", limit: 25, categoryHint: "bankcard" }] } },
+  { id: "rss-uscardforum-bank", name: "美卡论坛 · 银行账户奖励", kind: "rss", enabled: false, intervalSec: 1800, region: "US", config: { categoryHint: "bankcard", feeds: [{ id: "uscardforum-bank", url: "https://www.uscardforum.com/c/rewards/bank-accounts/6.rss", limit: 25, categoryHint: "bankcard" }] } },
+  { id: "rss-milelion-sg", name: "The MileLion · 新加坡银行卡", kind: "rss", enabled: false, intervalSec: 3600, region: "SG", config: { categoryHint: "bankcard", feeds: [{ id: "milelion-sg", url: "https://milelion.com/feed/", limit: 15, categoryHint: "bankcard" }] } },
+  { id: "rss-doctorofcredit", name: "Doctor of Credit · 美卡与银行首发", kind: "rss", enabled: false, intervalSec: 1800, region: "US", config: { categoryHint: "bankcard", feeds: [{ id: "doctorofcredit", url: "https://www.doctorofcredit.com/feed/", limit: 20, categoryHint: "bankcard" }] } },
+  { id: "rss-dannydealguru", name: "Danny the Deal Guru · Amex/礼卡", kind: "rss", enabled: false, intervalSec: 3600, region: "US", config: { categoryHint: "bankcard", feeds: [{ id: "dannydealguru", url: "https://dannydealguru.com/feed/", limit: 20, categoryHint: "bankcard" }] } },
+  { id: "rss-awardwallet", name: "AwardWallet · 季度返现与转点", kind: "rss", enabled: false, intervalSec: 3600, region: "US", config: { categoryHint: "bankcard", feeds: [{ id: "awardwallet", url: "https://awardwallet.com/blog/feed/", limit: 15, categoryHint: "bankcard" }] } },
+
+  // === 开源自托管与一线官方变更流 ===
+  { id: "rss-openalternative", name: "OpenAlternative · 开源替代目录", kind: "rss", enabled: true, intervalSec: 3600, config: { kindHint: "opensource", categoryHint: "opensource", feeds: [{ id: "openalternative", url: "https://openalternative.co/rss.xml", limit: 20, kindHint: "opensource", categoryHint: "opensource" }] } },
+  { id: "rss-selfhst-weekly", name: "selfh.st · 自托管周报", kind: "rss", enabled: true, intervalSec: 21600, config: { kindHint: "info", categoryHint: "opensource", feeds: [{ id: "selfhst-weekly", url: "https://selfh.st/rss/", limit: 15, kindHint: "info", categoryHint: "opensource" }] } },
+  { id: "rss-github-changelog", name: "GitHub Changelog", kind: "rss", enabled: false, intervalSec: 3600, config: { kindHint: "info", categoryHint: "dev", feeds: [{ id: "github-changelog", url: "https://github.blog/changelog/feed/", limit: 15, kindHint: "info", categoryHint: "dev" }] } },
+  { id: "rss-vercel-changelog", name: "Vercel Changelog", kind: "rss", enabled: false, intervalSec: 3600, config: { kindHint: "info", categoryHint: "cloud", feeds: [{ id: "vercel-changelog", url: "https://vercel.com/atom", limit: 20, kindHint: "info", categoryHint: "cloud" }] } },
+  { id: "rss-google-dev-blog", name: "Google Developers Blog", kind: "rss", enabled: false, intervalSec: 3600, config: { kindHint: "info", categoryHint: "dev", feeds: [{ id: "google-dev-blog", url: "https://developers.googleblog.com/feeds/posts/default", limit: 15, kindHint: "info", categoryHint: "dev" }] } },
+  { id: "rss-tldr-tech", name: "TLDR Tech · 科技早报", kind: "rss", enabled: false, intervalSec: 7200, config: { kindHint: "info", categoryHint: "tech", feeds: [{ id: "tldr-tech", url: "https://tldr.tech/api/rss/tech", limit: 15, kindHint: "info", categoryHint: "tech" }] } },
+  { id: "rss-huggingface-blog", name: "Hugging Face 官方博客", kind: "rss", enabled: false, intervalSec: 3600, config: { kindHint: "info", categoryHint: "ai", feeds: [{ id: "huggingface-blog", url: "https://huggingface.co/blog/feed.xml", limit: 25, kindHint: "info", categoryHint: "ai" }] } },
+  { id: "rss-supabase-blog", name: "Supabase 官方博客", kind: "rss", enabled: false, intervalSec: 3600, config: { kindHint: "info", categoryHint: "cloud", feeds: [{ id: "supabase-blog", url: "https://supabase.com/rss.xml", limit: 20, kindHint: "info", categoryHint: "cloud" }] } },
+
   { id: "tg-channels", name: "Telegram 羊毛频道", kind: "telegram", enabled: false, config: { channels: [] } },
 ];
+
+export const BACKOFF_THRESHOLD_FAILS = 3;
+export const MAX_BACKOFF_SEC = 24 * 3600;
+
+/** 将 ISO 字符串或旧式 SQLite UTC 时间（YYYY-MM-DD HH:MM:SS）统一按 UTC 解析为毫秒时间戳。 */
+export function parseUtcMs(value: string): number {
+  const trimmed = value.trim();
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)) {
+    return Date.parse(trimmed.replace(" ", "T") + "Z");
+  }
+  return Date.parse(trimmed);
+}
+
+/**
+ * 源健康指数退避：连续失败 < 3 次维持原周期（容忍偶发抖动）；
+ * ≥ 3 次起按 2^(fails - 2) 倍退避（3→2x, 4→4x, …, 7+→32x），上限封顶 24 小时
+ * （若源本身周期已 ≥ 24 小时则保留原周期，绝不反而加速轮询）。
+ */
+export function effectiveIntervalSec(intervalSec: number, consecutiveFails: number): number {
+  const base = Math.max(60, Math.round(intervalSec));
+  if (consecutiveFails < BACKOFF_THRESHOLD_FAILS) return base;
+  const exp = Math.min(consecutiveFails - (BACKOFF_THRESHOLD_FAILS - 1), 5);
+  return Math.min(base * 2 ** exp, Math.max(base, MAX_BACKOFF_SEC));
+}
+
+export type SourceHealthRow = {
+  source_id: string;
+  first_ok_at: string | null;
+  consecutive_fails: number;
+  first_fail_at: string | null;
+  alerted_at: string | null;
+};
+
+export function getSourceHealth(sourceId: string): SourceHealthRow | null {
+  return (
+    get<SourceHealthRow>(
+      "SELECT source_id, first_ok_at, consecutive_fails, first_fail_at, alerted_at FROM source_health WHERE source_id = ?",
+      sourceId,
+    ) ?? null
+  );
+}
+
+export function getAllSourceHealth(): Map<string, SourceHealthRow> {
+  const rows = all<SourceHealthRow>(
+    "SELECT source_id, first_ok_at, consecutive_fails, first_fail_at, alerted_at FROM source_health",
+  );
+  return new Map(rows.map((r) => [r.source_id, r]));
+}
+
+/** 管理员改配置、改周期、重新启用或手动「立即采集」时清空退避与告警标记（保留 first_ok_at）。 */
+export function resetSourceBackoff(sourceId: string): void {
+  run(
+    "UPDATE source_health SET consecutive_fails = 0, first_fail_at = NULL, alerted_at = NULL WHERE source_id = ?",
+    sourceId,
+  );
+}
+
+function hasCompletedOkRun(sourceId: string): boolean {
+  return Boolean(getSourceHealth(sourceId)?.first_ok_at);
+}
+
+function recordSourceRunOutcome(sourceId: string, status: "ok" | "degraded" | "failed", at: string): void {
+  if (status === "failed") {
+    run(
+      `INSERT INTO source_health (source_id, first_ok_at, consecutive_fails, first_fail_at, alerted_at)
+       VALUES (?, NULL, 1, ?, NULL)
+       ON CONFLICT(source_id) DO UPDATE SET
+         consecutive_fails = source_health.consecutive_fails + 1,
+         first_fail_at = COALESCE(source_health.first_fail_at, excluded.first_fail_at)`,
+      sourceId,
+      at,
+    );
+    return;
+  }
+  run(
+    `INSERT INTO source_health (source_id, first_ok_at, consecutive_fails, first_fail_at, alerted_at)
+     VALUES (?, ?, 0, NULL, NULL)
+     ON CONFLICT(source_id) DO UPDATE SET
+       first_ok_at = COALESCE(source_health.first_ok_at, excluded.first_ok_at),
+       consecutive_fails = 0,
+       first_fail_at = NULL,
+       alerted_at = NULL`,
+    sourceId,
+    at,
+  );
+}
+
+function formatBackoffInterval(sec: number): string {
+  if (sec >= 3600) {
+    const h = sec / 3600;
+    return Number.isInteger(h) ? `${h} 小时` : `${h.toFixed(1)} 小时`;
+  }
+  if (sec >= 60) return `${Math.round(sec / 60)} 分钟`;
+  return `${sec} 秒`;
+}
+
+/**
+ * 连续失败 ≥ 3 次且持续时长 ≥ SOURCE_ALERT_FAIL_HOURS（默认 24h）时，发一次管理员告警。
+ * 通过 `UPDATE ... WHERE alerted_at IS NULL` 原子占位防止并发或重启重复告警；绝不改写 `sources.enabled`。
+ */
+export async function maybeAlertFailingSource(
+  sourceId: string,
+  sourceName: string,
+  intervalSec: number,
+  error: string | null,
+  now = new Date().toISOString(),
+  options: { send?: (text: string) => Promise<void>; log?: (m: string) => void } = {},
+): Promise<boolean> {
+  const health = getSourceHealth(sourceId);
+  if (!health) return false;
+  if (health.consecutive_fails < BACKOFF_THRESHOLD_FAILS) return false;
+  if (!health.first_fail_at || health.alerted_at) return false;
+  const firstMs = parseUtcMs(health.first_fail_at);
+  const nowMs = parseUtcMs(now);
+  if (Number.isNaN(firstMs) || Number.isNaN(nowMs)) return false;
+  const failHours = (nowMs - firstMs) / 3_600_000;
+  if (failHours < config.sourceAlertFailHours) return false;
+
+  const log = options.log ?? ((m: string) => console.warn(m));
+  const telegramReady = config.pushChannel !== "none" && Boolean(config.telegramBotToken && config.telegramChatId);
+  const sender = options.send ?? (telegramReady ? (msg: string) => sendTelegram(msg) : null);
+  if (!sender) {
+    // 未配置全局 Telegram 推送时不写 alerted_at，避免面板误标「已告警」且确保后续补配后可自动补发
+    log(`[health] ${sourceId} 连续失败 ${health.consecutive_fails} 次（≥${config.sourceAlertFailHours}h），未配置全局 Telegram 推送（暂不标记已告警）`);
+    return false;
+  }
+
+  const claimed = run(
+    "UPDATE source_health SET alerted_at = ? WHERE source_id = ? AND alerted_at IS NULL",
+    now,
+    sourceId,
+  );
+  if (!claimed.changes) return false;
+
+  const backoff = effectiveIntervalSec(intervalSec, health.consecutive_fails);
+  const shortErr = redactLogLine((error ?? "未知错误").replace(/\s+/g, " "))
+    .replace(/(https?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi, "$1***:***@")
+    .slice(0, 200);
+  const text = [
+    "⚠️ 数据源持续故障告警",
+    `源：${sourceName} (${sourceId})`,
+    `状态：已连续失败 ${health.consecutive_fails} 次（持续约 ${Math.floor(failHours)} 小时）`,
+    `退避周期：每 ${formatBackoffInterval(backoff)} 重试（不会自动停用）`,
+    `最近错误：${shortErr}`,
+  ].join("\n");
+
+  try {
+    await sender(text);
+    log(`[health] 已发送 ${sourceId} 持续故障告警`);
+    return true;
+  } catch (err) {
+    run("UPDATE source_health SET alerted_at = NULL WHERE source_id = ? AND alerted_at = ?", sourceId, now);
+    log(`[health] ${sourceId} 故障告警发送失败: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
 
 /** 供本机 Playwright 采集器把结果回传到服务器；同时补写 runs / sources 状态，保证 /status 有记录。 */
 /**
  * 新条目一审预筛、AI 语义审核与推送调度：
  * - 规则初筛（matchesEntryNoise）：开关开启时先过滤求助/更新补丁/自定义噪音词
  * - 按源分流（shouldPassSourceToAi）：支持纯白嫖专源免审直通、或排除/仅审指定源
+ * - 新源首轮静默（options.silent = true）：跳过全局/个人推送与同步阻塞审核，全部走低优先级异步 AI 队列且 pushOnApprove=false，
+ *   绝不写入 items.pushed_at（避免消耗 maxPerHour 配额与污染去重基准）
  * - 推送时机由 PushSettings.pushTiming 决定：
  *   - wait_ai（默认）：前 syncPrePushLimit 条同步过 AI 后再推，其余进后台队列并在审完后自动补推
  *   - instant_first（极速抢码）：按规则先推，需要审的进后台队列补审（审完通过且未推过可自动补推）
@@ -307,13 +531,19 @@ async function dispatchFresh(
   sourceId: string,
   fresh: FreshItem[],
   log: (msg: string) => void = console.log,
+  options: { silent?: boolean } = {},
 ): Promise<void> {
   if (!fresh.length) return;
+  const silent = options.silent === true;
   const reviewOn = shouldReview();
   const aiSettings = reviewOn ? getAiSettings() : null;
   const pushSettings = getPushSettings();
 
   if (!reviewOn || !aiSettings) {
+    if (silent) {
+      log(`[${sourceId}] 首轮静默建基线，跳过 ${fresh.length} 条即时推送`);
+      return;
+    }
     await pushInstant(sourceId, fresh);
     await dispatchUserPush(sourceId, fresh).catch((err) => {
       console.error("[user-push] 派发失败:", err instanceof Error ? err.message : err);
@@ -359,10 +589,31 @@ async function dispatchFresh(
       });
       log(`[${sourceId}] 白嫖专源免送 AI，${nonNoise.length} 条按规则复核放行`);
     }
+    if (silent) {
+      log(`[${sourceId}] 首轮静默建基线，跳过 ${nonNoise.length} 条即时推送`);
+      return;
+    }
     await pushInstant(sourceId, nonNoise);
     await dispatchUserPush(sourceId, nonNoise).catch((err) => {
       console.error("[user-push] 派发失败:", err instanceof Error ? err.message : err);
     });
+    return;
+  }
+
+  if (silent) {
+    enqueueForAi(
+      nonNoise.map((f) => ({
+        itemId: f.id,
+        sourceId,
+        url: f.url,
+        title: f.title,
+        summary: f.summary ?? "",
+        content: f.content ?? null,
+        pushOnApprove: false,
+        priority: "low",
+      })),
+    );
+    log(`[${sourceId}] 首轮静默建基线，${nonNoise.length}/${fresh.length} 条入低优 AI 审核队列（不触发推送）`);
     return;
   }
 
@@ -437,25 +688,37 @@ export function ingestItems(sourceId: string, items: RawItem[]): { inserted: num
   const runRow = run("INSERT INTO runs (source_id, started_at, status) VALUES (?, ?, 'running')", sourceId, startedAt);
   const runId = Number(runRow.lastInsertRowid);
   try {
+    const firstRunSilent = !hasCompletedOkRun(sourceId);
     const saved = persist(sourceId, items, null);
     // 个人 Bot 推送与全局 Bot 解耦：全局没配 TELEGRAM_BOT_TOKEN 时也要跑推送链路
     if (saved.fresh.length && (shouldReview() || pushEnabled || hasEnabledUserPush())) {
-      void dispatchFresh(sourceId, saved.fresh).catch(() => {});
+      void dispatchFresh(sourceId, saved.fresh, console.log, { silent: firstRunSilent }).catch(() => {});
     }
     const durationMs = Date.now() - t0;
+    const finishedAt = new Date().toISOString();
     run(
       "UPDATE runs SET finished_at = ?, status = 'ok', fetched = ?, inserted = ?, skipped = ?, drops = ?, duration_ms = ? WHERE id = ?",
-      new Date().toISOString(), items.length, saved.inserted, saved.skipped, JSON.stringify(saved.drops), durationMs, runId,
+      finishedAt, items.length, saved.inserted, saved.skipped, JSON.stringify(saved.drops), durationMs, runId,
     );
     run("UPDATE sources SET last_run_at = ?, last_status = 'ok', last_error = NULL WHERE id = ?", startedAt, sourceId);
+    recordSourceRunOutcome(sourceId, "ok", finishedAt);
     return saved;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const finishedAt = new Date().toISOString();
     run(
       "UPDATE runs SET finished_at = ?, status = 'failed', fetched = ?, error = ?, duration_ms = ? WHERE id = ?",
-      new Date().toISOString(), items.length, message, Date.now() - t0, runId,
+      finishedAt, items.length, message, Date.now() - t0, runId,
     );
     run("UPDATE sources SET last_run_at = ?, last_status = 'failed', last_error = ? WHERE id = ?", startedAt, message.slice(0, 300), sourceId);
+    recordSourceRunOutcome(sourceId, "failed", finishedAt);
+    const meta = get<{ name: string; interval_sec: number; enabled: number }>(
+      "SELECT name, interval_sec, enabled FROM sources WHERE id = ?",
+      sourceId,
+    );
+    if (meta && meta.enabled === 1) {
+      void maybeAlertFailingSource(sourceId, meta.name, meta.interval_sec, message, finishedAt).catch(() => {});
+    }
     throw err;
   }
 }
@@ -473,6 +736,17 @@ export function markSourceFailure(
     sourceId, now, now, status, reason.slice(0, 500),
   );
   run("UPDATE sources SET last_run_at = ?, last_status = ?, last_error = ? WHERE id = ?", now, status, reason.slice(0, 300), sourceId);
+  // 仅 failed 计入连续失败（degraded 可能是未拉到数据或登录态待更新，绝不在此误写 first_ok_at）
+  if (status === "failed") {
+    recordSourceRunOutcome(sourceId, "failed", now);
+    const meta = get<{ name: string; interval_sec: number; enabled: number }>(
+      "SELECT name, interval_sec, enabled FROM sources WHERE id = ?",
+      sourceId,
+    );
+    if (meta && meta.enabled === 1) {
+      void maybeAlertFailingSource(sourceId, meta.name, meta.interval_sec, reason, now).catch(() => {});
+    }
+  }
   return { ok: true, status };
 }
 
@@ -481,6 +755,7 @@ type SourceRow = {
   name: string;
   kind: string;
   enabled: number;
+  interval_sec: number;
   config: string;
   cursor: string | null;
 };
@@ -788,6 +1063,7 @@ const scoreCtx = {
         summary: e.summary ?? "",
         publishedAt: e.publishedAt ?? null,
         sourceId,
+        category: effectiveCategory,
         codes: e.codes,
         price: e.price,
       };
@@ -801,7 +1077,10 @@ const scoreCtx = {
       );
       const aiJson = verdict ? JSON.stringify({ ...verdict, kind: effectiveKind, category: effectiveCategory, obtain: effectiveObtain }) : null;
       const status = e.keep ? "active" : "expired";
-      const titleKey = resolveDbMergeKey(e.title, e.summary ?? "");
+      const titleKey = resolveDbMergeKey(e.title, e.summary ?? "", {
+        category: effectiveCategory,
+        publishedAt: e.publishedAt ?? null,
+      });
 
       const existing = get<{
         id: number;
@@ -880,8 +1159,15 @@ const scoreCtx = {
               existing.ai_keep === null ? null : existing.ai_keep === 1,
               existingQuality,
               nextKind,
-              scoreCtx,
+              { ...scoreCtx, category: nextClassification.category },
             );
+        const nextTitleKey =
+          nextClassification.category === effectiveCategory
+            ? titleKey
+            : resolveDbMergeKey(e.title, e.summary ?? "", {
+                category: nextClassification.category,
+                publishedAt: e.publishedAt ?? null,
+              });
         run(
           `UPDATE items SET url = ?, url_key = ?, title = ?, title_key = ?, summary = ?, author = ?, category = ?,
              tags = ?, base_score = ?, score = ?, expires_at = ?, published_at = ?, raw = ?, last_seen_at = ?,
@@ -898,7 +1184,7 @@ const scoreCtx = {
           e.url,
           e.urlKey,
           e.title,
-          titleKey,
+          nextTitleKey,
           e.summary ?? "",
           e.author ?? null,
           nextClassification.category,
@@ -1053,6 +1339,7 @@ export async function runSource(
   let drops: RunDrops = { invalid: 0, existing: 0, stale: 0, unique: 0 };
   let error: string | null = null;
   let cursor = source.cursor;
+  const firstRunSilent = !hasCompletedOkRun(sourceId);
 
   try {
     const result = await collector.collect({
@@ -1069,7 +1356,7 @@ export async function runSource(
     skipped = saved.skipped;
     drops = saved.drops;
     if (saved.fresh.length) {
-      await dispatchFresh(sourceId, saved.fresh, log);
+      await dispatchFresh(sourceId, saved.fresh, log, { silent: firstRunSilent });
     }
     if (result.cursor !== undefined) cursor = result.cursor;
     if (result.degraded) {
@@ -1104,6 +1391,10 @@ export async function runSource(
     error,
     sourceId,
   );
+  recordSourceRunOutcome(sourceId, status, finishedAt);
+  if (status === "failed" && source.enabled === 1) {
+    await maybeAlertFailingSource(sourceId, source.name, source.interval_sec, error, finishedAt, { log });
+  }
 
   log(
     `[collect] ${sourceId} fetched=${fetched} inserted=${inserted} skipped=${skipped} duration=${durationMs}ms status=${status}${dropsText(drops)}${
@@ -1140,6 +1431,9 @@ export async function runAll(
 }
 
 export const BUILTIN_SOURCE_IDS = new Set(SEEDS.map((s) => s.id));
+export const SOURCE_REGION_BY_ID = new Map<string, string>(
+  SEEDS.filter((s): s is SourceSeed & { region: string } => typeof s.region === "string" && s.region.length > 0).map((s) => [s.id, s.region]),
+);
 
 export function addCustomRssSource(input: {
   id?: string;
@@ -1170,6 +1464,7 @@ export function addCustomRssSource(input: {
     input.intervalSec ?? 1800,
     new Date().toISOString(),
   );
+  resetSourceBackoff(id);
   return id;
 }
 
@@ -1180,6 +1475,7 @@ export function deleteCustomSource(id: string): { ok: true } | { ok: false; erro
   const existing = get<{ id: string }>("SELECT id FROM sources WHERE id = ?", id);
   if (!existing) return { ok: false, error: "数据源不存在" };
   run("DELETE FROM runs WHERE source_id = ?", id);
+  run("DELETE FROM source_health WHERE source_id = ?", id);
   run("DELETE FROM sources WHERE id = ?", id);
   return { ok: true };
 }

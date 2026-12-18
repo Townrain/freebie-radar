@@ -45,8 +45,14 @@ export const config = {
     .map((s) => s.trim())
     .filter(Boolean),
   maxItemsPerRun: num("MAX_ITEMS_PER_RUN", 50),
+  /** 单条 RSS/Atom 响应体积上限（字节，默认 4 MiB），防止超大 Feed 撑爆内存 */
+  rssMaxBytes: num("RSS_MAX_BYTES", 4 * 1024 * 1024),
+  /** 源连续失败持续超过该小时数（且连续失败 ≥ 3 次）时发一次管理员告警，默认 24 小时 */
+  sourceAlertFailHours: num("SOURCE_ALERT_FAIL_HOURS", 24),
 
   githubToken: str("GITHUB_TOKEN"),
+  /** 可选：IsThereAnyDeal API v2 密钥（通过 ITAD-API-Key 请求头传递）；留空时 giveaways 自动回退 RSS */
+  itadApiKey: str("ITAD_API_KEY"),
 
   collectCron: str("COLLECT_CRON", "0 */2 * * *"),
   dailyCron: str("DAILY_CRON", "30 8 * * *"),

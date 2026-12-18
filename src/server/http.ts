@@ -3,6 +3,15 @@ import { config } from "./config.ts";
 
 export const MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024;
 
+export class MaxBytesError extends Error {
+  readonly maxBytes: number;
+  constructor(maxBytes: number) {
+    super(`HTTP 响应体超过上限 (${maxBytes} bytes)`);
+    this.name = "MaxBytesError";
+    this.maxBytes = maxBytes;
+  }
+}
+
 export type FetchOptions = {
   method?: string;
   headers?: Record<string, string>;
@@ -76,7 +85,7 @@ const CURL_OK = (() => {
   }
 })();
 
-const CREDENTIAL_HEADERS = new Set(["cookie", "authorization", "x-api-key", "proxy-authorization"]);
+const CREDENTIAL_HEADERS = new Set(["cookie", "authorization", "x-api-key", "itad-api-key", "proxy-authorization"]);
 const CTL_OR_NEWLINE_RE = /[\r\n\0]/;
 
 export function buildCurlArgs(
@@ -131,7 +140,11 @@ export function buildCurlArgs(
     "-w",
     "\n__STATUS__%{http_code}\n__CT__%{content_type}\n__URL__%{url_effective}",
   ];
-  // 携带 Cookie / Authorization 等凭据头时，若未显式允许，禁止 curl -L 自动跟跳转以防跨站泄密
+  const maxBytes = Math.max(1, opts.maxResponseBytes ?? MAX_HTTP_RESPONSE_BYTES);
+  // 第一道前置拦截：服务端声明 Content-Length 超限时由 curl 自行中止（exit 63）；
+  // 分块传输与 gzip 解压膨胀仍由 viaCurl stdout 字节计数兜底。
+  args.push("--max-filesize", String(maxBytes));
+  // 携带 Cookie / Authorization / API Key 等凭据头时，若未显式允许，禁止 curl -L 自动跟跳转以防跨站泄密
   const followRedirects = opts.redirect === "follow" || (opts.redirect !== "manual" && !hasCredentials);
   if (followRedirects) args.push("-L", "--max-redirs", "5");
   if (proxy) args.push("-x", proxy);
@@ -144,7 +157,6 @@ export function buildCurlArgs(
 
 async function viaCurl(url: string, opts: FetchOptions, timeoutMs: number, proxy = ""): Promise<HttpResponse> {
   const args = buildCurlArgs(url, opts, timeoutMs, proxy);
-
   const maxBytes = Math.max(1, opts.maxResponseBytes ?? MAX_HTTP_RESPONSE_BYTES);
   const hardLimit = maxBytes + 4096;
 
@@ -153,40 +165,53 @@ async function viaCurl(url: string, opts: FetchOptions, timeoutMs: number, proxy
     const chunks: Buffer[] = [];
     const errs: Buffer[] = [];
     let totalBytes = 0;
-    let oversized = false;
+    let settled = false;
+    const finishErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      errs.length = 0;
+      reject(err);
+    };
     child.stdout.on("data", (c: Buffer) => {
-      if (oversized) return;
+      if (settled) return;
       totalBytes += c.length;
       if (totalBytes > hardLimit) {
-        oversized = true;
         child.kill("SIGKILL");
-        reject(new Error(`HTTP 响应体超过上限 (${maxBytes} bytes)`));
+        finishErr(new MaxBytesError(maxBytes));
         return;
       }
       chunks.push(c);
     });
-    child.stderr.on("data", (c: Buffer) => errs.push(c));
+    child.stderr.on("data", (c: Buffer) => {
+      if (!settled) errs.push(c);
+    });
     child.on("error", (err) => {
-      if (!oversized) reject(err);
+      finishErr(err);
     });
     child.on("close", (code) => {
-      if (oversized) return;
+      if (settled) return;
+      if (code === 63) {
+        finishErr(new MaxBytesError(maxBytes));
+        return;
+      }
       if (code !== 0) {
-        reject(new Error("curl exit " + code + ": " + Buffer.concat(errs).toString("utf8").slice(0, 160)));
+        finishErr(new Error("curl exit " + code + ": " + Buffer.concat(errs).toString("utf8").slice(0, 160)));
         return;
       }
       const out = Buffer.concat(chunks);
       const text = out.toString("utf8");
       const m = /\n__STATUS__(\d+)\n__CT__([^\n]*)\n__URL__(.*)$/s.exec(text);
       if (!m) {
-        reject(new Error("curl 输出无法解析"));
+        finishErr(new Error("curl 输出无法解析"));
         return;
       }
       const bodyBytes = out.subarray(0, out.length - Buffer.byteLength(m[0], "utf8"));
       if (bodyBytes.length > maxBytes) {
-        reject(new Error(`HTTP 响应体超过上限 (${maxBytes} bytes)`));
+        finishErr(new MaxBytesError(maxBytes));
         return;
       }
+      settled = true;
       const contentType = m[2] ?? "";
       resolve({
         status: Number(m[1]),
@@ -200,11 +225,11 @@ async function viaCurl(url: string, opts: FetchOptions, timeoutMs: number, proxy
   });
 }
 
-async function readBoundedResponse(res: Response, maxBytes: number): Promise<Buffer> {
+export async function readBoundedResponse(res: Response, maxBytes: number): Promise<Buffer> {
   const declared = Number(res.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
     await res.body?.cancel().catch(() => {});
-    throw new Error(`HTTP 响应体超过上限 (${maxBytes} bytes)`);
+    throw new MaxBytesError(maxBytes);
   }
   if (!res.body) return Buffer.alloc(0);
   const reader = res.body.getReader();
@@ -217,7 +242,8 @@ async function readBoundedResponse(res: Response, maxBytes: number): Promise<Buf
       if (!value) continue;
       total += value.byteLength;
       if (total > maxBytes) {
-        throw new Error(`HTTP 响应体超过上限 (${maxBytes} bytes)`);
+        chunks.length = 0;
+        throw new MaxBytesError(maxBytes);
       }
       chunks.push(value);
     }
@@ -257,7 +283,7 @@ export function createHttp(options: { proxy?: string; timeoutMs?: number; gapMs?
       try {
         return await viaCurl(url, { ...opts, maxResponseBytes: maxBytes }, timeout, proxy);
       } catch (err) {
-        if (err instanceof Error && err.message.includes("响应体超过上限")) throw err;
+        if (err instanceof MaxBytesError || (err instanceof Error && err.message.includes("响应体超过上限"))) throw err;
         // curl 已经跑满超时就不再回退 fetch —— 否则同一个慢源要白等两倍超时。
         // 只有"快速失败"（TLS 指纹、curl 不可用）才值得换 fetch 再试一次。
         if (Date.now() - startedAt >= timeout * 0.8) throw err;

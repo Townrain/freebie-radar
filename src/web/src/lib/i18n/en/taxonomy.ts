@@ -28,6 +28,7 @@ export const EN_TAXONOMY: Record<string, string> = {
   科技动态: "Tech news",
   综合资讯: "General news",
   "实物/优惠": "Physical deals",
+  "银行卡/支付": "Bank & cards",
   "抽奖/抽选": "Lotteries",
   实物福利: "Physical freebies",
   邀请码: "Invite codes",
@@ -58,6 +59,8 @@ export const EN_TAXONOMY: Record<string, string> = {
   "科技前沿 / 芯片 / 互联网 / 航天新能源": "Frontier tech, chips, internet, space and new energy",
   "综合快讯与其它资讯": "General briefs and other news",
   "生活羊毛 / 优惠券 / 话费红包 / 实物": "Everyday freebies, coupons, top-up bonuses and physical goods",
+  "银行立减金 / 信用卡开卡礼与返现 / 银行开户奖励 / 航司酒店里程积分 / 云闪付支付羊毛":
+    "Bank instant discounts, credit card welcome bonuses & cashback, account promos, miles/points and payment perks",
   "免费参与但结果不确定的抽奖 / Sweepstakes / 抽选活动（不计入确定福利）":
     "Free-to-enter but uncertain draws, sweepstakes and lotteries (not counted as guaranteed freebies)",
   "实物福利：线下到店领取（门店/快闪/展会）或线上免费领实物与生活福利（食品/日用品/书/话费/红包/会员）；纯资讯、抽检通报、租房组队不算":

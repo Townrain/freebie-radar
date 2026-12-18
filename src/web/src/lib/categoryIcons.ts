@@ -34,6 +34,7 @@ export const CATEGORY_ICONS: Record<Category, string> = {
   design: "Palette",
   media: "PlayCircle",
   goods: "Gift",
+  bankcard: "CreditCard",
   offline: "Package",
   invite: "Ticket",
   trade: "ArrowLeftRight",

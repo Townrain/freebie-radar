@@ -1195,29 +1195,49 @@ export function OpsPanel({
             <div className="divide-y divide-ink-100 sm:hidden">
               {visibleSources.map((s) => {
                 const isCustomInterval = !INTERVAL_OPTIONS.some((o) => o.sec === s.interval_sec);
+                const failCount = s.consecutive_fails ?? 0;
+                const isUnhealthy = s.enabled && (failCount >= 3 || Boolean(s.alerted_at));
                 return (
-                  <div key={s.id} className="px-4 py-3">
+                  <div key={s.id} className={"px-4 py-3 " + (isUnhealthy ? "bg-alert-subtle/30" : "")}>
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="truncate text-[13px] font-medium text-ink-950">{s.name}</div>
                         <div className="truncate font-mono text-[11px] text-ink-400">
-                          {s.id} · {s.kind}
+                          {s.id} · {s.kind}{s.region ? ` · ${s.region}` : ""}
                         </div>
                       </div>
-                      <span
-                        className={
-                          "shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium " +
-                          (s.last_status === "ok"
-                            ? "bg-deal-subtle text-deal"
-                            : s.last_status === "failed"
-                              ? "bg-alert-subtle text-alert"
-                              : s.last_status === "degraded"
-                                ? "bg-code-subtle text-code"
-                                : "bg-ink-100 text-ink-600")
-                        }
-                      >
-                        {s.last_status ?? t("未运行")}
-                      </span>
+                      <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
+                        <span
+                          className={
+                            "rounded-md px-2 py-0.5 text-[11px] font-medium " +
+                            (s.last_status === "ok"
+                              ? "bg-deal-subtle text-deal"
+                              : s.last_status === "failed"
+                                ? "bg-alert-subtle text-alert"
+                                : s.last_status === "degraded"
+                                  ? "bg-code-subtle text-code"
+                                  : "bg-ink-100 text-ink-600")
+                          }
+                        >
+                          {s.last_status ?? t("未运行")}
+                        </span>
+                        {s.enabled && failCount >= 3 && (
+                          <span
+                            className="rounded-md bg-alert-subtle px-1.5 py-0.5 text-[11px] font-medium text-alert"
+                            title={s.first_fail_at ? t("首次失败：{time}", { time: timeAgo(s.first_fail_at) }) : undefined}
+                          >
+                            {t("连败 {n} 次 · 退避 {interval}", { n: failCount, interval: formatInterval(s.backoff_sec ?? s.interval_sec) })}
+                          </span>
+                        )}
+                        {s.enabled && s.alerted_at && (
+                          <span
+                            className="rounded-md border border-alert/40 bg-alert-subtle px-1.5 py-0.5 text-[11px] font-semibold text-alert"
+                            title={t("告警时间：{time}", { time: timeAgo(s.alerted_at) })}
+                          >
+                            {t("已告警")}
+                          </span>
+                        )}
+                      </div>
                     </div>
 
                     <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[12px] text-ink-500">
@@ -1321,13 +1341,15 @@ export function OpsPanel({
                 <tbody className="divide-y divide-ink-100">
                   {visibleSources.map((s) => {
                     const isCustomInterval = !INTERVAL_OPTIONS.some((o) => o.sec === s.interval_sec);
+                    const failCount = s.consecutive_fails ?? 0;
+                    const isUnhealthy = s.enabled && (failCount >= 3 || Boolean(s.alerted_at));
                     return (
                       <Fragment key={s.id}>
-                      <tr className="hover:bg-surface-hover">
+                      <tr className={"hover:bg-surface-hover " + (isUnhealthy ? "bg-alert-subtle/30" : "")}>
                         <td className="px-4 py-2.5">
                           <div className="font-medium text-ink-950">{s.name}</div>
                           <div className="font-mono text-[11px] text-ink-400">
-                            {s.id} · {s.kind}
+                            {s.id} · {s.kind}{s.region ? ` · ${s.region}` : ""}
                           </div>
                         </td>
                         <td className="px-2 py-2.5">
@@ -1382,20 +1404,38 @@ export function OpsPanel({
                         <td className="px-2 py-2.5 font-mono tabular-nums text-ink-700">{s.items}</td>
                         <td className="px-2 py-2.5 text-ink-500">{timeAgo(s.last_run_at)}</td>
                         <td className="px-2 py-2.5">
-                          <span
-                            className={
-                              "inline-flex rounded-md px-2 py-0.5 text-[11px] font-medium " +
-                              (s.last_status === "ok"
-                                ? "bg-deal-subtle text-deal"
-                                : s.last_status === "failed"
-                                  ? "bg-alert-subtle text-alert"
-                                  : s.last_status === "degraded"
-                                    ? "bg-code-subtle text-code"
-                                    : "bg-ink-100 text-ink-600")
-                            }
-                          >
-                            {s.last_status ?? t("未运行")}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span
+                              className={
+                                "inline-flex rounded-md px-2 py-0.5 text-[11px] font-medium " +
+                                (s.last_status === "ok"
+                                  ? "bg-deal-subtle text-deal"
+                                  : s.last_status === "failed"
+                                    ? "bg-alert-subtle text-alert"
+                                    : s.last_status === "degraded"
+                                      ? "bg-code-subtle text-code"
+                                      : "bg-ink-100 text-ink-600")
+                              }
+                            >
+                              {s.last_status ?? t("未运行")}
+                            </span>
+                            {s.enabled && failCount >= 3 && (
+                              <span
+                                className="inline-flex rounded-md bg-alert-subtle px-1.5 py-0.5 text-[11px] font-medium text-alert"
+                                title={s.first_fail_at ? t("首次失败：{time}", { time: timeAgo(s.first_fail_at) }) : undefined}
+                              >
+                                {t("连败 {n} 次 · 退避 {interval}", { n: failCount, interval: formatInterval(s.backoff_sec ?? s.interval_sec) })}
+                              </span>
+                            )}
+                            {s.enabled && s.alerted_at && (
+                              <span
+                                className="inline-flex rounded-md border border-alert/40 bg-alert-subtle px-1.5 py-0.5 text-[11px] font-semibold text-alert"
+                                title={t("告警时间：{time}", { time: timeAgo(s.alerted_at) })}
+                              >
+                                {t("已告警")}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="max-w-[220px] truncate px-2 py-2.5 font-mono text-[11px]" title={s.last_error ?? ""}>
                           {s.last_error ? <span className="text-alert">{s.last_error}</span> : <span className="text-ink-300">—</span>}

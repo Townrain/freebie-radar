@@ -1,4 +1,5 @@
 import { all, get, run } from "./db.ts";
+import { resolveDbMergeKey } from "./enrich/alias.ts";
 import { DEFAULT_FIXED_CATEGORIES, fixedCategoryForSource, type SourceHints } from "../shared/source-classification.ts";
 import { getClassificationSettings } from "./classification-settings.ts";
 import type { ContentKind } from "../shared/taxonomy.ts";
@@ -32,6 +33,14 @@ export function getSourceHints(sourceId: string): SourceHints {
 export function reconcileSourceCategory(sourceId: string): number {
   const category = fixedCategoryForSource(sourceId, getSourceHints(sourceId));
   if (!category) return 0;
+  const affectedBankcardRows = all<{ id: number; title: string; summary: string | null; published_at: string | null }>(
+    `SELECT id, title, summary, published_at FROM items
+      WHERE source_id = ?
+        AND NOT EXISTS (SELECT 1 FROM item_classification_overrides o WHERE o.item_id = items.id AND o.category IS NOT NULL)
+        AND category IS NOT ?
+        AND (? = 'bankcard' OR category = 'bankcard')`,
+    sourceId, category, category,
+  );
   const result = run(
     `UPDATE items SET category = ?,
        ai = CASE WHEN json_valid(ai) THEN CASE WHEN json_type(ai) = 'object' THEN json_set(ai, '$.category', ?) ELSE ai END ELSE ai END
@@ -39,6 +48,13 @@ export function reconcileSourceCategory(sourceId: string): number {
        CASE WHEN json_valid(ai) THEN json_extract(ai, '$.category') IS NOT ? ELSE 0 END)`,
     category, category, sourceId, category, category,
   );
+  for (const row of affectedBankcardRows) {
+    const nextKey = resolveDbMergeKey(row.title, row.summary ?? "", {
+      category,
+      publishedAt: row.published_at ?? null,
+    });
+    run("UPDATE items SET title_key = ? WHERE id = ?", nextKey, row.id);
+  }
   return Number(result.changes);
 }
 

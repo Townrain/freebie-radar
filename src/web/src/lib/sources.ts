@@ -64,6 +64,12 @@ export function groupOfSource(s: Source): SourceGroupKey {
     id === "rss-ifanr" ||
     id === "rss-openai-blog" ||
     id === "rss-cloudflare-blog" ||
+    id === "rss-github-changelog" ||
+    id === "rss-vercel-changelog" ||
+    id === "rss-google-dev-blog" ||
+    id === "rss-tldr-tech" ||
+    id === "rss-huggingface-blog" ||
+    id === "rss-supabase-blog" ||
     id === "rss-ithome" ||
     id === "rss-sspai" ||
     id === "rss-ruanyifeng" ||
@@ -102,6 +108,8 @@ export function groupOfSource(s: Source): SourceGroupKey {
     id.startsWith("github-") ||
     id === "openrouter-free" ||
     id === "bsky-plugins" ||
+    id === "rss-openalternative" ||
+    id === "rss-selfhst-weekly" ||
     /shareware|tickcoupon|giveawayoftheday|ghxi|yxssp|freegroup|appinn|iplaysoft|iapps|apphookup|googleplay|freeebooks/i.test(
       id,
     )

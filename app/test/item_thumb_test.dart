@@ -125,6 +125,7 @@ void main() {
       expect(iconForCategory(category: 'tech'), Icons.article_outlined);
       expect(iconForCategory(category: 'news'), Icons.article_outlined);
       expect(iconForCategory(category: 'goods'), Icons.redeem_outlined);
+      expect(iconForCategory(category: 'bankcard'), Icons.credit_card_outlined);
       expect(iconForCategory(category: 'trade'), Icons.swap_horiz_outlined);
       expect(iconForCategory(category: 'finance'), Icons.show_chart_outlined);
       expect(iconForCategory(category: 'stock'), Icons.show_chart_outlined);

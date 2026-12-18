@@ -1,7 +1,7 @@
 import { config } from "./config.ts";
 import { all } from "./db.ts";
 import { hasCookieConfiguredForSource } from "./cookie-store.ts";
-import { runSource } from "./collectors/index.ts";
+import { effectiveIntervalSec, parseUtcMs, runSource } from "./collectors/index.ts";
 
 /** 极简 5 段 cron 匹配：分 时 日 月 周；支持 * , - /。 */
 export function matchCron(expr: string, date: Date, utc = false): boolean {
@@ -63,19 +63,31 @@ export function isValidCron(expr: string): boolean {
 }
 
 
-export function listDueSourceIds(): string[] {
-  const due = all<{ id: string; kind: string; interval_sec: number; last_run_at: string | null }>(
-    `SELECT id, kind, interval_sec, last_run_at FROM sources
-      WHERE enabled = 1
-        AND (last_run_at IS NULL OR datetime(last_run_at, '+' || interval_sec || ' seconds') <= datetime('now'))
-      ORDER BY last_run_at IS NOT NULL, last_run_at ASC`,
+export function listDueSourceIds(nowMs = Date.now()): string[] {
+  const rows = all<{
+    id: string;
+    kind: string;
+    interval_sec: number;
+    last_run_at: string | null;
+    consecutive_fails: number;
+  }>(
+    `SELECT s.id, s.kind, s.interval_sec, s.last_run_at,
+            COALESCE(h.consecutive_fails, 0) AS consecutive_fails
+       FROM sources s
+       LEFT JOIN source_health h ON h.source_id = s.id
+      WHERE s.enabled = 1
+      ORDER BY s.last_run_at IS NOT NULL, s.last_run_at ASC`,
   );
   const filter = config.enabledSources;
-  return due
+  return rows
     .filter((s) => {
       if (filter.length && !filter.includes(s.id)) return false;
       if (s.kind === "ingest" && !hasCookieConfiguredForSource(s.id)) return false;
-      return true;
+      if (!s.last_run_at) return true;
+      const lastMs = parseUtcMs(s.last_run_at);
+      if (Number.isNaN(lastMs)) return true;
+      const waitSec = effectiveIntervalSec(s.interval_sec, Number(s.consecutive_fails ?? 0));
+      return lastMs + waitSec * 1000 <= nowMs;
     })
     .map((s) => s.id);
 }

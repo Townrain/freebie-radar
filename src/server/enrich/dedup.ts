@@ -231,6 +231,74 @@ export function mergeKey(title: string): string {
   return extractMergeKeys(title)[0] ?? "";
 }
 
+const BANKCARD_ISSUER_PATTERNS: Array<[RegExp, string]> = [
+  [/中[银銀]香港|\bbochk\b/i, "bochk"],
+  [/招商[银銀]行|招行/, "cmb"],
+  [/工商[银銀]行|工行/, "icbc"],
+  [/[农農][业業][银銀]行|[农農]行/, "abc"],
+  [/建[设設][银銀]行|建行/, "ccb"],
+  [/中[国國][银銀]行|中行/, "boc"],
+  [/交通[银銀]行|交行/, "bocom"],
+  [/中信[银銀]行|中信/, "citic"],
+  [/浦[发發][银銀]行|浦[发發]/, "spdb"],
+  [/[广廣][发發][银銀]行|[广廣][发發]/, "cgb"],
+  [/[兴興][业業][银銀]行|[兴興][业業]/, "cib"],
+  [/平安[银銀]行|平安卡/, "pab"],
+  [/[邮郵][储儲][银銀]行|[邮郵][储儲]/, "psbc"],
+  [/民生[银銀]行|民生/, "cmbc"],
+  [/光大[银銀]行|光大/, "ceb"],
+  [/[云雲][闪閃]付|[银銀][联聯]|\bunionpay\b/i, "unionpay"],
+  [/汇丰|滙豐|\bhsbc\b/i, "hsbc"],
+  [/[恒恆]生|\bhang\s*seng\b/i, "hangseng"],
+  [/渣打|\bstandard\s*chartered\b/i, "sc"],
+  [/花旗|\bciti(?:bank)?\b/i, "citi"],
+  [/[东東][亚亞][银銀]行|[东東][亚亞]卡/, "bea"],
+  [/大新[银銀]行|大新卡/, "dsb"],
+  [/美[国國][运運]通|\bamex\b|\bamerican\s*express\b/i, "amex"],
+  [/摩根大通|\bchase\b/i, "chase"],
+  [/\bcapital\s*one\b/i, "capone"],
+  [/\bbilt\b/i, "bilt"],
+  [/星展|\bdbs\b/i, "dbs"],
+  [/[华華][侨僑][银銀]行|\bocbc\b/i, "ocbc"],
+  [/大[华華][银銀]行|\buob\b/i, "uob"],
+  [/\bpayme\b/i, "payme"],
+  [/八[达達]通|\boctopus\b/i, "octopus"],
+];
+
+/** 同银行同自然月固定重复出现的活动（可直接按 银行+活动+月 合并，兼容简繁体）。 */
+const BANKCARD_RECURRING_PATTERNS: Array<[RegExp, string]> = [
+  [/微信立[减減]金|微信支付立[减減]/, "wx-lijianjin"],
+  [/支付[宝寶]立[减減]金|支付[宝寶][红紅]包/, "alipay-lijianjin"],
+  [/立[减減]金/, "lijianjin"],
+  [/季度.*5%|5%\s*(?:cash\s*back|categories)/i, "quarterly-5pct"],
+  [/[话話][费費]/, "topup"],
+  [/[红紅]包/, "redpacket"],
+];
+
+/**
+ * 银行卡周期活动确定性合并键：`bc:<发卡行/卡组织>:<活动名>:<自然月YYYY-MM>`。
+ * 放在规则去重层（而非 ai-dedup.ts），确保同一银行同一周期活动在同自然月内稳定折叠，
+ * 跨月自动分开不误合并，且不同银行（如招行 vs 工行）互不碰撞；
+ * 开卡礼/商户 Offer 因同月可能对应不同卡种或商户，保留原 title 合并键避免误合并。
+ */
+export function bankcardPeriodicMergeKey(title: string, publishedAt?: string | null): string | null {
+  if (!title) return null;
+  const issuer = BANKCARD_ISSUER_PATTERNS.find(([re]) => re.test(title))?.[1];
+  if (!issuer) return null;
+  const activity = BANKCARD_RECURRING_PATTERNS.find(([re]) => re.test(title))?.[1];
+  if (!activity) return null;
+  let month = "";
+  if (publishedAt) {
+    const ms = Date.parse(publishedAt);
+    if (!Number.isNaN(ms)) month = new Date(ms).toISOString().slice(0, 7);
+  }
+  if (!month) {
+    const ym = /(20\d{2})\s*[-/.年]\s*(\d{1,2})/.exec(title);
+    month = ym ? `${ym[1]}-${ym[2]!.padStart(2, "0")}` : new Date().toISOString().slice(0, 7);
+  }
+  return `bc:${issuer}:${activity}:${month}`;
+}
+
 /**
  * 从标题/正文里学习「英文名 + 中文名」双语对照。
  * 中文源常把英文名写在正文、标题只留中文名（如「原价47的Bread & Fred，中文名面包和年糕」），
@@ -318,6 +386,9 @@ const EXCLUSIVE_BRANDS = new Set([
   "b站", "爱奇艺", "优酷", "腾讯视频", "芒果tv", "网易云", "qq音乐",
   "京东", "淘宝", "天猫", "拼多多", "美团", "饿了么", "支付宝", "微信", "雷鸟",
   "中国银行", "招商银行", "建设银行", "工商银行", "农业银行", "交通银行", "中信银行",
+  "浦发银行", "广发银行", "兴业银行", "平安银行", "邮储银行", "民生银行", "光大银行",
+  "云闪付", "雲閃付", "银联", "銀聯", "unionpay", "汇丰", "滙豐", "hsbc", "恒生", "恆生", "渣打", "花旗", "citi",
+  "中银香港", "中銀香港", "bochk", "amex", "chase", "capital one", "bilt", "dbs", "ocbc", "uob",
   "racknerd", "dmit", "搬瓦工", "bandwagon", "ovh", "hetzner", "netcup", "dedirock", "inmotion", "deluxhost",
   "cloudflare", "github", "gitlab", "aws", "azure", "oracle", "甲骨文",
 ]);
@@ -400,12 +471,30 @@ function extractTopicProfile(title: string): TopicProfile | null {
     }
   }
 
-  // 3. 兜底匹配复合品牌名（如「阿里云」「华为云」「天翼云」「中国银行」可能被分词切开）
+  // 3. 兜底匹配复合品牌名（如「阿里云」「中国银行」可能被分词切开，以及含空格的英文品牌如「capital one」）
   const lower = cleaned.toLowerCase();
   for (const b of EXCLUSIVE_BRANDS) {
-    if (HAS_CJK_RE.test(b) && lower.includes(b)) {
-      brands.add(b);
-      tokens.add(b);
+    if (HAS_CJK_RE.test(b)) {
+      if (lower.includes(b)) {
+        brands.add(b);
+        tokens.add(b);
+      }
+      continue;
+    }
+    if (b.includes(" ")) {
+      let from = 0;
+      while (from <= lower.length - b.length) {
+        const idx = lower.indexOf(b, from);
+        if (idx < 0) break;
+        const before = idx > 0 ? lower[idx - 1]! : " ";
+        const after = idx + b.length < lower.length ? lower[idx + b.length]! : " ";
+        if (!/[a-z0-9]/.test(before) && !/[a-z0-9]/.test(after)) {
+          brands.add(b);
+          tokens.add(b);
+          break;
+        }
+        from = idx + 1;
+      }
     }
   }
 
@@ -478,6 +567,7 @@ export class TitleDeduper<T extends DedupeEntry> {
     };
 
     const byKey = new Map<string, number[]>();
+    const byPeriodicKey = new Map<string, number>();
     const byUrl = new Map<string, number>();
     const byCanonical = new Map<number, number>();
     const byToken = new Map<string, number[]>();
@@ -503,6 +593,17 @@ export class TitleDeduper<T extends DedupeEntry> {
         else byCanonical.set(item.canonicalId, i);
       }
 
+      // 银行卡周期活动：严格按 bc:<发卡行>:<活动>:<YYYY-MM> 合并（不跨月，且不受 48h 窗口截断）
+      if (item.category === "bankcard") {
+        const periodicKey = bankcardPeriodicMergeKey(item.title, item.publishedAt);
+        if (periodicKey) {
+          const prev = byPeriodicKey.get(periodicKey);
+          if (prev !== undefined) this.union(prev, i);
+          else byPeriodicKey.set(periodicKey, i);
+          continue;
+        }
+      }
+
       for (const raw of extractMergeKeys(item.title)) {
         // 中文名经别名表折算到英文主键，中英两条报道才会落进同一个 byKey 桶
         const k = aliases?.get(raw) ?? raw;
@@ -519,6 +620,9 @@ export class TitleDeduper<T extends DedupeEntry> {
 
       // 仅对含中文且无有效《》的标题补充中文二元组近重复 + 同事件话题聚类检查
       if (HAS_CJK_RE.test(item.title) && !hasBookTitle(item.title)) {
+        const skipTopic = item.category === "trade" || item.category === "carpool";
+        const prof = extractTopicProfile(item.title);
+        if (prof) topicProfiles[i] = prof;
         const toks = fuzzyTokens(item.title);
         if (toks) {
           tokensList[i] = toks;
@@ -537,17 +641,16 @@ export class TitleDeduper<T extends DedupeEntry> {
             if (!withinWindow(allItems[j]!, item, maxGapMs)) continue;
             const other = tokensList[j];
             if (other && jaccard(toks, other) >= 0.75) {
+              const otherProf = topicProfiles[j];
+              if (prof && otherProf && hasBrandConflict(prof.brands, otherProf.brands)) continue;
               this.union(j, i);
             }
           }
         }
 
         // 二手转让/拼车车位属于独立个人挂单，不做泛话题聚合
-        const skipTopic = item.category === "trade" || item.category === "carpool";
         if (!skipTopic) {
-          const prof = extractTopicProfile(item.title);
           if (prof) {
-            topicProfiles[i] = prof;
             const peerShared = new Map<number, number>();
             for (const tok of prof.tokens) {
               const list = byTopicTok.get(tok);

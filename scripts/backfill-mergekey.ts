@@ -4,13 +4,18 @@ import { resolveDbMergeKey } from "./src/server/enrich/alias.ts";
 migrate();
 
 // 回填 title_key：结合 title_aliases 自动将中英双语报道收敛到同一 canonical key
-const rows = all<{ id: number; title: string }>("SELECT id, title FROM items");
+const rows = all<{ id: number; title: string; summary: string | null; category: string | null; published_at: string | null }>(
+  "SELECT id, title, summary, category, published_at FROM items",
+);
 console.log("待回填:", rows.length);
 
 let changed = 0;
 tx(() => {
   for (const r of rows) {
-    const key = resolveDbMergeKey(r.title);
+    const key = resolveDbMergeKey(r.title, r.summary ?? "", {
+      category: r.category,
+      publishedAt: r.published_at,
+    });
     if (key) {
       run("UPDATE items SET title_key = ? WHERE id = ?", key, r.id);
       changed += 1;

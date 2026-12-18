@@ -87,6 +87,7 @@ const Map<String, IconData> categoryIcons = <String, IconData>{
   'tech': Icons.article_outlined,
   'news': Icons.article_outlined,
   'goods': Icons.redeem_outlined,
+  'bankcard': Icons.credit_card_outlined,
   'trade': Icons.swap_horiz_outlined,
   'finance': Icons.show_chart_outlined,
   'stock': Icons.show_chart_outlined,

@@ -33,6 +33,7 @@ export const CATEGORY_KEYS = [
   "tech",
   "news",
   "goods",
+  "bankcard",
   "lottery",
   "offline",
   "invite",
@@ -64,6 +65,7 @@ const CATEGORY_LABEL_BY_KEY = {
   tech: "科技动态",
   news: "综合资讯",
   goods: "实物/优惠",
+  bankcard: "银行卡/支付",
   lottery: "抽奖/抽选",
   offline: "实物福利",
   invite: "邀请码",
@@ -97,6 +99,7 @@ export const CATEGORY_DESC: Record<Category, string> = {
   tech: "科技前沿 / 芯片 / 互联网 / 航天新能源",
   news: "综合快讯与其它资讯",
   goods: "生活羊毛 / 优惠券 / 话费红包 / 实物",
+  bankcard: "银行立减金 / 信用卡开卡礼与返现 / 银行开户奖励 / 航司酒店里程积分 / 云闪付支付羊毛",
   lottery: "免费参与但结果不确定的抽奖 / Sweepstakes / 抽选活动（不计入确定福利）",
   offline: "实物福利：线下到店领取（门店/快闪/展会）或线上免费领实物与生活福利（食品/日用品/书/话费/红包/会员）；纯资讯、抽检通报、租房组队不算",
   invite: "邀请码 / 开放注册 / 内测资格",
@@ -113,7 +116,7 @@ export const CATEGORY_GROUPS: { key: CategoryGroupKey; label: string; categories
   {
     key: "freebie",
     label: "福利与交易",
-    categories: ["ai", "cloud", "vps", "domain", "software", "media", "game", "carpool", "trade", "goods", "lottery", "offline", "invite"],
+    categories: ["ai", "cloud", "vps", "domain", "software", "media", "game", "carpool", "trade", "goods", "bankcard", "lottery", "offline", "invite"],
   },
   {
     key: "tech",
@@ -167,6 +170,7 @@ export const NEWS_CATEGORY_LABEL: Record<string, string> = {
   pan: "网盘资源",
   course: "网课/教程",
   news: "综合资讯",
+  bankcard: "银行卡/支付",
   other: "其它资讯",
 };
 

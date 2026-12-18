@@ -54,6 +54,10 @@ const REQUIRED: [string, string][] = [
   ["user_item_states", "starred_at"],
   ["user_item_states", "liked_at"],
   ["user_item_states", "hidden_at"],
+  ["source_health", "first_ok_at"],
+  ["source_health", "consecutive_fails"],
+  ["source_health", "first_fail_at"],
+  ["source_health", "alerted_at"],
 ];
 
 const columnsOf = (table: string): string[] =>

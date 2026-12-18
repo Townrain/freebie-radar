@@ -71,11 +71,16 @@ import { isPublicSite, siteMode } from "./config.ts";
 import { feedTokenAccepted, getSiteFeedToken, loginWallActive, loginWallReject, resetSiteFeedToken, siteFeedTokenSource } from "./login-wall.ts";
 import {
   addCustomRssSource,
+  BACKOFF_THRESHOLD_FAILS,
   BUILTIN_SOURCE_IDS,
   deleteCustomSource,
+  effectiveIntervalSec,
+  getAllSourceHealth,
   ingestItems,
   markSourceFailure,
+  resetSourceBackoff,
   runSource,
+  SOURCE_REGION_BY_ID,
   type RunDrops,
 } from "./collectors/index.ts";
 import type { RawItem } from "./collectors/types.ts";
@@ -839,8 +844,8 @@ export function clusterPoolQuery(
   since: string,
   hint: string,
 ): { sql: string; params: SqlValue[] } {
-  // game 类不设时间下限：喜加一活动寿命长，旧帖仍是同一福利。
-  const bounded = category !== "game";
+  // game 类不设时间下限（喜加一活动寿命长）；bankcard 同理（bc: 周期键需覆盖完整自然月，非周期条目由 buildClusterIndex 按 2 天桶隔离）。
+  const bounded = category !== "game" && category !== "bankcard";
   const pred = clusterPoolPredicate(kind, category);
   return {
     sql: `SELECT id, title, title_key, url_key, canonical_id, category, kind, published_at, first_seen_at
@@ -918,8 +923,15 @@ function buildClusterIndex(rows: readonly ClusterPoolRow[]): ClusterIndex {
   for (const e of entries) {
     const key = e.row.title_key;
     if (!key) continue;
-    const prev = byTitleKey.get(key);
-    if (prev === undefined) byTitleKey.set(key, e.row.id);
+    let mapKey = key;
+    if (e.row.category === "bankcard" && !key.startsWith("bc:")) {
+      const ts = e.row.published_at ?? e.row.first_seen_at;
+      const ms = Date.parse(ts);
+      const bucket = Number.isFinite(ms) ? Math.floor((ms / 86_400_000 + 2440587.5) / 2) : 0;
+      mapKey = `${key}|${bucket}`;
+    }
+    const prev = byTitleKey.get(mapKey);
+    if (prev === undefined) byTitleKey.set(mapKey, e.row.id);
     else union(prev, e.row.id);
   }
 
@@ -2465,23 +2477,38 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
 
   // ---- 数据源管理与手动触发 ----
   app.get("/api/sources", (c) => {
+    const isAdmin = identityOf(c).isAdmin;
     const sourceRows = all<Record<string, unknown>>("SELECT * FROM sources ORDER BY id");
     const stats = all<{ source_id: string; n: number; last_published: string | null }>(
       "SELECT source_id, COUNT(*) AS n, MAX(COALESCE(published_at, first_seen_at)) AS last_published FROM items GROUP BY source_id",
     );
     const byId = new Map(stats.map((s) => [s.source_id, s]));
+    const healthById = isAdmin ? getAllSourceHealth() : null;
     return c.json({
-      sources: sourceRows.map((s) => ({
-        ...(identityOf(c).isAdmin ? s : {
-          id: s.id, name: s.name, kind: s.kind, interval_sec: s.interval_sec,
-          last_run_at: s.last_run_at, last_status: s.last_status,
-        }),
-        enabled: s.enabled === 1,
-        builtIn: BUILTIN_SOURCE_IDS.has(String(s.id)),
-        config: identityOf(c).isAdmin ? JSON.parse(String(s.config ?? "{}")) : {},
-        items: byId.get(String(s.id))?.n ?? 0,
-        latest_item_at: byId.get(String(s.id))?.last_published ?? null,
-      })),
+      sources: sourceRows.map((s) => {
+        const id = String(s.id);
+        const h = healthById?.get(id);
+        const consecutiveFails = h?.consecutive_fails ?? 0;
+        const intervalSec = Number(s.interval_sec ?? 10800);
+        return {
+          ...(isAdmin ? {
+            ...s,
+            consecutive_fails: consecutiveFails,
+            first_fail_at: h?.first_fail_at ?? null,
+            alerted_at: h?.alerted_at ?? null,
+            backoff_sec: consecutiveFails >= BACKOFF_THRESHOLD_FAILS ? effectiveIntervalSec(intervalSec, consecutiveFails) : null,
+          } : {
+            id: s.id, name: s.name, kind: s.kind, interval_sec: s.interval_sec,
+            last_run_at: s.last_run_at, last_status: s.last_status,
+          }),
+          enabled: s.enabled === 1,
+          builtIn: BUILTIN_SOURCE_IDS.has(id),
+          region: SOURCE_REGION_BY_ID.get(id) ?? null,
+          config: isAdmin ? JSON.parse(String(s.config ?? "{}")) : {},
+          items: byId.get(id)?.n ?? 0,
+          latest_item_at: byId.get(id)?.last_published ?? null,
+        };
+      }),
     });
   });
 
@@ -2577,14 +2604,51 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
             }
           }
         }
+      } else if (existing.kind === "itad") {
+        if (cfg.mode !== undefined && cfg.mode !== "giveaways" && cfg.mode !== "bundles" && cfg.mode !== "deals") {
+          return c.json({ error: "ITAD mode 仅支持 giveaways / bundles / deals" }, 400);
+        }
+        if (cfg.fallbackRssUrl !== undefined && cfg.fallbackRssUrl !== "") {
+          if (typeof cfg.fallbackRssUrl !== "string" || !/^https?:\/\//i.test(cfg.fallbackRssUrl.trim())) {
+            return c.json({ error: "ITAD fallbackRssUrl 必须是合法的 http(s):// URL" }, 400);
+          }
+        }
+        if (cfg.country !== undefined && cfg.country !== "") {
+          if (typeof cfg.country !== "string" || !/^[a-z]{2}$/i.test(cfg.country.trim())) {
+            return c.json({ error: "ITAD country 必须是 2 位国家代码（如 US）" }, 400);
+          }
+        }
+        if (cfg.apiKey !== undefined && (typeof cfg.apiKey !== "string" || /[\r\n]/.test(cfg.apiKey))) {
+          return c.json({ error: "ITAD apiKey 必须是单行字符串" }, 400);
+        }
+      } else if (existing.kind === "smzdm-deals") {
+        if (cfg.channels !== undefined) {
+          if (!Array.isArray(cfg.channels) || cfg.channels.length === 0 || cfg.channels.length > 10) {
+            return c.json({ error: "SMZDM channels 必须是 1-10 项的数组" }, 400);
+          }
+          const bad = cfg.channels.find((ch) => {
+            const s = String(ch ?? "").trim();
+            return !/^\d+$/.test(s) || s === "11";
+          });
+          if (bad !== undefined) {
+            return c.json({ error: "SMZDM channels 仅支持数字频道 ID，且不允许包含文章频道 11" }, 400);
+          }
+        }
+        if (cfg.keywords !== undefined) {
+          if (!Array.isArray(cfg.keywords) || cfg.keywords.length > 5 || cfg.keywords.some((k) => typeof k !== "string" || !k.trim() || k.length > 40)) {
+            return c.json({ error: "SMZDM keywords 必须是最多 5 个非空字符串的数组（每个不超过 40 字）" }, 400);
+          }
+        }
       }
       sets.push("config = ?");
       params.push(JSON.stringify(body.config));
     }
     if (!sets.length) return c.json({ error: "nothing to update" }, 400);
     params.push(id);
+    const shouldResetBackoff = body.config !== undefined || body.interval_sec !== undefined || body.enabled === true;
     const reclassified = tx(() => {
       run(`UPDATE sources SET ${sets.join(", ")} WHERE id = ?`, ...params);
+      if (shouldResetBackoff) resetSourceBackoff(id);
       return body.config === undefined ? 0 : reconcileSourceCategory(id);
     });
     return c.json({ ok: true, reclassified });
@@ -2602,6 +2666,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const src = get<{ id: string; kind: string }>("SELECT id, kind FROM sources WHERE id = ?", id);
     if (!src) return c.json({ error: "source not found" }, 404);
     try {
+      resetSourceBackoff(id);
       const summary = await runSource(id);
       return c.json({ ok: summary.status !== "failed", summary, error: summary.error });
     } catch (err) {
