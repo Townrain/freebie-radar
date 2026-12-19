@@ -58,7 +58,7 @@ function Toggle({
       role="switch"
       aria-checked={value}
       onClick={() => onChange(!value)}
-      className="flex w-full items-center justify-between gap-3 rounded-lg border border-ink-200 bg-surface-hover px-3.5 py-2.5 text-left transition-colors hover:border-ink-300"
+      className="flex w-full items-center justify-between gap-3 rounded-lg bg-canvas px-3.5 py-2.5 text-left transition-colors hover:bg-surface-hover"
     >
       <div className="min-w-0">
         <div className="text-[13px] font-medium text-ink-900">{label}</div>
@@ -126,7 +126,7 @@ function NumberField({
   const parsedDraft = draft.trim() === "" ? Number.NaN : Number(draft);
 
   return (
-    <div className="rounded-lg border border-ink-200 bg-surface-hover px-3.5 py-2.5">
+    <div className="rounded-lg bg-canvas px-3.5 py-2.5">
       <div className="flex items-center justify-between gap-2">
         <span className="text-[13px] font-medium text-ink-900">{label}</span>
         <div className="flex items-center gap-1">
@@ -415,46 +415,34 @@ export function PushPanel({
               </span>
             </div>
 
-            {/* 当前这套设置下，一条新条目会怎么走：把「阈值 / 上限 / 时间窗 / 兜底」四件事讲清楚 */}
-            <div className="rounded-lg border border-ink-200 bg-surface-hover p-3.5">
-              <div className="mb-2 text-[12px] font-medium text-ink-900">{t("按当前设置，一条新条目会这样走")}</div>
-              <ol className="space-y-1.5 text-[12px] leading-relaxed text-ink-600">
-                <li>
-                  <span className="font-mono text-ink-400">1</span> {t("采集入库后先过规则初筛（求助/更新公告/自定义噪音词直接丢掉，不送 AI）。")}
-                </li>
-                <li>
-                  <span className="font-mono text-ink-400">2</span>{" "}
+            {/* 4 步流转管线：一秒看懂当前配置如何筛选与发送 */}
+            <div className="grid gap-px overflow-hidden rounded-lg border border-ink-200 bg-ink-200 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="bg-canvas p-3 text-[12px]">
+                <div className="font-semibold text-ink-900">{t("1 · 规则初筛")}</div>
+                <p className="mt-1 leading-snug text-ink-600">{t("拦截求助/公告/屏蔽词，减少无效 AI 调用")}</p>
+              </div>
+              <div className="bg-canvas p-3 text-[12px]">
+                <div className="font-semibold text-ink-900">{t("2 · AI 审核")}</div>
+                <p className="mt-1 leading-snug text-ink-600">
                   {s.pushTiming === "wait_ai"
-                    ? t("每轮最多 {n} 条当场等 AI 结论，其余进后台队列{suffix}。", { n: s.syncPrePushLimit, suffix: s.pushAfterBackfill ? t("，审完通过再补推") : t("，审完不补推") })
-                    : t("先按规则立刻判定推送，需要审的进后台队列，AI 结论稍后补齐。")}
-                </li>
-                <li>
-                  <span className="font-mono text-ink-400">3</span>{" "}
-                  <span className="font-medium text-ink-900">{t("质量门槛")}</span>{t("：分数 ≥ {instant} 走即时；≥ {batch} 走攒批。", { instant: s.instantScore, batch: s.batchScore })}
-                  {s.instantOnCodes ? t("含兑换码、") : ""}
-                  {s.instantOnUrgent ? t("标题带限量/限时、") : ""}
-                  {s.prioritizeSubscribed ? t("命中订阅词") : t("无额外直推条件")}{t("可直接即时。")}
-                </li>
-                <li>
-                  <span className="font-mono text-ink-400">4</span>{" "}
-                  <span className="font-medium text-ink-900">{t("数量上限")}</span>{t("：每小时最多 {hour} 条（即时+攒批共用）， 每轮即时最多 {n} 条；超出的自动转进攒批队列，不会丢。", { hour: s.maxPerHour, n: s.maxPerInstant })}
-                </li>
-                <li>
-                  <span className="font-mono text-ink-400">5</span>{" "}
-                  <span className="font-medium text-ink-900">{t("时间窗")}</span>：
-                  {s.batchIntervalMin === 0 ? t("攒批已关闭，队列只在手动「立即发攒批」时发出。") : t("攒批每 {min} 分钟发一次，每批最多 {max} 条。", { min: s.batchIntervalMin, max: s.maxPerBatch })}
-                  {s.quietEnabled ? t(" {hours} 免打扰，{action}。", { hours: s.quietHours, action: s.quietAction === "drop" ? t("期间不推也不攒") : t("期间只攒不发") }) : t(" 未开启免打扰。")}
-                </li>
-                <li>
-                  <span className="font-mono text-ink-400">6</span>{" "}
-                  <span className="font-medium text-ink-900">{t("兜底")}</span>：
-                  {s.aiFallbackMode === "strict"
-                    ? t("必须 AI 明确判真福利才推，AI 没结论就不推。")
-                    : s.aiFallbackMode === "rule_fallback"
-                      ? t("AI 明确拒绝的拦掉；AI 还没结论时，含兑换码或高分信号才放行。")
-                      : t("完全忽略 AI 结论，只按屏蔽词/分数/价格/获取方式过滤。")}
-                </li>
-              </ol>
+                    ? t("同步等待 {n} 条{suffix}", { n: s.syncPrePushLimit, suffix: s.pushAfterBackfill ? t("，其余补推") : "" })
+                    : t("先按规则即推，AI 异步补齐")}
+                </p>
+              </div>
+              <div className="bg-canvas p-3 text-[12px]">
+                <div className="font-semibold text-ink-900">{t("3 · 阈值与额度")}</div>
+                <p className="mt-1 leading-snug text-ink-600 font-mono tabular-nums">
+                  {t("即时 ≥{i} · 攒批 ≥{b} · {h}/h", { i: s.instantScore, b: s.batchScore, h: s.maxPerHour })}
+                </p>
+              </div>
+              <div className="bg-canvas p-3 text-[12px]">
+                <div className="font-semibold text-ink-900">{t("4 · 时间窗与兜底")}</div>
+                <p className="mt-1 leading-snug text-ink-600">
+                  {s.quietEnabled ? t("{hours} 免打扰", { hours: s.quietHours }) : t("无免打扰")}
+                  {" · "}
+                  {s.aiFallbackMode === "strict" ? t("严格模式") : s.aiFallbackMode === "rule_fallback" ? t("均衡兜底") : t("仅用规则")}
+                </p>
+              </div>
             </div>
 
             <div className="grid gap-2.5 sm:grid-cols-2">

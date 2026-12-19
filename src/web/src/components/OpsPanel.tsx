@@ -520,7 +520,7 @@ export function OpsPanel({
   const [subTab, setSubTab] = useState<OpsTab>("sources");
   const [externalTools, setExternalTools] = useState<{ epicClaimer: { url: string } | null } | null>(null);
   const [filterText, setFilterText] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"all" | "ok" | "error" | "disabled">("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "ok" | "error" | "disabled" | "custom">("all");
   const [runningIds, setRunningIds] = useState<string[]>([]);
   const isRunning = (id: string) => runningIds.includes(id);
   const runSourceWithLock = async (id: string) => {
@@ -750,11 +750,13 @@ export function OpsPanel({
     if (statusFilter === "disabled") return !s.enabled;
     if (statusFilter === "error") return s.last_status === "failed" || s.last_status === "degraded";
     if (statusFilter === "ok") return s.enabled && s.last_status === "ok";
+    if (statusFilter === "custom") return !s.builtIn;
     return true;
   });
 
   const enabledCount = sources.filter((s) => s.enabled).length;
   const errorCount = sources.filter((s) => s.enabled && (s.last_status === "failed" || s.last_status === "degraded")).length;
+  const customCount = sources.filter((s) => !s.builtIn).length;
 
   const [retention, setRetention] = useState<RetentionSettings | null>(null);
   const [retCounts, setRetCounts] = useState<{ total: number; active: number; ignored: number; starred: number; softDeleted: number } | null>(null);
@@ -890,17 +892,18 @@ export function OpsPanel({
                   placeholder={t("搜源名称 / 类型…")}
                   className="rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 text-[12px] text-ink-900 outline-none focus:border-brand"
                 />
-                {(["all", "ok", "error", "disabled"] as const).map((k) => (
+                {(["all", "ok", "error", "disabled", "custom"] as const).map((k) => (
                   <button
                     key={k}
                     type="button"
+                    aria-pressed={statusFilter === k}
                     onClick={() => setStatusFilter(k)}
                     className={
                       "rounded-lg px-2.5 py-1 text-[12px] font-medium transition-colors " +
                       (statusFilter === k ? "border border-brand-border bg-brand-subtle text-accent" : "border border-transparent text-ink-600 hover:bg-ink-100")
                     }
                   >
-                    {k === "all" ? t("全部 ({n})", { n: sources.length }) : k === "ok" ? t("正常") : k === "error" ? t("异常 ({n})", { n: errorCount }) : t("已禁用")}
+                    {k === "all" ? t("全部 ({n})", { n: sources.length }) : k === "ok" ? t("正常") : k === "error" ? t("异常 ({n})", { n: errorCount }) : k === "custom" ? t("自定义 ({n})", { n: customCount }) : t("已禁用")}
                   </button>
                 ))}
               </div>
@@ -1575,10 +1578,11 @@ export function OpsPanel({
                 <button
                   key={w.d}
                   type="button"
+                  aria-pressed={qualityDays === w.d}
                   onClick={() => setQualityDays(w.d)}
                   className={
                     "rounded px-2.5 py-1 text-[12px] font-medium transition-colors " +
-                    (qualityDays === w.d ? "bg-canvas-subtle font-semibold text-ink-950 shadow-[inset_0_0_0_1px_var(--color-brand-border)]" : "text-ink-500 hover:text-ink-950")
+                    (qualityDays === w.d ? "border border-brand-border bg-brand-subtle font-semibold text-accent" : "border border-transparent text-ink-500 hover:text-ink-950")
                   }
                 >
                   {w.label}

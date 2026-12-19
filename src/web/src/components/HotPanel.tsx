@@ -64,9 +64,12 @@ export function HotPanel({
   const words = report?.words ?? [];
   const max = words[0]?.n ?? 1;
   const min = words[words.length - 1]?.n ?? 1;
-  const scale = (n: number) => {
-    if (max === min) return 20;
-    return Math.round(13 + ((n - min) / (max - min)) * 17);
+  const scaleClass = (n: number) => {
+    if (max === min) return "text-[13px] font-medium";
+    const ratio = (n - min) / (max - min);
+    if (ratio >= 0.65) return "text-[14px] font-semibold";
+    if (ratio >= 0.3) return "text-[13px] font-medium";
+    return "text-[12px] font-normal";
   };
   const catMax = Math.max(1, ...(report?.categories ?? []).map((c) => c.n));
 
@@ -88,10 +91,11 @@ export function HotPanel({
               <button
                 key={s.key}
                 type="button"
+                aria-pressed={scope === s.key}
                 onClick={() => onScope(s.key)}
                 className={
-                  "rounded px-2.5 py-1 text-[12px] font-medium transition-colors active:scale-[0.98] " +
-                  (scope === s.key ? "bg-canvas-subtle font-semibold text-ink-950 shadow-[inset_0_0_0_1px_var(--color-brand-border)]" : "text-ink-500 hover:text-ink-950")
+                  "rounded px-2.5 py-1 text-[12px] font-medium transition-[background-color,border-color,color] active:scale-[0.98] " +
+                  (scope === s.key ? "border border-brand-border bg-brand-subtle font-semibold text-accent" : "border border-transparent text-ink-500 hover:text-ink-950")
                 }
               >
                 {s.label}
@@ -103,10 +107,11 @@ export function HotPanel({
               <button
                 key={w.hours}
                 type="button"
+                aria-pressed={hours === w.hours}
                 onClick={() => onHours(w.hours)}
                 className={
-                  "rounded px-2.5 py-1 text-[12px] font-medium transition-colors active:scale-[0.98] " +
-                  (hours === w.hours ? "bg-canvas-subtle font-semibold text-ink-950 shadow-[inset_0_0_0_1px_var(--color-brand-border)]" : "text-ink-500 hover:text-ink-950")
+                  "rounded px-2.5 py-1 text-[12px] font-medium transition-[background-color,border-color,color] active:scale-[0.98] " +
+                  (hours === w.hours ? "border border-brand-border bg-brand-subtle font-semibold text-accent" : "border border-transparent text-ink-500 hover:text-ink-950")
                 }
               >
                 {w.label}
@@ -157,17 +162,17 @@ export function HotPanel({
 
           <div className="panel p-5">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[14px] font-semibold text-ink-950">{t("热词云")}</span>
+              <span className="text-[14px] font-semibold text-ink-950">{t("热词矩阵")}</span>
               <span className="text-[12px] text-ink-500">
-                {t("字号 = 独立事件提及次数")} · <Delta delta={totalDelta} /> {t("为与上一窗口相比的事件增减")}
+                {t("三档字阶区分热度")} · <Delta delta={totalDelta} /> {t("为与上一窗口相比的事件增减")}
               </span>
             </div>
             {words.length === 0 ? (
               <div className="py-10 text-center text-[12px] text-ink-500">{t("这个窗口还没有足够的数据")}</div>
             ) : (
-              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1.5 leading-none">
+              <div className="flex flex-wrap items-center gap-2">
                 {words.map((w) => {
-                  const size = scale(w.n);
+                  const tier = scaleClass(w.n);
                   const hot = w.delta >= 2;
                   return (
                     <button
@@ -178,20 +183,20 @@ export function HotPanel({
                       onClick={() => onSearchWord(w.w)}
                       title={t("{w}：本窗口 {n} 次，上一窗口 {prev} 次（点击搜索）", { w: w.w, n: w.n, prev: w.prev })}
                       className={
-                        "rounded px-1.5 py-0.5 transition-all duration-150 hover:-translate-y-0.5 active:scale-95 " +
+                        "inline-flex items-center gap-1 rounded-md border px-2 py-1 transition-[background-color,border-color,color] duration-150 " +
+                        tier + " " +
                         (hovered === w.w
-                          ? "bg-brand-subtle text-accent"
+                          ? "border-brand-border bg-brand-subtle text-accent"
                           : hot
-                            ? "font-semibold text-ink-950"
+                            ? "border-deal-border bg-deal-subtle/60 text-ink-950"
                             : w.delta > 0
-                              ? "text-ink-800"
-                              : "text-ink-500")
+                              ? "border-ink-200 bg-canvas text-ink-900"
+                              : "border-ink-100 bg-surface text-ink-600")
                       }
-                      style={{ fontSize: size + "px", fontWeight: size >= 22 ? 600 : 500 }}
                     >
-                      {w.w}
-                      {hot && <span className="ml-0.5 text-[11px] font-semibold text-deal">↑</span>}
-                      <span className="ml-1 align-super font-mono text-[11px] font-normal text-ink-400">{w.n}</span>
+                      <span>{w.w}</span>
+                      {hot && <span className="text-[11px] font-semibold text-deal">↑</span>}
+                      <span className="font-mono text-[11px] font-normal tabular-nums text-ink-400">{w.n}</span>
                     </button>
                   );
                 })}
@@ -224,7 +229,7 @@ export function HotPanel({
                     </div>
                     <div className="h-1.5 overflow-hidden rounded-full bg-ink-100">
                       <div
-                        className="h-full rounded-full bg-solid transition-all duration-500 ease-out group-hover:bg-accent-solid"
+                        className="h-full rounded-full bg-solid transition-[width,background-color] duration-200 ease-out group-hover:bg-accent-solid"
                         style={{ width: Math.round((c.n / catMax) * 100) + "%" }}
                       />
                     </div>

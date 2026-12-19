@@ -415,7 +415,7 @@ export function UserPushPanel({ boot }: { boot: Bootstrap }) {
           </div>
 
           {detected.length > 0 && (
-            <div className="rounded-lg border border-ink-200 bg-surface-hover p-2.5">
+            <div className="rounded-lg bg-canvas p-2.5">
               <div className="mb-1.5 text-[12px] font-medium text-ink-700">{t("点击填入 Chat ID")}</div>
               <div className="flex flex-wrap gap-1.5">
                 {detected.map((c) => (
@@ -586,7 +586,7 @@ export function UserPushPanel({ boot }: { boot: Bootstrap }) {
           </label>
           <details className="border-t border-ink-100 pt-3">
           <summary className="cursor-pointer text-[12px] font-medium text-ink-700">{t("免打扰与其他偏好")} <span className="ml-1 text-[11px] font-normal text-ink-500">{bool(s.quietEnabled, true) ? str(s.quietHours, "23:30-08:00") : t("未开启免打扰")}</span></summary>
-          <div className="mt-3 space-y-1.5 rounded-lg border border-ink-200 bg-surface-hover p-3">
+          <div className="mt-3 space-y-1.5 rounded-lg bg-canvas p-3">
             <label className="flex items-center justify-between gap-2 text-[12px] text-ink-700">
               <span className="inline-flex items-center gap-1.5">
                 <Moon size={12} className="text-ink-500" /> {t("夜间免打扰")}
@@ -676,7 +676,7 @@ export function UserPushPanel({ boot }: { boot: Bootstrap }) {
 
         {preview && (
           <div className="space-y-2.5">
-            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-ink-200 bg-surface-hover px-3 py-2 text-[12px]">
+            <div className="flex flex-wrap items-center gap-1.5 rounded-lg bg-canvas px-3 py-2 text-[12px]">
               <span className="font-medium text-ink-700">
                 {t("扫描 {scanned} 条 · 通过 {matched} 条 · 队列中 {queued} 条", { scanned: preview.scanned, matched: preview.matched, queued: preview.queued })}
               </span>
@@ -687,13 +687,13 @@ export function UserPushPanel({ boot }: { boot: Bootstrap }) {
               ))}
             </div>
             <div className="grid gap-3 lg:grid-cols-2">
-              <div className="rounded-lg border border-ink-200 bg-surface-hover p-3">
+              <div className="rounded-lg bg-canvas p-3">
                 <div className="mb-1.5 text-[12px] font-medium text-deal">{t("⚡ 会立即推送")}</div>
                 <pre className="max-h-[200px] overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-ink-700">
                   {preview.instant.length ? preview.instant.join("\n") : t("（当前条件下没有立即推送的条目）")}
                 </pre>
               </div>
-              <div className="rounded-lg border border-ink-200 bg-surface-hover p-3">
+              <div className="rounded-lg bg-canvas p-3">
                 <div className="mb-1.5 text-[12px] font-medium text-accent">{t("📦 会进攒批")}</div>
                 <pre className="max-h-[200px] overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-ink-700">
                   {preview.batch.length ? preview.batch.join("\n") : t("（当前条件下没有攒批条目）")}

@@ -131,7 +131,7 @@ export function DigestPanel({
                 {detail.data.pushed_at ? " · " + t("已发 Telegram") : " · " + t("仅落库")}
               </span>
             </div>
-            <div className="relative mt-2">
+            <div className="mt-2">
               <pre
                 className={
                   "rounded-lg border border-ink-200 bg-surface-hover p-3.5 font-sans text-[13px] leading-relaxed whitespace-pre-wrap text-ink-800 " +
@@ -140,7 +140,6 @@ export function DigestPanel({
               >
                 {detail.data.text}
               </pre>
-              {!textOpen && <span className="pointer-events-none absolute inset-x-0 bottom-0 h-10 rounded-b-lg bg-gradient-to-t from-surface-hover to-transparent" aria-hidden="true" />}
             </div>
             <button type="button" onClick={() => setTextOpen((v) => !v)} className="mt-2 inline-flex items-center gap-1 text-[12px] font-medium text-accent hover:underline">
               {textOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}

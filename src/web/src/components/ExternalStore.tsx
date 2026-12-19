@@ -129,7 +129,7 @@ export function ExternalStore({ onInstalled }: { onInstalled: () => void }) {
         </button>
       </div>
 
-      {error ? <p className="text-[11px] text-red-600">{error}</p> : null}
+      {error ? <p className="text-[11px] text-alert">{error}</p> : null}
 
       {entries === null ? (
         <p className="py-6 text-center text-[11px] text-ink-400">{t("加载中…")}</p>
@@ -144,15 +144,15 @@ export function ExternalStore({ onInstalled }: { onInstalled: () => void }) {
                     <div className="flex items-center gap-1.5">
                       <span className="truncate text-[12px] font-medium text-ink-950">{entry.name}</span>
                       {entry.installed ? (
-                        <Check size={12} className={entry.enabled ? "shrink-0 text-emerald-600" : "shrink-0 text-ink-300"} />
+                        <Check size={12} className={entry.enabled ? "shrink-0 text-deal" : "shrink-0 text-ink-300"} />
                       ) : null}
                     </div>
-                    <span className="mt-0.5 inline-block rounded bg-ink-100 px-1 py-px text-[10px] text-ink-500">
+                    <span className="mt-0.5 inline-block rounded bg-ink-100 px-1 py-px text-[11px] text-ink-500">
                       {t(CATEGORY_LABEL[entry.category] ?? entry.category)}
                     </span>
                   </div>
                   {entry.installed ? (
-                    <span className="shrink-0 text-[10px] text-ink-400">{entry.enabled ? t("已启用") : t("已停用")}</span>
+                    <span className="shrink-0 text-[11px] text-ink-400">{entry.enabled ? t("已启用") : t("已停用")}</span>
                   ) : null}
                 </div>
 
@@ -163,7 +163,7 @@ export function ExternalStore({ onInstalled }: { onInstalled: () => void }) {
                     <button
                       type="button"
                       onClick={() => void copyCommand(entry)}
-                      className="inline-flex w-full items-center gap-1 rounded border border-ink-200 bg-canvas px-1.5 py-1 text-left font-mono text-[10px] text-ink-500 hover:border-accent hover:text-accent"
+                      className="inline-flex w-full items-center gap-1 rounded border border-ink-200 bg-canvas px-1.5 py-1 text-left font-mono text-[11px] text-ink-500 hover:border-accent hover:text-accent"
                       title={entry.selfHosted.command}
                     >
                       <Terminal size={10} className="shrink-0" />
@@ -174,7 +174,7 @@ export function ExternalStore({ onInstalled }: { onInstalled: () => void }) {
                       href={entry.selfHosted.docs}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="text-[10px] text-ink-400 underline-offset-2 hover:text-accent hover:underline"
+                      className="text-[11px] text-ink-400 underline-offset-2 hover:text-accent hover:underline"
                     >
                       {t("部署文档")}
                     </a>
@@ -212,7 +212,7 @@ export function ExternalStore({ onInstalled }: { onInstalled: () => void }) {
                   )}
                 </div>
 
-                {noteText ? <p className="mt-1 text-[10px] leading-4 text-ink-500">{noteText}</p> : null}
+                {noteText ? <p className="mt-1 text-[11px] leading-4 text-ink-500">{noteText}</p> : null}
               </div>
             );
           })}

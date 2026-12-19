@@ -129,6 +129,17 @@ components:
 | `deal` | `#047857` | 「免费」语义标识、≥70 高分、AI 保留判定 |
 | `code` | `#92400e` | 兑换码、有条件提示、临期提醒 |
 | `alert` | `#dc2626` | 屏蔽、失败、删除 |
+| `info` | `#0369a1`（深 `#38bdf8`） | 试用/行业资讯、外部源状态（替代硬编码 `sky-*`） |
+| `lottery` | `#6d28d9`（深 `#c4b5fd`） | 抽奖/开奖低确定性隔离（替代硬编码 `purple-*`） |
+| `news` | `#be123c`（深 `#fda4af`） | 重要新闻/快讯（替代硬编码 `rose-*`） |
+
+### 双风格正交主题（`data-palette` × `data-theme`）
+
+- **明暗维度**（`localStorage["radar_theme"]`）：`light` / `dark` / `system`，统一落到 `html[data-theme]` 与 `color-scheme`。
+- **配色风格维度**（`localStorage["radar_palette"]`）：
+  - `classic`（默认）：冷灰导轨 `#F6F7F9` + 纯白画布 `#FFFFFF` + 靛青焦点 `#312E81`（与 Android `app/lib/design/tokens.dart` 100% 同源）；
+  - `liquid-glass`（液态玻璃，CY Liquid Glass）：在**不改变布局骨架**前提下叠加明亮白磨砂玻璃（深色为中性曜石烟熏玻璃 `#141416` + 钛银高光，零深蓝底偏）、顶缘镜面高光、`scale(0.97)` 物理按压按钮、浮起分段切换器、委托 `--mx / --my` 追光、2px 互质周期虹彩/钛银细线与 `0.55×` / 24fps 流体光晕背景（仅该风格挂载，尊重 `prefers-reduced-motion`）。四套组合全部由显式 6 位 Hex 定义并经 `tests/drawer-actions.test.ts` WCAG AA（`≥ 4.5:1`）自动化校验。
+- **滚动条与选区**：`::selection` 与 `::-webkit-scrollbar-thumb` 统一绑定 `--color-selection` / `--color-scrollbar-thumb`，随风格与明暗同步翻转。
 
 ## Typography
 

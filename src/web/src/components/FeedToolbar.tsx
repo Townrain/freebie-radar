@@ -1,4 +1,4 @@
-import { CheckCheck, ChevronDown, MoreHorizontal } from "lucide-react";
+import { ChevronDown, MoreHorizontal } from "lucide-react";
 import { FeedViewSwitch, type FeedView } from "./FeedViewSwitch.tsx";
 import { t } from "../lib/i18n.ts";
 
@@ -30,7 +30,7 @@ export function FeedToolbar({ policyLabels, loading, total, view, onView, showSu
       <p>{full}</p>
     </details>
     <div className="ml-auto flex shrink-0 items-center gap-2">
-      <span className="text-[12px] whitespace-nowrap text-ink-500" aria-live="polite">{loading ? t("加载中…") : t("共 {count} 条", { count: total })}</span>
+      <span className="font-mono text-[12px] whitespace-nowrap tabular-nums text-ink-500" aria-live="polite">{loading ? t("加载中…") : t("共 {count} 条", { count: total })}</span>
       <FeedViewSwitch value={view} onChange={onView} />
       <details className="feed-more">
         <summary aria-label={t("更多操作")} title={t("更多操作")}><MoreHorizontal size={16} aria-hidden="true" /></summary>
@@ -41,5 +41,6 @@ export function FeedToolbar({ policyLabels, loading, total, view, onView, showSu
         </div>
       </details>
     </div>
+    <span aria-hidden="true" className="iris-progress" />
   </div>;
 }

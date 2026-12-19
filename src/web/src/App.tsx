@@ -40,9 +40,13 @@ import {
   Flag,
 } from "lucide-react";
 import { CompactRow, ItemCard, ItemDetailDrawer, QuickBlockModal } from "./components/ItemView.tsx";
+import { CommandPalette, ShortcutsDialog, type CommandItem } from "./components/CommandPalette.tsx";
 import { AdminGate } from "./components/AdminGate.tsx";
 import { LangSwitch } from "./components/LangSwitch.tsx";
 import { ThemeSwitch } from "./components/ThemeSwitch.tsx";
+import { GlassEffects, SlidingPill } from "./components/GlassEffects.tsx";
+import { getLang, setLang, t } from "./lib/i18n.ts";
+import { setPalette, setThemeMode } from "./lib/theme.ts";
 import { WorkspaceScopeBar } from "./components/WorkspaceScope.tsx";
 import { FeedViewSwitch } from "./components/FeedViewSwitch.tsx";
 import { SearchPage } from "./components/SearchPage.tsx";
@@ -50,7 +54,6 @@ import { FeedToolbar } from "./components/FeedToolbar.tsx";
 import { ActiveFilters, type FilterKey } from "./components/ActiveFilters.tsx";
 import { SourcePanel } from "./components/SourcePanel.tsx";
 import { ADMIN_AUTH_EVENT, getToken } from "./lib/auth.ts";
-import { t } from "./lib/i18n.ts";
 import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedItemsUrl, feedPolicyLabels, feedStateReady, filtersAfterPresetSwitch, inheritedFilterLabels, personalizeQueryFlag, personalStateAvailable, personalStateWritePath, presetAfterSave, readFeedState, requestPreset, resyncPreset, shouldResyncUrl, tabChannels, writeFeedSearch, type FeedState } from "./lib/feedQuery.ts";
 import { configurationBase, configurationScope, readSearchState, readTab, readWorkspaceScope, searchUrl, tabUrl, type Tab, type WorkspaceScope } from "./lib/navigation.ts";
 import {
@@ -312,6 +315,9 @@ export function App() {
   const [workspaceScope, setWorkspaceScope] = useState<WorkspaceScope>(() => getToken() ? "site" : readWorkspaceScope(typeof location === "undefined" ? "" : location.search));
   const [detail, setDetail] = useState<Item | null>(null);
   const [quickBlock, setQuickBlock] = useState<Item | null>(null);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
   // 合并组展开：记录展开的条目 id 与其同福利的其他来源
   const [relatedOpen, setRelatedOpen] = useState<number | null>(null);
   const [relatedMap, setRelatedMap] = useState<Record<number, (Item & { sourceName?: string })[]>>({});
@@ -874,7 +880,7 @@ export function App() {
   const overlayEpoch = useRef(0);
   const closeOverlays = useCallback(() => {
     overlayEpoch.current += 1;
-    setDetail(null); setQuickBlock(null); setRelatedOpen(null); setRelatedMap({});
+    setDetail(null); setQuickBlock(null); setCmdOpen(false); setShortcutsOpen(false); setRelatedOpen(null); setRelatedMap({});
     setPushPreview(null); setBlockedPreview(null); setCatOpen(false); setMobileFilterBar(false);
     setAuthOpen(false); setRssOpen(false); setWelcomeOpen(false); setDetailError(null); setDetailLoading(false);
   }, []);
@@ -1297,12 +1303,145 @@ export function App() {
     />
   );
 
+  // ⌘K / Ctrl+K 命令面板 & Readwise 风格键盘分诊流（仅 feed 视图且未聚焦输入框时生效）
+  useEffect(() => {
+    setActiveIndex(-1);
+  }, [preset, source, debounced, viewMode, tab, categories, lang, sort, range, priceCap, minScore, obtain, kindFilter, unreadOnly]);
+
+  useEffect(() => {
+    if (activeIndex >= visible.length) {
+      setActiveIndex(visible.length > 0 ? visible.length - 1 : -1);
+    }
+  }, [activeIndex, visible.length]);
+
+  useEffect(() => {
+    if (wallScreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        if (authOpen || rssOpen || welcomeOpen || quickBlock || tourOpen) return;
+        e.preventDefault();
+        setShortcutsOpen(false);
+        setDetail(null);
+        setCmdOpen((v) => !v);
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
+      if (cmdOpen || shortcutsOpen || detail || quickBlock || welcomeOpen || authOpen || rssOpen || tourOpen) return;
+      if (e.key === "?") {
+        e.preventDefault();
+        setShortcutsOpen(true);
+        return;
+      }
+      if (tab !== "feed" || viewMode !== "compact" || visible.length === 0) return;
+
+      const curIdx = activeIndex >= 0 && activeIndex < visible.length ? activeIndex : -1;
+      const curItem = curIdx >= 0 ? visible[curIdx] : undefined;
+
+      if (e.key === "j") {
+        e.preventDefault();
+        const next = Math.min(curIdx + 1, visible.length - 1);
+        setActiveIndex(next);
+        document.querySelector<HTMLElement>(`[data-item-id="${visible[next]?.id}"]`)?.scrollIntoView({ block: "nearest" });
+      } else if (e.key === "k") {
+        e.preventDefault();
+        const next = curIdx <= 0 ? 0 : curIdx - 1;
+        setActiveIndex(next);
+        document.querySelector<HTMLElement>(`[data-item-id="${visible[next]?.id}"]`)?.scrollIntoView({ block: "nearest" });
+      } else if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && curItem && !target?.closest("button, a, summary")) {
+        e.preventDefault();
+        setDetail(curItem);
+      } else if (e.key === "o" && curItem) {
+        e.preventDefault();
+        window.open(curItem.url, "_blank", "noopener,noreferrer");
+        if (!curItem.read || (canLike && !curItem.opened)) {
+          patch(curItem.id, { ...(canLike ? { opened: true } : {}), ...(curItem.read ? {} : { read: true }) });
+        }
+      } else if (e.key === "s" && curItem) {
+        e.preventDefault();
+        patch(curItem.id, { starred: !curItem.starred });
+      } else if (e.key === "m" && curItem) {
+        e.preventDefault();
+        patch(curItem.id, { read: !curItem.read });
+      } else if (e.key === "c" && curItem) {
+        const code = Array.isArray(curItem.codes) ? curItem.codes[0] : undefined;
+        if (code) {
+          e.preventDefault();
+          void copyCode(code);
+        }
+      } else if (e.key === "b" && curItem) {
+        e.preventDefault();
+        setQuickBlock(curItem);
+      } else if (e.key === "e" && curItem) {
+        e.preventDefault();
+        patch(curItem.id, { status: curItem.status === "ignored" ? "active" : "ignored" });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activeIndex, authOpen, canLike, cmdOpen, copyCode, detail, patch, quickBlock, rssOpen, shortcutsOpen, tab, tourOpen, viewMode, visible, wallScreen, welcomeOpen]);
+
+  const commandList = useMemo<CommandItem[]>(() => {
+    if (!cmdOpen) return [];
+    const list: CommandItem[] = [];
+    for (const item of tabs) {
+      list.push({
+        id: `tab:${item.key}`,
+        group: t("导航"),
+        label: item.label,
+        keywords: item.key,
+        run: () => handleTab(item.key),
+      });
+    }
+    for (const ch of channelTabs) {
+      list.push({
+        id: `channel:${ch.key}`,
+        group: t("内容频道"),
+        label: ch.label,
+        keywords: ch.key,
+        run: () => {
+          handleTab("feed");
+          switchPreset(ch.key);
+        },
+      });
+    }
+    list.push(
+      { id: "view:compact", group: t("视图与操作"), label: t("紧凑列表"), keywords: "list compact", run: () => { handleTab("feed"); updateViewMode("compact"); } },
+      { id: "view:grid2", group: t("视图与操作"), label: t("双列卡片"), keywords: "grid2 cards", run: () => { handleTab("feed"); updateViewMode("grid2"); } },
+      { id: "view:grid3", group: t("视图与操作"), label: t("三列卡片"), keywords: "grid3 cards", run: () => { handleTab("feed"); updateViewMode("grid3"); } },
+      { id: "action:refresh", group: t("视图与操作"), label: t("刷新数据"), keywords: "refresh reload", run: refreshAll },
+      { id: "action:shortcuts", group: t("视图与操作"), label: t("键盘快捷键"), hint: "?", keywords: "shortcuts help keyboard", run: () => setShortcutsOpen(true) },
+      { id: "theme:light", group: t("外观与主题"), label: t("切换到浅色模式"), keywords: "light theme", run: () => setThemeMode("light") },
+      { id: "theme:dark", group: t("外观与主题"), label: t("切换到深色模式"), keywords: "dark theme", run: () => setThemeMode("dark") },
+      { id: "theme:system", group: t("外观与主题"), label: t("跟随系统"), keywords: "system auto theme", run: () => setThemeMode("system") },
+      { id: "palette:classic", group: t("配色风格"), label: t("经典冷灰"), hint: t("冷灰导轨 · 靛青焦点"), keywords: "classic slate indigo palette", run: () => setPalette("classic") },
+      { id: "palette:liquid-glass", group: t("配色风格"), label: t("液态玻璃"), hint: t("透亮磨砂 · 追光微动"), keywords: "liquid glass frosted blur palette", run: () => setPalette("liquid-glass") },
+      { id: "lang:toggle", group: t("外观与主题"), label: t("切换界面语言：{lang}", { lang: getLang() === "zh" ? "English" : "中文" }), keywords: "language i18n zh en", run: () => setLang(getLang() === "zh" ? "en" : "zh") }, // i18n-ignore 语言自称不翻译
+    );
+    if (exportUrl) {
+      list.push({ id: "action:export", group: t("视图与操作"), label: t("导出 Markdown"), keywords: "export markdown", run: () => window.open(exportUrl, "_blank", "noopener") });
+    }
+    for (const s of sources.data?.sources ?? []) {
+      list.push({
+        id: `source:${s.id}`,
+        group: t("数据源"),
+        label: s.name,
+        hint: s.id,
+        keywords: `${s.id} ${s.name}`,
+        run: () => handleTab("feed", { ...DEFAULT_FEED_STATE, preset: "all", source: s.id }),
+      });
+    }
+    return list;
+  }, [cmdOpen, channelTabs, exportUrl, handleTab, refreshAll, sources.data?.sources, switchPreset, tabs, updateViewMode]);
+
   // 登录墙：未登录访客只看得到登录页，工作台一个节点都不渲染（首屏就是登录）
   if (wallScreen && bootData) return <LoginWall boot={bootData} initialHash={authHash} onAdmin={() => handleTab("admin")} />;
   return (
     <div className="workspace-shell flex min-h-screen flex-col bg-surface lg:flex-row">
+      <GlassEffects routeKey={tab} />
       {/* 左侧连续导轨（移动端为顶部收拢区） */}
-      <aside className="workspace-rail w-full shrink-0 border-b border-ink-200 bg-canvas/70 px-3.5 py-3 lg:flex lg:w-[240px] lg:flex-col lg:gap-4 lg:border-r lg:border-b-0 lg:bg-canvas lg:px-3 lg:py-4">
+      <aside className="workspace-rail w-full shrink-0 border-b border-ink-200 bg-canvas px-3.5 py-2 lg:flex lg:w-[240px] lg:flex-col lg:gap-4 lg:border-r lg:border-b-0 lg:px-3 lg:py-4">
         {/* 品牌行：说明/RSS/GitHub/导出/刷新 全部收进这一行，省掉整条第二栏 */}
         <div className="flex items-center justify-between gap-2 px-1">
           <div className="flex items-center gap-2">
@@ -1523,9 +1662,10 @@ export function App() {
       </aside>
 
       {/* 右侧纯白主工作区 */}
-      <div className="flex min-w-0 flex-1 flex-col bg-surface">
-        {/* 桌面 48px 顶栏 */}
-        <header className="sticky top-0 z-20 hidden h-12 items-center justify-between gap-4 border-b border-ink-200 bg-surface/95 px-6 backdrop-blur-sm lg:flex">
+      <div className="glass-main flex min-w-0 flex-1 flex-col bg-surface">
+        {/* 桌面 48px 顶栏（仅非 feed 页显示，feed 页已并入频道栏以消除双重 sticky 叠加） */}
+        {tab !== "feed" && (
+        <header className="sticky top-0 z-20 hidden h-12 items-center justify-between gap-4 border-b border-ink-200 bg-surface px-6 lg:flex">
           <div className="flex min-w-0 items-center gap-2 text-[13px]">
             <span className="text-ink-500">{tab === "me" || ((tab === "rules" || tab === "push") && effectiveScope === "personal") ? t("个人空间") : ADMIN_TABS.has(tab) || tab === "admin" ? t("管理工作台") : t("公开内容")}</span>
             <ChevronRight size={12} className="text-ink-300" />
@@ -1533,18 +1673,6 @@ export function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-3 text-[12px] text-ink-500">
-            {tab === "feed" && <><span className="font-mono tabular-nums">
-              24h <strong className="font-semibold text-ink-900">+{stats.data?.totals.last24h ?? "—"}</strong>
-            </span>
-            <a
-              href={exportUrl ?? undefined}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-ink-500 transition-colors hover:bg-ink-100 hover:text-ink-950"
-              title={t("按当前筛选导出 Markdown")}
-              aria-label={t("按当前筛选导出 Markdown")}
-            >
-              <Download size={14} />
-            </a>
-            </>}
             <button
               type="button"
               onClick={refreshAll}
@@ -1555,6 +1683,7 @@ export function App() {
             </button>
           </div>
         </header>
+        )}
 
         {/* 主内容区 */}
         <main className={tab === "feed" ? "workspace-content min-w-0 flex-1" : "workspace-content min-w-0 flex-1 px-3.5 py-3.5 sm:px-6 sm:py-5"}>
@@ -1606,9 +1735,10 @@ export function App() {
                 <button type="button" className="scope-link shrink-0" onClick={() => setWelcomeOpen(true)}>{t("查看说明")}</button>
                 <button type="button" className="notice-dismiss" aria-label={t("收起站点公告")} onClick={closeWelcome}><X size={15} /></button>
               </section>}
-              {/* 移动端：频道胶囊 + 筛选/视图压成一行，省掉两条整行按钮 */}
-              <div className="flex items-stretch border-b border-ink-100 bg-surface">
+              {/* 频道行：桌面并入 24h / 导出 / 刷新，移动端并入筛选触发按钮 */}
+              <div className="channel-bar flex items-stretch border-b border-ink-200 bg-surface">
                 <div ref={channelRef} onScroll={syncChannelScroll} className="channel-nav no-scrollbar min-w-0 flex-1" role="group" aria-label={t("内容频道")} data-tour="channels">
+                  <SlidingPill containerRef={channelRef} activeKey={`${preset}:${channelTabs.length}`} />
                   {channelTabs.map((p) => (
                     <button
                       key={p.key}
@@ -1617,7 +1747,7 @@ export function App() {
                       onClick={() => switchPreset(p.key)}
                       className="whitespace-nowrap transition-colors"
                     >
-                      <p.icon size={11} />
+                      <p.icon size={12} />
                       {p.label}
                     </button>
                   ))}
@@ -1626,6 +1756,37 @@ export function App() {
                   onClick={() => channelRef.current?.scrollBy({ left: channelScroll.right ? 240 : -240, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" })}>
                   <ChevronRight size={16} className={channelScroll.right ? "" : "rotate-180"} />
                 </button>}
+                <div className="hidden shrink-0 items-center gap-2 border-l border-ink-100 bg-surface pr-6 pl-4 text-[12px] text-ink-500 lg:flex">
+                  <span className="font-mono tabular-nums whitespace-nowrap">
+                    24h <strong className="font-semibold text-ink-900">+{stats.data?.totals.last24h ?? "—"}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCmdOpen(true)}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-ink-200 bg-canvas px-1.5 font-mono text-[11px] text-ink-500 transition-colors hover:border-brand-border hover:bg-brand-subtle hover:text-accent"
+                    title={t("打开命令面板")}
+                    aria-label={t("打开命令面板")}
+                  >
+                    ⌘K
+                  </button>
+                  <a
+                    href={exportUrl ?? undefined}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-ink-500 transition-colors hover:bg-ink-100 hover:text-ink-950"
+                    title={t("按当前筛选导出 Markdown")}
+                    aria-label={t("按当前筛选导出 Markdown")}
+                  >
+                    <Download size={14} />
+                  </a>
+                  <button
+                    type="button"
+                    onClick={refreshAll}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-ink-200 bg-surface text-ink-600 transition-colors hover:bg-ink-100 hover:text-ink-950"
+                    title={t("刷新数据")}
+                    aria-label={t("刷新数据")}
+                  >
+                    <RefreshCw size={13} className={items.loading ? "animate-spin" : ""} />
+                  </button>
+                </div>
                 <div className="relative flex shrink-0 items-center gap-1 border-l border-ink-100 bg-surface px-2 lg:hidden">
                   {/* 左侧渐隐，避免横向滚动的频道胶囊被硬切一半 */}
                   <span className="pointer-events-none absolute inset-y-0 -left-4 w-4 bg-gradient-to-l from-surface to-transparent" aria-hidden="true" />
@@ -1652,6 +1813,7 @@ export function App() {
                   </button>
                 </div>
               </div>
+              <div aria-hidden="true" className="iris-divider" />
 
               <div data-tour="toolbar"><FeedToolbar
                 policyLabels={policyLabels}
@@ -1759,7 +1921,12 @@ export function App() {
                   {advancedFilters && <select
                     value={kindFilter}
                     onChange={(e) => setKindFilter(e.target.value)}
-                    className="h-7 rounded-md border border-transparent bg-canvas px-2 text-[12px] font-medium text-ink-600 outline-none hover:bg-canvas-subtle hover:text-ink-900 focus:border-accent"
+                    className={
+                      "h-7 rounded-md border px-2 text-[12px] font-medium outline-none focus:border-accent " +
+                      (kindFilter !== "auto"
+                        ? "border-brand-border bg-brand-subtle text-accent"
+                        : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                    }
                     title={t("内容形态")}
                   >
                     {/* 继承自频道的默认标签按**实际请求口径**算：降级成「全部收录」时不能还写「真福利」 */}
@@ -1777,7 +1944,12 @@ export function App() {
                   <select
                     value={lang}
                     onChange={(e) => setLang(e.target.value as "all" | "zh" | "en")}
-                    className="h-7 rounded-md border border-transparent bg-canvas px-2 text-[12px] font-medium text-ink-600 outline-none hover:bg-canvas-subtle hover:text-ink-900 focus:border-accent"
+                    className={
+                      "h-7 rounded-md border px-2 text-[12px] font-medium outline-none focus:border-accent " +
+                      (lang !== "all"
+                        ? "border-brand-border bg-brand-subtle text-accent"
+                        : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                    }
                     title={t("按标题语言筛选")}
                   >
                     <option value="all">{t("语言：全部")}</option>
@@ -1791,7 +1963,12 @@ export function App() {
                       <select
                         value={priceCap}
                         onChange={(e) => setPriceCap(e.target.value)}
-                        className="h-7 rounded-md border border-transparent bg-canvas px-2 text-[12px] font-medium text-ink-600 outline-none hover:bg-canvas-subtle hover:text-ink-900 focus:border-accent"
+                        className={
+                          "h-7 rounded-md border px-2 text-[12px] font-medium outline-none focus:border-accent " +
+                          (priceCap !== "auto"
+                            ? "border-brand-border bg-brand-subtle text-accent"
+                            : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                        }
                         title={t("价格上限")}
                       >
                         <option value="auto">
@@ -1808,7 +1985,12 @@ export function App() {
                       {advancedFilters && <select
                         value={obtain}
                         onChange={(e) => setObtain(e.target.value)}
-                        className="h-7 rounded-md border border-transparent bg-canvas px-2 text-[12px] font-medium text-ink-600 outline-none hover:bg-canvas-subtle hover:text-ink-900 focus:border-accent"
+                        className={
+                          "h-7 rounded-md border px-2 text-[12px] font-medium outline-none focus:border-accent " +
+                          (obtain !== "auto"
+                            ? "border-brand-border bg-brand-subtle text-accent"
+                            : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                        }
                         title={t(OBTAIN_HINT[obtain] ?? "获取方式")}
                       >
                         <option value="auto">
@@ -1828,7 +2010,12 @@ export function App() {
                   <select
                     value={range}
                     onChange={(e) => setRange(e.target.value)}
-                    className="h-7 rounded-md border border-transparent bg-canvas px-2 text-[12px] font-medium text-ink-600 outline-none hover:bg-canvas-subtle hover:text-ink-900 focus:border-accent"
+                    className={
+                      "h-7 rounded-md border px-2 text-[12px] font-medium outline-none focus:border-accent " +
+                      (range !== "auto"
+                        ? "border-brand-border bg-brand-subtle text-accent"
+                        : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                    }
                     title={t("发布时间窗口")}
                   >
                     <option value="auto">
@@ -1844,7 +2031,12 @@ export function App() {
                   {advancedFilters && <select
                     value={minScore}
                     onChange={(e) => setMinScore(e.target.value)}
-                    className="h-7 rounded-md border border-transparent bg-canvas px-2 text-[12px] font-medium text-ink-600 outline-none hover:bg-canvas-subtle hover:text-ink-900 focus:border-accent"
+                    className={
+                      "h-7 rounded-md border px-2 text-[12px] font-medium outline-none focus:border-accent " +
+                      (minScore !== "all"
+                        ? "border-brand-border bg-brand-subtle text-accent"
+                        : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                    }
                     title={t("最低评分")}
                   >
                     <option value="all">{t("评分：不限")}</option>
@@ -1936,7 +2128,7 @@ export function App() {
 
               {viewMode === "compact" ? (
                 <div key={`compact-${preset}`} className="list-enter">
-                  {visible.map((item) => (
+                  {visible.map((item, idx) => (
                     <Fragment key={item.id}>
                       <CompactRow
                         canLike={canLike}
@@ -1944,8 +2136,9 @@ export function App() {
                         showSummary={showRowSummary}
                         sourceName={sourceName}
                         selected={detail?.id === item.id}
+                        active={activeIndex === idx}
                         onPatch={patch}
-                        onOpen={setDetail}
+                        onOpen={(it) => { setActiveIndex(idx); setDetail(it); }}
                         onQuickBlock={setQuickBlock}
                         onCopyCode={copyCode}
                         expanded={relatedOpen === item.id}
@@ -1956,7 +2149,7 @@ export function App() {
                           <div className="mb-1 text-[11px] font-medium text-ink-500">
                             {t("同一事件 / 福利的其他 {n} 条来源报道", { n: relatedMap[item.id]!.length })}
                           </div>
-                          <ul className="space-y-1">
+                          <ul className="space-y-1 border-l-2 border-brand-border pl-3">
                             {relatedMap[item.id]!.map((r) => (
                               <li key={r.id} className="flex items-center gap-2 text-[12px]">
                                 <span className="w-20 shrink-0 truncate text-ink-500 sm:w-28">{r.sourceName ?? r.source_id}</span>
@@ -2151,14 +2344,22 @@ export function App() {
                   headers: { "content-type": "application/json" },
                   body: JSON.stringify({ enabled }),
                 });
-                if (!res.ok) { notify(t("修改规则失败")); return; }
+                if (!res.ok) {
+                  const msg = t("修改规则失败");
+                  notify(msg);
+                  throw new Error(msg);
+                }
                 blockRules.reload();
                 items.reload();
                 setBlockedPreview(null);
               }}
               onDeleteRule={async (id) => {
                 const res = await fetch(rulesBase + "/block-rules/" + id, { method: "DELETE" });
-                if (!res.ok) { notify(t("删除规则失败")); return; }
+                if (!res.ok) {
+                  const msg = t("删除规则失败");
+                  notify(msg);
+                  throw new Error(msg);
+                }
                 blockRules.reload();
                 items.reload();
                 stats.reload();
@@ -2450,6 +2651,10 @@ export function App() {
       )}
 
       {rssOpen && bootData && <RssModal boot={bootData} currentQuery={query} channels={channels} onClose={() => setRssOpen(false)} />}
+
+      {cmdOpen && <CommandPalette commands={commandList} onClose={() => setCmdOpen(false)} />}
+
+      {shortcutsOpen && <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />}
 
       {/* 聚光灯导览：目标位置靠 data-tour 属性找，不侵入业务组件 */}
       {bootData && <TourOverlay open={tourOpen} steps={tourStepList} onClose={closeTour} />}

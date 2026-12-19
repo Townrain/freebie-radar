@@ -9,6 +9,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Layers,
   ShieldAlert,
   Sparkles,
   Star,
@@ -41,8 +42,9 @@ export function CodeChip({ code, onCopy }: { code: string; onCopy: (code: string
         setCopied(true);
         window.setTimeout(() => setCopied(false), 1400);
       }}
+      data-copied={copied ? "true" : undefined}
       className={
-        "inline-flex max-w-[46vw] items-center gap-1 truncate rounded px-2 py-1 font-mono text-[11px] font-semibold transition-colors sm:max-w-none sm:py-0.5 " +
+        "code-chip inline-flex max-w-[46vw] items-center gap-1 truncate rounded px-2 py-1 font-mono text-[11px] font-semibold transition-colors sm:max-w-none sm:py-0.5 " +
         (copied
           ? "bg-deal-subtle text-deal"
           : "bg-code-subtle text-code hover:bg-code-border/70")
@@ -57,20 +59,16 @@ export function CodeChip({ code, onCopy }: { code: string; onCopy: (code: string
 
 function PriceBadge({ item, inline = false }: { item: Item; inline?: boolean }) {
   if (item.is_free === 1 || item.price === 0) {
-    return inline ? (
-      <span className="shrink-0 text-[12px] font-semibold text-deal">{t("免费")}</span>
-    ) : (
-      <span className="inline-flex items-center rounded bg-deal-subtle px-1.5 py-0.5 text-[11px] font-semibold text-deal">
+    return (
+      <span className={(inline ? "shrink-0 " : "") + "inline-flex items-center rounded bg-deal-subtle px-1.5 py-0.5 text-[11px] font-semibold text-deal"}>
         {t("免费")}
       </span>
     );
   }
   if (typeof item.price === "number" && item.price > 0) {
     const label = item.price < 1 ? t("<1 元") : t("{n} 元内", { n: Math.round(item.price) });
-    return inline ? (
-      <span className="shrink-0 text-[12px] font-semibold text-accent">{label}</span>
-    ) : (
-      <span className="inline-flex items-center rounded bg-brand-subtle px-1.5 py-0.5 text-[11px] font-semibold text-accent">
+    return (
+      <span className={(inline ? "shrink-0 " : "") + "inline-flex items-center rounded bg-brand-subtle px-1.5 py-0.5 text-[11px] font-semibold text-accent"}>
         {label}
       </span>
     );
@@ -80,26 +78,18 @@ function PriceBadge({ item, inline = false }: { item: Item; inline?: boolean }) 
 
 const OBTAIN_STYLE: Record<string, string> = {
   conditional: "bg-code-subtle text-code",
-  lottery: "bg-purple-50 text-purple-700",
-  trial: "bg-sky-50 text-sky-700",
+  lottery: "bg-lottery-subtle text-lottery",
+  trial: "bg-info-subtle text-info",
   promo: "bg-ink-100 text-ink-600",
-  paid: "bg-ink-100 text-ink-600",
-};
-
-const OBTAIN_TEXT: Record<string, string> = {
-  conditional: "text-code",
-  lottery: "text-purple-700",
-  trial: "text-sky-700",
-  promo: "text-ink-500",
-  paid: "text-ink-500",
+  paid: "bg-ink-100 text-ink-500",
 };
 
 /** 获取方式徽章：非 free 的一律标出来，避免抽奖/试用/推广混进「完全白嫖」。 */
 const KIND_STYLE: Record<string, string> = {
   deal: "bg-code-subtle text-code",
   opensource: "bg-deal-subtle text-deal",
-  news: "bg-rose-50 text-rose-700",
-  info: "bg-sky-50 text-sky-700",
+  news: "bg-news-subtle text-news",
+  info: "bg-info-subtle text-info",
 };
 
 function KindBadge({ kind, category, inline = false }: { kind: string | null | undefined; category?: string | null; inline?: boolean }) {
@@ -126,19 +116,9 @@ function KindBadge({ kind, category, inline = false }: { kind: string | null | u
 function ObtainBadge({ obtain, inline = false }: { obtain: string | null | undefined; inline?: boolean }) {
   const mode = obtain ?? "free";
   if (mode === "free") return null;
-  if (inline) {
-    return (
-      <span
-        className={"shrink-0 text-[12px] font-semibold " + (OBTAIN_TEXT[mode] ?? OBTAIN_TEXT.promo)}
-        title={t(OBTAIN_HINT[mode] ?? "")}
-      >
-        {t(OBTAIN_LABEL[mode] ?? mode)}
-      </span>
-    );
-  }
   return (
     <span
-      className={"inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium " + (OBTAIN_STYLE[mode] ?? OBTAIN_STYLE.promo)}
+      className={(inline ? "shrink-0 " : "") + "inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium " + (OBTAIN_STYLE[mode] ?? OBTAIN_STYLE.promo)}
       title={t(OBTAIN_HINT[mode] ?? "")}
     >
       {t(OBTAIN_LABEL[mode] ?? mode)}
@@ -171,6 +151,7 @@ export function CompactRow({
   item,
   sourceName,
   selected,
+  active,
   onPatch,
   onOpen,
   onQuickBlock,
@@ -183,6 +164,8 @@ export function CompactRow({
   item: Item;
   sourceName: (id: string) => string;
   selected?: boolean;
+  /** 键盘分诊当前聚焦行 */
+  active?: boolean;
   onPatch: (id: number, body: Record<string, unknown>) => void;
   onOpen: (item: Item) => void;
   onQuickBlock: (item: Item) => void;
@@ -210,10 +193,17 @@ export function CompactRow({
     <div
       onClick={() => onOpen(item)}
       data-read={item.read}
+      data-item-id={item.id}
+      data-active={active ? "true" : undefined}
       className={
-        "resource-row group grid cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-1 border-b border-ink-100 py-3 pr-3 pl-3 transition-colors last:border-b-0 sm:flex sm:items-center sm:gap-x-3 sm:gap-y-0 sm:py-3 sm:pr-5 sm:pl-5 " +
-        (selected ? "bg-surface-hover " : "hover:bg-surface-hover ") +
-        (topPick ? "shadow-[inset_2px_0_0_0_var(--color-deal)] " : "")
+        "resource-row group grid cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-1 border-b border-l-2 border-b-ink-100 py-2.5 pr-3 pl-2.5 transition-colors last:border-b-0 sm:flex sm:items-center sm:gap-x-3 sm:gap-y-0 sm:py-2.5 sm:pr-5 sm:pl-4 " +
+        (active
+          ? "border-l-accent bg-brand-subtle/40 "
+          : selected
+            ? "border-l-accent bg-surface-hover "
+            : topPick
+              ? "border-l-deal hover:bg-surface-hover "
+              : "border-l-transparent hover:bg-surface-hover ")
       }
     >
       {/* 未读圆点 + 纯数字评分 */}
@@ -222,7 +212,7 @@ export function CompactRow({
         <CategoryGlyph category={item.category} kind={item.kind} />
         <span
           className={
-            "h-[7px] w-[7px] rounded-full " +
+            "lg-unread-dot h-[7px] w-[7px] rounded-full " +
             (item.read ? "border border-ink-300 bg-transparent" : "bg-accent-solid")
           }
           title={item.read ? t("已读") : t("未读")}
@@ -274,8 +264,9 @@ export function CompactRow({
                 onToggleRelated?.(item.id);
               }}
               title={t("同一福利被多个源报道，点击看全部来源")}
-              className="rounded bg-brand-subtle px-1.5 py-0.5 text-[11px] font-medium text-accent hover:bg-ink-200/70"
+              className="inline-flex items-center gap-1 rounded bg-brand-subtle px-1.5 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-brand-border/50"
             >
+              <Layers size={11} aria-hidden="true" />
               {expanded ? t("收起") : t("{n} 个来源", { n: item.dupCount ?? 1 })}
             </button>
           )}
@@ -312,10 +303,10 @@ export function CompactRow({
 
       {/* 右端：兑换码 & 快捷操作 & 相对时间 */}
       <div
-        className="col-span-2 flex min-w-0 items-center gap-2 sm:col-span-1 sm:w-auto sm:shrink-0"
+        className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 sm:col-span-1 sm:w-auto sm:flex-nowrap sm:shrink-0"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:flex-nowrap">
           {codes.slice(0, 2).map((code) => (
             <CodeChip key={code} code={code} onCopy={onCopyCode} />
           ))}
@@ -446,15 +437,34 @@ export function ItemCard({
     <article
       onClick={() => onOpen(item)}
       className={
-        "panel group flex h-full cursor-pointer flex-col overflow-hidden transition-all hover:border-ink-300 hover:shadow-sm " +
-        (item.read ? "opacity-65 hover:opacity-100" : "")
+        "panel feed-card group flex h-full cursor-pointer flex-col overflow-hidden transition-[border-color,background-color] duration-150 hover:border-ink-300 hover:bg-surface-hover/40 " +
+        (item.read ? "opacity-75 hover:opacity-100" : "")
       }
     >
-      {/* 媒体位固定存在：图片没到第一帧 / 无图 / 图挂了，底下铺的都是同一块类别符号。
-          之前无图整块不渲染（卡片高度跟着「有没有封面」跳），图挂了则剩一块空心灰。
-          符号垫在 <img> 下面：慢图先看到符号，图到了再盖上去 —— 与 App 侧 item_thumb.dart 同口径。 */}
-      <div className="relative aspect-[16/9] w-full overflow-hidden border-b border-ink-100 bg-ink-100">
-        <CategoryGlyph category={item.category} kind={item.kind} className="absolute inset-0 h-full w-full rounded-none" iconSize={34} />
+      {/* 媒体位固定存在：无图帖采用结构化排版占位（图标 + 来源 + 价格/兑换码摘要），评分角标恒定右上角 */}
+      <div className="relative aspect-[16/9] w-full overflow-hidden border-b border-ink-100 bg-canvas">
+        {hasImage ? (
+          <CategoryGlyph category={item.category} kind={item.kind} className="absolute inset-0 h-full w-full rounded-none" iconSize={34} />
+        ) : (
+          <div className="absolute inset-0 flex flex-col justify-between bg-canvas p-3.5 pr-12">
+            <div className="flex items-center gap-2 text-[11px] text-ink-500">
+              <CategoryGlyph category={item.category} kind={item.kind} className="h-7 w-7 rounded-md border border-ink-200 bg-surface" iconSize={16} />
+              <span className="truncate font-medium text-ink-700">{sourceName(item.source_id)}</span>
+            </div>
+            <div className="space-y-1">
+              <div className="text-[12px] font-medium text-ink-600">
+                {item.category ? t(categoryLabelForKind(item.category, item.kind)) : t("资源线索")}
+              </div>
+              {codes.length > 0 ? (
+                <div className="inline-flex max-w-full items-center truncate rounded border border-code-border bg-code-subtle px-2 py-0.5 font-mono text-[11px] font-semibold text-code">
+                  {codes[0]}
+                </div>
+              ) : item.kind !== "news" && item.kind !== "info" && item.kind !== "opensource" && (item.is_free === 1 || item.price === 0) ? (
+                <div className="text-[11px] font-medium text-deal">{t(OBTAIN_LABEL[item.obtain ?? "free"] ?? "直接白嫖")}</div>
+              ) : null}
+            </div>
+          </div>
+        )}
         {hasImage && (
           <img
             src={item.image_url!}
@@ -469,16 +479,21 @@ export function ItemCard({
             }
           />
         )}
-        {hasImage && (
-          <span
-            className={
-              "absolute top-2.5 right-2.5 rounded-md px-2 py-0.5 font-mono text-[12px] font-semibold tabular-nums backdrop-blur-sm " +
-              (item.score >= 70 ? "bg-deal-solid text-on-solid" : "bg-overlay text-white")
-            }
-          >
-            {Math.round(item.score)}
-          </span>
-        )}
+        <span
+          className={
+            "absolute top-2.5 right-2.5 rounded-md px-2 py-0.5 font-mono text-[12px] font-semibold tabular-nums " +
+            (hasImage
+              ? item.score >= 70
+                ? "bg-deal-solid text-on-solid"
+                : "bg-overlay text-white"
+              : item.score >= 70
+                ? "border border-deal-border bg-deal-subtle text-deal"
+                : "border border-ink-200 bg-surface text-ink-700")
+          }
+          title={t("综合评分")}
+        >
+          {Math.round(item.score)}
+        </span>
       </div>
 
       <div className="flex flex-1 flex-col p-3.5 sm:p-4">
@@ -502,16 +517,6 @@ export function ItemCard({
             {item.kind !== "news" && item.kind !== "info" && <PriceBadge item={item} />}
             {item.kind !== "news" && item.kind !== "info" && <ObtainBadge obtain={item.obtain} />}
           </div>
-          {!hasImage && (
-            <span
-              className={
-                "shrink-0 rounded bg-ink-100 px-1.5 py-0.5 font-mono text-[12px] font-semibold tabular-nums " +
-                (item.score >= 70 ? "text-deal" : "text-ink-600")
-              }
-            >
-              {Math.round(item.score)}
-            </span>
-          )}
         </div>
 
         <h3
@@ -697,6 +702,21 @@ export function ItemDetailDrawer({
 }) {
   const exp = expiresLabel(item.expires_at);
   const codes = Array.isArray(item.codes) ? item.codes : [];
+  const obtainMode = item.obtain ?? "free";
+  const [traceOpen, setTraceOpen] = useState(false);
+  const [allCodesCopied, setAllCodesCopied] = useState(false);
+  const allCodesTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    setTraceOpen(false);
+    setAllCodesCopied(false);
+    if (allCodesTimerRef.current !== null) {
+      window.clearTimeout(allCodesTimerRef.current);
+      allCodesTimerRef.current = null;
+    }
+  }, [item.id]);
+  useEffect(() => () => {
+    if (allCodesTimerRef.current !== null) window.clearTimeout(allCodesTimerRef.current);
+  }, []);
   const dialogRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -731,14 +751,14 @@ export function ItemDetailDrawer({
   }, [onClose, hasPrev, hasNext, onPrev, onNext]);
 
   return (
-    <div className="backdrop-enter fixed inset-0 z-50 flex justify-end bg-overlay backdrop-blur-[1px]" onClick={onClose}>
+    <div className="backdrop-enter fixed inset-0 z-50 flex justify-end bg-overlay" onClick={onClose}>
       <aside
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={t("资源详情")}
         tabIndex={-1}
-        className="drawer-enter drawer-shadow outline-none flex h-full w-full flex-col border-ink-200 bg-surface sm:max-w-[500px] sm:border-l"
+        className="drawer-panel drawer-enter drawer-shadow outline-none flex h-full w-full flex-col border-ink-200 bg-surface sm:max-w-[500px] sm:border-l"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 顶栏 */}
@@ -805,38 +825,115 @@ export function ItemDetailDrawer({
           <h2 className="text-[17px] leading-snug font-semibold text-ink-950">{item.title}</h2>
           {onClassificationSave && item.manualClassification !== undefined && !loading && !error && <ItemClassificationEditor key={item.id} item={item} onSave={onClassificationSave} />}
 
+          {/* 透明门槛事实卡（AwesomeFree 范式）：首屏一眼看清门槛、价值、时效与来源 */}
+          <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-ink-200 bg-ink-200 text-[12px]">
+            <div className="bg-canvas p-2.5">
+              <dt className="text-[11px] text-ink-500">{t("获取门槛")}</dt>
+              <dd className="mt-0.5 font-medium text-ink-950">{t(OBTAIN_LABEL[obtainMode] ?? obtainMode)}</dd>
+              <dd className="mt-0.5 text-[11px] leading-snug text-ink-500">{t(OBTAIN_HINT[obtainMode] ?? "")}</dd>
+            </div>
+            <div className="bg-canvas p-2.5">
+              <dt className="text-[11px] text-ink-500">{t("价格与评分")}</dt>
+              <dd className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono tabular-nums text-ink-950">
+                <span className={item.is_free === 1 || item.price === 0 ? "font-semibold text-deal" : "font-semibold text-ink-950"}>
+                  {item.is_free === 1 || item.price === 0
+                    ? t("免费")
+                    : typeof item.price === "number" && item.price > 0
+                      ? item.price < 1 ? t("<1 元") : t("{n} 元内", { n: Math.round(item.price) })
+                      : "—"}
+                </span>
+                <span className="text-ink-300">·</span>
+                <span className={item.score >= 70 ? "font-semibold text-deal" : "text-ink-700"}>{Math.round(item.score)}</span>
+              </dd>
+              <dd className="mt-0.5 font-mono text-[11px] tabular-nums text-ink-500">
+                {item.published_at ? item.published_at.replace("T", " ").slice(0, 16) : item.first_seen_at.replace("T", " ").slice(0, 16)}
+              </dd>
+              {item.published_at && item.first_seen_at.slice(0, 16) !== item.published_at.slice(0, 16) && (
+                <dd className="mt-0.5 font-mono text-[11px] tabular-nums text-ink-400">
+                  {t("收录时间")} {item.first_seen_at.replace("T", " ").slice(5, 16)}
+                </dd>
+              )}
+            </div>
+            <div className="bg-canvas p-2.5">
+              <dt className="text-[11px] text-ink-500">{t("截止时间")}</dt>
+              <dd className={"mt-0.5 font-mono tabular-nums " + (exp?.urgent ? "font-semibold text-code" : "text-ink-900")}>
+                {exp ? exp.text : item.expires_at ? item.expires_at.replace("T", " ").slice(0, 16) : "—"}
+              </dd>
+            </div>
+            <div className="bg-canvas p-2.5">
+              <dt className="text-[11px] text-ink-500">{t("来源 ID")}</dt>
+              <dd className="mt-0.5 truncate font-mono text-ink-700" title={item.source_id}>
+                {item.source_id}
+                {(item.dupCount ?? 1) > 1 ? ` · ${t("{n} 个来源", { n: item.dupCount ?? 1 })}` : ""}
+              </dd>
+            </div>
+          </dl>
+
           {item.ai?.reason && (
             <div
               className={
-                "flex items-center gap-2 rounded-lg border px-3.5 py-2.5 text-[12px] " +
+                "rounded-lg border text-[12px] " +
                 (item.ai.keep === false
                   ? "border-ink-200 bg-ink-100/70 text-ink-600"
-                  : "border-deal-border bg-deal-subtle/70 text-deal")
+                  : "border-deal-border bg-deal-subtle/70 text-deal-strong")
               }
             >
-              <Sparkles size={14} className={item.ai.keep === false ? "text-ink-500" : "text-deal"} />
-              <span>
-                <strong>{item.manualClassification ? t("原 AI 说明：") : t("AI 判定：")}</strong>
-                {!item.manualClassification && (item.ai.keep === false
-                  ? t("低价值/水帖 · ")
-                  : item.kind === "news"
-                    ? t("重要新闻 · ")
-                    : item.kind === "info"
-                      ? t("行业资讯 · ")
-                      : item.kind === "opensource"
-                        ? t("开源项目 · ")
-                        : item.kind === "deal"
-                          ? t("特价好价 · ")
-                          : t("可领取福利 · "))}
-                {item.ai.reason}
-              </span>
+              <button
+                type="button"
+                aria-expanded={traceOpen}
+                onClick={() => setTraceOpen((v) => !v)}
+                className="flex w-full items-center gap-2 px-3 py-2 text-left"
+              >
+                <Sparkles size={13} className={"shrink-0 " + (item.ai.keep === false ? "text-ink-500" : "text-deal")} />
+                <span className="min-w-0 flex-1 truncate">
+                  <strong>{item.manualClassification ? t("原 AI 说明：") : t("AI 判定：")}</strong>
+                  {!item.manualClassification && (item.ai.keep === false
+                    ? t("低价值/水帖 · ")
+                    : item.kind === "news"
+                      ? t("重要新闻 · ")
+                      : item.kind === "info"
+                        ? t("行业资讯 · ")
+                        : item.kind === "opensource"
+                          ? t("开源项目 · ")
+                          : item.kind === "deal"
+                            ? t("特价好价 · ")
+                            : t("可领取福利 · "))}
+                  {traceOpen ? "" : item.ai.reason}
+                </span>
+                {traceOpen ? <ChevronUp size={13} className="shrink-0 opacity-70" /> : <ChevronDown size={13} className="shrink-0 opacity-70" />}
+              </button>
+              {traceOpen && (
+                <div className="border-t border-current/15 px-3 py-2 leading-relaxed">
+                  {item.ai.reason}
+                </div>
+              )}
             </div>
           )}
 
           {codes.length > 0 && (
-            <div className="rounded-lg border border-code-border bg-code-subtle/70 p-3.5">
-              <div className="mb-2 text-[12px] font-medium text-code">{t("提取到的兑换码（点击复制）")}</div>
-              <div className="flex flex-wrap gap-2">
+            <div className="overflow-hidden rounded-lg border border-code-border bg-code-subtle/70">
+              <div className="flex items-center justify-between gap-2 border-b border-code-border/60 px-3 py-1.5 text-[11px] font-medium text-code">
+                <span>{t("提取到的兑换码（点击复制）")}</span>
+                {codes.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onCopyCode(codes.join("\n"));
+                      setAllCodesCopied(true);
+                      if (allCodesTimerRef.current !== null) window.clearTimeout(allCodesTimerRef.current);
+                      allCodesTimerRef.current = window.setTimeout(() => {
+                        setAllCodesCopied(false);
+                        allCodesTimerRef.current = null;
+                      }, 1400);
+                    }}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-code-border/40"
+                  >
+                    {allCodesCopied ? <Check size={11} /> : <Copy size={11} />}
+                    {allCodesCopied ? t("已复制全部") : t("复制全部")}
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-2 p-3">
                 {codes.map((code) => (
                   <CodeChip key={code} code={code} onCopy={onCopyCode} />
                 ))}
@@ -859,29 +956,6 @@ export function ItemDetailDrawer({
               </p>
             </div>
           )}
-
-          <dl className="grid grid-cols-2 gap-3 rounded-lg border border-ink-200 bg-surface-hover p-3.5 text-[12px]">
-            <div>
-              <dt className="text-ink-500">{t("发布时间")}</dt>
-              <dd className="mt-0.5 font-mono text-ink-900">
-                {item.published_at ? item.published_at.replace("T", " ").slice(0, 19) : "—"}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-ink-500">{t("截止时间")}</dt>
-              <dd className="mt-0.5 font-mono text-ink-900">
-                {item.expires_at ? item.expires_at.replace("T", " ").slice(0, 19) : "—"}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-ink-500">{t("收录时间")}</dt>
-              <dd className="mt-0.5 font-mono text-ink-900">{item.first_seen_at.replace("T", " ").slice(0, 19)}</dd>
-            </div>
-            <div>
-              <dt className="text-ink-500">{t("来源 ID")}</dt>
-              <dd className="mt-0.5 truncate font-mono text-ink-700">{item.source_id}</dd>
-            </div>
-          </dl>
 
           {item.tags.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
@@ -1003,8 +1077,8 @@ export function QuickBlockModal({
   const patternId = useId();
 
   return (
-    <Dialog label={t("屏蔽处理")} onClose={onClose} className="max-w-md">
-      <div className="sheet-enter sm:pop-enter panel max-h-[90dvh] w-full overflow-y-auto p-4 sm:p-5">
+    <Dialog label={t("屏蔽处理")} onClose={onClose} className="quick-block-dialog">
+      <div className="sheet-enter sm:pop-enter panel max-h-[90dvh] w-full overflow-y-auto rounded-b-none rounded-t-xl p-4 sm:rounded-xl sm:p-5">
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2 text-[14px] font-semibold text-ink-950">
             <ShieldAlert size={16} className="text-alert" /> {t("屏蔽处理")}

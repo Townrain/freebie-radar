@@ -104,7 +104,7 @@ function SwitchRow({
     <button
       type="button"
       onClick={() => onChange(!value)}
-      className="flex w-full min-w-0 items-center justify-between gap-3 rounded-lg border border-ink-200 bg-surface-hover px-3.5 py-2.5 text-left transition-colors hover:border-ink-300"
+      className="flex w-full min-w-0 items-center justify-between gap-3 rounded-lg bg-canvas px-3.5 py-2.5 text-left transition-colors hover:bg-surface-hover"
     >
       <div className="min-w-0">
         <div className="text-[13px] font-medium text-ink-900">{label}</div>
@@ -717,7 +717,7 @@ export function AiPanel({
         )}
 
         {(st.telemetry?.history?.length ?? 0) > 0 && (
-          <div className="space-y-1.5">
+          <div className="divide-y divide-ink-100 overflow-hidden rounded-lg border border-ink-200 bg-surface">
             {(st.telemetry?.history ?? []).slice(0, showHistory ? 25 : 4).map((run) => {
               const meta = stageMeta(run.stage);
               const calibratedNow = computeCalibratedNowMs(st.telemetry?.serverNow, liveSyncedAt, nowTick);
@@ -725,7 +725,7 @@ export function AiPanel({
               return (
                 <div
                   key={run.id}
-                  className="flex flex-wrap items-center gap-2.5 rounded-lg border border-ink-200 bg-surface-hover px-3 py-2 text-[12px]"
+                  className="flex flex-wrap items-center gap-2.5 px-3 py-2 text-[12px] hover:bg-surface-hover"
                 >
                   <span className={"shrink-0 rounded border px-1.5 py-0.5 text-[11px] font-medium " + meta.cls}>
                     {meta.label}
@@ -779,22 +779,22 @@ export function AiPanel({
         <div className="mb-3 h-2 overflow-hidden rounded-full bg-ink-100">
           <div className="h-full bg-deal transition-[width] duration-500" style={{ width: keptPct + "%" }} />
         </div>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <div>
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div className="rounded-lg bg-canvas p-3">
             <div className="font-mono text-[18px] font-semibold tabular-nums text-deal">{st.kept}</div>
-            <div className="text-[12px] text-ink-500">{t("判定有效")}</div>
+            <div className="mt-0.5 text-[12px] text-ink-500">{t("判定有效")}</div>
           </div>
-          <div>
+          <div className="rounded-lg bg-canvas p-3">
             <div className="font-mono text-[18px] font-semibold tabular-nums text-ink-700">{st.rejected}</div>
-            <div className="text-[12px] text-ink-500">{t("判定噪音")}</div>
+            <div className="mt-0.5 text-[12px] text-ink-500">{t("判定噪音")}</div>
           </div>
-          <div>
+          <div className="rounded-lg bg-canvas p-3">
             <div className="font-mono text-[18px] font-semibold tabular-nums text-ink-900">{st.pending}</div>
-            <div className="text-[12px] text-ink-500">{t("真正待送审")}</div>
+            <div className="mt-0.5 text-[12px] text-ink-500">{t("真正待送审")}</div>
           </div>
-          <div>
-            <div className="font-mono text-[18px] font-semibold tabular-nums text-ink-400">{st.blockedSkipped ?? 0}</div>
-            <div className="text-[12px] text-ink-500">{t("屏蔽词跳过（省额度）")}</div>
+          <div className="rounded-lg bg-canvas p-3">
+            <div className="font-mono text-[18px] font-semibold tabular-nums text-ink-500">{st.blockedSkipped ?? 0}</div>
+            <div className="mt-0.5 text-[12px] text-ink-500">{t("屏蔽词跳过（省额度）")}</div>
           </div>
         </div>
         {st.byCategory.length > 0 && (
@@ -1296,10 +1296,11 @@ export function AiPanel({
                 <button
                   key={tabItem.key}
                   type="button"
+                  aria-pressed={sampleFilter === tabItem.key}
                   onClick={() => setSampleFilter(tabItem.key)}
                   className={
                     "rounded px-2 py-0.5 font-medium transition-colors " +
-                    (sampleFilter === tabItem.key ? "bg-canvas-subtle font-semibold text-ink-950 shadow-[inset_0_0_0_1px_var(--color-brand-border)]" : "text-ink-500 hover:text-ink-950")
+                    (sampleFilter === tabItem.key ? "border border-brand-border bg-brand-subtle font-semibold text-accent" : "border border-transparent text-ink-500 hover:text-ink-950")
                   }
                 >
                   {tabItem.label}

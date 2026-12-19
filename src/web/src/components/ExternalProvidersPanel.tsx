@@ -192,7 +192,7 @@ export function ExternalProvidersPanel() {
           onClick={() => setView("store")}
           className={
             "inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors " +
-            (view === "store" ? "bg-surface text-accent shadow-sm" : "text-ink-600 hover:text-ink-950")
+            (view === "store" ? "bg-surface text-accent" : "text-ink-600 hover:text-ink-950")
           }
         >
           <Store size={13} />
@@ -203,7 +203,7 @@ export function ExternalProvidersPanel() {
           onClick={() => setView("installed")}
           className={
             "inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors " +
-            (view === "installed" ? "bg-surface text-accent shadow-sm" : "text-ink-600 hover:text-ink-950")
+            (view === "installed" ? "bg-surface text-accent" : "text-ink-600 hover:text-ink-950")
           }
         >
           <Plug size={13} />
@@ -341,7 +341,7 @@ export function ExternalProvidersPanel() {
         ) : null}
 
         {error ? (
-          <div className="border-b border-ink-100 bg-red-50 px-4 py-2 text-[11px] text-red-700">{error}</div>
+          <div className="border-b border-ink-100 bg-alert-subtle px-4 py-2 text-[11px] text-alert">{error}</div>
         ) : null}
 
         {rows === null ? (
@@ -366,9 +366,9 @@ export function ExternalProvidersPanel() {
                   </span>
                   <code className="rounded bg-ink-100 px-1 py-px font-mono text-[11px] text-ink-500">{row.id}</code>
                   {row.builtin ? (
-                    <span className="rounded bg-ink-100 px-1 py-px text-[10px] text-ink-500">{t("内置")}</span>
+                    <span className="rounded bg-ink-100 px-1 py-px text-[11px] text-ink-500">{t("内置")}</span>
                   ) : (
-                    <span className="rounded bg-accent/10 px-1 py-px text-[10px] text-accent">{t("自定义")}</span>
+                    <span className="rounded bg-brand-subtle px-1 py-px text-[11px] text-accent">{t("自定义")}</span>
                   )}
                   <span className="ml-auto flex items-center gap-1">
                     <button
@@ -393,7 +393,7 @@ export function ExternalProvidersPanel() {
                         type="button"
                         disabled={busy}
                         onClick={() => void remove(row)}
-                        className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] text-ink-500 hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] text-ink-500 hover:bg-alert-subtle hover:text-alert disabled:opacity-50"
                       >
                         <Trash2 size={12} />
                         {t("删除")}
@@ -422,7 +422,7 @@ export function ExternalProvidersPanel() {
                         className="w-full resize-y rounded-md border border-ink-200 bg-surface px-2 py-1.5 font-mono text-[11px] leading-5 text-ink-950 outline-none focus:border-accent"
                       />
                       {row.builtin ? (
-                        <span className="text-[10px] text-ink-400">
+                        <span className="text-[11px] text-ink-400">
                           {t("内置插件支持 baseUrl / perSite / timeoutMs / fallbacks。改完立刻生效，缓存 6 小时过期。")}
                         </span>
                       ) : null}

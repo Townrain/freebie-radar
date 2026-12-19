@@ -219,4 +219,5 @@ export const EN_OPS: Record<string, string> = {
   "保留策略已保存": "Retention policy saved",
   "清理完成": "Cleanup finished",
   "请替换为你的 INGEST_TOKEN": "Replace with your INGEST_TOKEN",
+  "自定义 ({n})": "Custom ({n})",
 };

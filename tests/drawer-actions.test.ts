@@ -195,13 +195,23 @@ test("屏蔽与关闭常显在辅助行、没有 ⋯ 菜单 / menuitem 弹层", 
   assert.ok(dismiss && text(dismiss).includes("onPatch(item.id, { status: \"ignored\" })"), "「关闭」点击要把条目标为 ignored");
 });
 
-test("主 CTA 渐变与五键语义色：浅色 / 深色 token 齐备且对比度满足 WCAG AA (≥ 4.5)", () => {
+test("主 CTA 渐变与五键语义色：经典冷灰 / 液态玻璃 × 浅色 / 深色四套组合 token 齐备且对比度满足 WCAG AA (≥ 4.5)", () => {
   assert.match(css, /\.drawer-cta\s*\{[^}]*background-image:\s*linear-gradient\(/, ".drawer-cta 必须设置 linear-gradient 背景");
-  const darkMatch = css.match(/html\[data-theme="dark"\]\s*\{/);
-  assert.ok(darkMatch && darkMatch.index !== undefined, "styles.css 里找不到深色主题块");
-  const lightBlock = css.slice(0, darkMatch.index);
-  const darkBlock = css.slice(darkMatch.index);
-  for (const [name, block] of [["浅色", lightBlock], ["深色", darkBlock]] as const) {
+  const extractBlock = (selector: RegExp, label: string): string => {
+    const match = selector.exec(css);
+    assert.ok(match && match.index !== undefined, `styles.css 里找不到 ${label} 主题块`);
+    const open = css.indexOf("{", match.index);
+    const close = css.indexOf("}", open);
+    assert.ok(open > 0 && close > open, `${label} 主题块花括号不完整`);
+    return css.slice(open, close + 1);
+  };
+  const themes: Array<[string, string]> = [
+    ["经典冷灰·浅色", extractBlock(/@theme\s*\{/, "@theme")],
+    ["经典冷灰·深色", extractBlock(/html\[data-theme="dark"\]\s*\{/, 'html[data-theme="dark"]')],
+    ["液态玻璃·浅色", extractBlock(/html\[data-palette="liquid-glass"\]\s*\{/, 'html[data-palette="liquid-glass"]')],
+    ["液态玻璃·深色", extractBlock(/html\[data-palette="liquid-glass"\]\[data-theme="dark"\]\s*\{/, 'html[data-palette="liquid-glass"][data-theme="dark"]')],
+  ];
+  for (const [name, block] of themes) {
     const onSolid = "#ffffff";
     for (const token of ["--color-cta-from", "--color-cta-to", "--color-cta-from-hover", "--color-cta-to-hover"]) {
       const hex = extractCssVar(block, token);
@@ -227,6 +237,14 @@ test("主 CTA 渐变与五键语义色：浅色 / 深色 token 齐备且对比�
         const ratio = contrastRatio(fg, bg);
         assert.ok(ratio >= 4.5, `${name}主题「${label}」${state}对比度仅 ${ratio.toFixed(2)}:1 (< 4.5)`);
       }
+    }
+    for (const [label, fgVar, subtleVar] of [
+      ["资讯/试用", "--color-info", "--color-info-subtle"],
+      ["抽奖", "--color-lottery", "--color-lottery-subtle"],
+      ["新闻", "--color-news", "--color-news-subtle"],
+    ] as const) {
+      const ratio = contrastRatio(extractCssVar(block, fgVar), extractCssVar(block, subtleVar));
+      assert.ok(ratio >= 4.5, `${name}主题「${label}」徽章对比度仅 ${ratio.toFixed(2)}:1 (< 4.5)`);
     }
     const alertStrong = extractCssVar(block, "--color-alert-strong");
     const alertSubtle = extractCssVar(block, "--color-alert-subtle");

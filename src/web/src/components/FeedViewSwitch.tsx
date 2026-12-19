@@ -1,4 +1,6 @@
+import { useRef } from "react";
 import { AlignJustify, LayoutGrid } from "lucide-react";
+import { SlidingPill } from "./GlassEffects.tsx";
 import { t } from "../lib/i18n.ts";
 
 export type FeedView = "compact" | "grid2" | "grid3";
@@ -9,7 +11,9 @@ const VIEWS = [
 ];
 
 export function FeedViewSwitch({ value, onChange }: { value: FeedView; onChange: (value: FeedView) => void }) {
-  return <div className="feed-view-switch" role="group" aria-label={t("资源视图")}>
+  const ref = useRef<HTMLDivElement | null>(null);
+  return <div ref={ref} className="feed-view-switch" role="group" aria-label={t("资源视图")}>
+    <SlidingPill containerRef={ref} activeKey={value} />
     {VIEWS.map((view) => <button key={view.value} type="button" data-view={view.value} aria-label={t(view.label)} aria-pressed={value === view.value}
       onClick={() => onChange(view.value)} title={t(view.label)}>
       <view.icon size={13} />

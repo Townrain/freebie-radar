@@ -126,7 +126,7 @@ export function SearchPage({
         ) : null}
         <button
           type="submit"
-          className="shrink-0 rounded-md bg-accent px-3 py-1.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90"
+          className="shrink-0 rounded-md bg-solid px-3 py-1.5 text-[12px] font-medium text-on-solid transition-opacity hover:bg-solid-hover"
         >
           {t("搜索")}
         </button>
@@ -187,7 +187,7 @@ export function SearchPage({
           <span>{t("已完成 {n}/{m} 个源", { n: statuses.length, m: done?.providers ?? statuses.length })}</span>
           <span>·</span>
           <span>{t("{n} 条结果", { n: total })}</span>
-          {done && done.existing > 0 ? <span className="text-emerald-700">· {t("{n} 条库内已有", { n: done.existing })}</span> : null}
+          {done && done.existing > 0 ? <span className="text-deal">· {t("{n} 条库内已有", { n: done.existing })}</span> : null}
           <button
             type="button"
             onClick={() => submit(submitted, sources, true)}
@@ -234,11 +234,11 @@ export function SearchPage({
       ) : null}
 
       {finished && statuses.length === 0 ? (
-        <p className="py-4 text-center text-[12px] text-red-600">{error || t("外部检索没有可用来源")}</p>
+        <p className="py-4 text-center text-[12px] text-alert">{error || t("外部检索没有可用来源")}</p>
       ) : null}
 
       {done && done.existing > 0 ? (
-        <p className="text-center text-[11px] text-emerald-700">{t("{n} 条结果已在库内，标绿置顶", { n: done.existing })}</p>
+        <p className="text-center text-[11px] text-deal">{t("{n} 条结果已在库内，标绿置顶", { n: done.existing })}</p>
       ) : null}
     </div>
   );

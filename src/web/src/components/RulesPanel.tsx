@@ -45,6 +45,54 @@ export function RulesPanel({
   const [scope, setScope] = useState("all");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
+  const regexError = (() => {
+    if (!allowRegex || mode !== "regex" || !pattern.trim()) return "";
+    try {
+      new RegExp(pattern.trim());
+      return "";
+    } catch (e) {
+      return e instanceof Error ? e.message : t("正则表达式语法错误");
+    }
+  })();
+  const validSelected = selectedIds.filter((id) => rules.some((r) => r.id === id));
+  const toggleSelect = (id: number) => {
+    setConfirmBatchDelete(false);
+    setSelectedIds((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
+  };
+  const runSingle = async (fn: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await fn();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t("批量操作失败，请重试"));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const runBatch = async (fn: (id: number) => Promise<void>) => {
+    if (busy || !validSelected.length) return;
+    setBusy(true);
+    setError("");
+    setConfirmBatchDelete(false);
+    const remaining = [...validSelected];
+    try {
+      for (const id of validSelected) {
+        await fn(id);
+        const idx = remaining.indexOf(id);
+        if (idx >= 0) remaining.splice(idx, 1);
+      }
+      setSelectedIds([]);
+    } catch (e) {
+      setSelectedIds(remaining);
+      setError(e instanceof Error ? e.message : t("批量操作失败，请重试"));
+    } finally {
+      setBusy(false);
+    }
+  };
   const addKeyword = async () => {
     if (busy || !kw.trim()) return;
     setBusy(true); setError("");
@@ -181,9 +229,9 @@ export function RulesPanel({
           </select>
           <button
             type="button"
-            disabled={!pattern.trim() || busy}
+            disabled={!pattern.trim() || Boolean(regexError) || busy}
             onClick={async () => {
-              if (!pattern.trim()) return;
+              if (!pattern.trim() || regexError) return;
               setBusy(true);
               setError("");
               try {
@@ -200,8 +248,39 @@ export function RulesPanel({
             {t("添加屏蔽")}
           </button>
         </div>
+        {regexError && <p role="alert" className="text-[12px] font-mono text-alert">{t("正则预检失败：")}{regexError}</p>}
         {!allowRegex && <p className="text-[12px] text-ink-500">{t("个人规则仅支持关键词，最多 100 条；只影响你自己的内容与推送。")}</p>}
         {error && <p role="alert" className="text-[12px] text-alert">{error}</p>}
+
+        {validSelected.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-brand-border bg-brand-subtle px-3 py-2 text-[12px]">
+            <span className="font-medium text-accent">{t("已选 {n} 条规则", { n: validSelected.length })}</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button type="button" disabled={busy} onClick={() => void runBatch((id) => onToggleRule(id, true))} className="rounded-md border border-deal-border bg-deal-subtle px-2.5 py-1 text-[11px] font-medium text-deal-strong disabled:opacity-50">{t("批量启用")}</button>
+              <button type="button" disabled={busy} onClick={() => void runBatch((id) => onToggleRule(id, false))} className="rounded-md border border-ink-200 bg-surface px-2.5 py-1 text-[11px] font-medium text-ink-700 disabled:opacity-50">{t("批量停用")}</button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  if (!confirmBatchDelete) {
+                    setConfirmBatchDelete(true);
+                    return;
+                  }
+                  void runBatch((id) => onDeleteRule(id));
+                }}
+                className={
+                  "rounded-md border px-2.5 py-1 text-[11px] font-medium disabled:opacity-50 " +
+                  (confirmBatchDelete
+                    ? "border-alert-solid bg-alert-solid text-on-solid"
+                    : "border-alert-border bg-alert-subtle text-alert-strong")
+                }
+              >
+                {confirmBatchDelete ? t("确认删除 {n} 条？", { n: validSelected.length }) : t("批量删除")}
+              </button>
+              <button type="button" disabled={busy} onClick={() => { setConfirmBatchDelete(false); setSelectedIds([]); }} className="rounded-md px-2 py-1 text-[11px] text-ink-500 hover:text-ink-900">{t("取消")}</button>
+            </div>
+          </div>
+        )}
 
         <div className="max-h-[420px] divide-y divide-ink-100 overflow-auto rounded-lg border border-ink-200 bg-surface">
           {rules.map((r) => (
@@ -209,10 +288,18 @@ export function RulesPanel({
               key={r.id}
               className={
                 "flex items-center justify-between gap-2 px-3.5 py-2.5 text-[12px] " +
-                (r.enabled ? "" : "bg-surface-hover opacity-55")
+                (validSelected.includes(r.id) ? "bg-brand-subtle/40 " : "") +
+                (r.enabled ? "" : "bg-surface-hover opacity-60")
               }
             >
               <div className="flex min-w-0 flex-1 items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={validSelected.includes(r.id)}
+                  onChange={() => toggleSelect(r.id)}
+                  aria-label={t("选择规则：{name}", { name: r.pattern })}
+                  className="size-3.5 shrink-0 accent-[var(--color-accent)]"
+                />
                 <span className="truncate font-mono font-medium text-ink-950">{r.pattern}</span>
                 <span className="shrink-0 rounded bg-ink-100 px-1.5 py-0.5 text-[11px] text-ink-600">
                   {r.mode === "regex" ? t("正则") : t("词")}
@@ -226,9 +313,10 @@ export function RulesPanel({
                 <span className="font-mono text-[11px] tabular-nums text-ink-500">{t("拦截 {n}", { n: r.hits })}</span>
                 <button
                   type="button"
-                  onClick={() => onToggleRule(r.id, !r.enabled)}
+                  disabled={busy}
+                  onClick={() => void runSingle(() => onToggleRule(r.id, !r.enabled))}
                   className={
-                    "rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors " +
+                    "rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 " +
                     (r.enabled ? "bg-deal-subtle text-deal" : "bg-ink-100 text-ink-500")
                   }
                 >
@@ -236,8 +324,9 @@ export function RulesPanel({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onDeleteRule(r.id)}
-                  className="rounded-lg p-1 text-ink-400 hover:bg-alert-subtle hover:text-alert"
+                  disabled={busy}
+                  onClick={() => void runSingle(() => onDeleteRule(r.id))}
+                  className="rounded-lg p-1 text-ink-400 hover:bg-alert-subtle hover:text-alert disabled:opacity-50"
                   title={t("删除规则")}
                 >
                   <Trash2 size={14} />

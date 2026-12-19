@@ -219,6 +219,22 @@ test("theme：change 回调只在 system 模式响应系统主题变化", async 
       assert.equal(theme.getCurrentTheme(), "light");
       assert.equal(root.dataset.theme, "light");
       assert.equal(notified, 1);
+
+      // 双风格切换正交于明暗模式，且写入 radar_palette / data-palette
+      let paletteNotified = 0;
+      const unsubPalette = theme.subscribePalette(() => { paletteNotified += 1; });
+      try {
+        assert.equal(theme.getCurrentPalette(), "classic");
+        assert.equal(root.dataset.palette, "classic");
+        theme.setPalette("liquid-glass");
+        assert.equal(theme.getCurrentPalette(), "liquid-glass");
+        assert.equal(root.dataset.palette, "liquid-glass");
+        assert.equal(store.get("radar_palette"), "liquid-glass");
+        assert.equal(root.dataset.theme, "light");
+        assert.equal(paletteNotified, 1);
+      } finally {
+        unsubPalette();
+      }
     } finally {
       unsub();
     }

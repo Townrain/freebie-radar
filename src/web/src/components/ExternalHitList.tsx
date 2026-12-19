@@ -30,13 +30,13 @@ export function ExternalHitRow({ hit }: { hit: ExternalHit }) {
       href={hit.url}
       target="_blank"
       rel="noopener noreferrer nofollow"
-      className={"group flex flex-col gap-px px-2.5 py-1.5 transition-colors " + (verified ? "bg-emerald-50/70 hover:bg-emerald-50" : "hover:bg-canvas")}
+      className={"group flex flex-col gap-px px-2.5 py-1.5 transition-colors " + (verified ? "bg-deal-subtle/80 hover:bg-deal-subtle" : "hover:bg-canvas")}
     >
       <div className="flex items-center gap-1.5">
-        {verified ? <CheckCheck size={11} className="shrink-0 text-emerald-700" /> : null}
+        {verified ? <CheckCheck size={11} className="shrink-0 text-deal" /> : null}
         <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink-900 group-hover:text-accent">{hit.title}</span>
         {hit.extractCode ? (
-          <span className="shrink-0 rounded bg-accent/10 px-1 font-mono text-[11px] text-accent">{hit.extractCode}</span>
+          <span className="shrink-0 rounded bg-brand-subtle px-1 font-mono text-[11px] text-accent">{hit.extractCode}</span>
         ) : null}
         <ExternalLink size={11} className="shrink-0 text-ink-300 group-hover:text-accent" />
       </div>
