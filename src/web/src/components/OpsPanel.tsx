@@ -1748,6 +1748,7 @@ export function OpsPanel({
                 { key: "keptDays" as const, label: t("AI 判福利"), hint: t("天") },
                 { key: "ignoredDays" as const, label: t("手动关闭"), hint: t("天") },
                 { key: "pushLogDays" as const, label: t("推送日志"), hint: t("天") },
+                { key: "exposureDays" as const, label: t("个性化曝光"), hint: t("天") },
                 { key: "digestDays" as const, label: t("每日精选"), hint: t("天") },
                 { key: "runDays" as const, label: t("运行记录"), hint: t("天") },
                 { key: "cacheDays" as const, label: t("外部检索缓存"), hint: t("天") },

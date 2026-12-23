@@ -146,6 +146,31 @@ function MetaSep({ className = "" }: { className?: string }) {
   return <span aria-hidden="true" className={"text-ink-300 " + className}>·</span>;
 }
 
+/** 列表/卡片/详情统一评分显示：开启个性化且有加权分时主显示加权分，悬停/详情展示原始分与倍率拆解。 */
+function resolveDisplayScore(item: Item): {
+  value: number;
+  raw: number;
+  multiplier: number;
+  hasPersonal: boolean;
+  adjusted: boolean;
+  title: string;
+} {
+  const hasPersonal = typeof item.personalScore === "number" && typeof item.personalMultiplier === "number";
+  const value = hasPersonal ? item.personalScore! : item.score;
+  const multiplier = hasPersonal ? item.personalMultiplier! : 1;
+  const adjusted = hasPersonal && Math.abs(multiplier - 1) >= 0.005;
+  const title = adjusted
+    ? t("个性分 {personal}（原始 {raw} × {mult}）", {
+        personal: Math.round(value),
+        raw: Math.round(item.score),
+        mult: multiplier.toFixed(2),
+      })
+    : hasPersonal
+      ? t("综合评分 {raw}（个性倍率 ×1.00）", { raw: Math.round(item.score) })
+      : t("综合评分");
+  return { value, raw: item.score, multiplier, hasPersonal, adjusted, title };
+}
+
 /** 默认的精致紧凑列表行：在纯白面板里用 1px 细线分隔，扫货效率最高。 */
 export function CompactRow({
   item,
@@ -178,11 +203,12 @@ export function CompactRow({
   canLike?: boolean;
 }) {
   const exp = expiresLabel(item.expires_at);
+  const scoreDisplay = resolveDisplayScore(item);
   const codes = Array.isArray(item.codes) ? item.codes : [];
   const matched = Array.isArray(item.matched) ? item.matched : [];
   const aiRejected = item.ai?.keep === false;
   const showPrice = item.kind !== "news" && item.kind !== "info";
-  const topPick = !item.read && !aiRejected && ((item.ai?.quality ?? item.ai_quality ?? 0) >= 5 || item.score >= 88);
+  const topPick = !item.read && !aiRejected && ((item.ai?.quality ?? item.ai_quality ?? 0) >= 5 || scoreDisplay.value >= 88);
   const name = sourceName(item.source_id);
   const rawCategoryLabel = categoryLabelForKind(item.category, item.kind);
   const categoryLabel = t(rawCategoryLabel);
@@ -219,16 +245,18 @@ export function CompactRow({
         />
         <span
           className={
-            "w-6 text-right font-mono text-[12px] font-semibold tabular-nums " +
-            (item.score >= 70
+            "w-7 text-right font-mono text-[12px] font-semibold tabular-nums " +
+            (scoreDisplay.value >= 70
               ? "text-deal"
-              : item.score >= 45
+              : scoreDisplay.value >= 45
                 ? "text-ink-700"
-                : "text-ink-400")
+                : "text-ink-400") +
+            (scoreDisplay.adjusted ? " underline decoration-dotted underline-offset-2" : "")
           }
-          title={t("综合评分")}
+          title={scoreDisplay.title}
+          data-personal-score={scoreDisplay.hasPersonal ? Math.round(scoreDisplay.value) : undefined}
         >
-          {Math.round(item.score)}
+          {Math.round(scoreDisplay.value)}
         </span>
       </div>
 
@@ -424,6 +452,7 @@ export function ItemCard({
   priority?: boolean;
 }) {
   const exp = expiresLabel(item.expires_at);
+  const scoreDisplay = resolveDisplayScore(item);
   const codes = Array.isArray(item.codes) ? item.codes : [];
   const matched = Array.isArray(item.matched) ? item.matched : [];
   const aiRejected = item.ai?.keep === false;
@@ -440,6 +469,7 @@ export function ItemCard({
   return (
     <article
       onClick={() => onOpen(item)}
+      data-item-id={item.id}
       className={
         "panel feed-card group flex h-full cursor-pointer flex-col overflow-hidden transition-[border-color,background-color] duration-150 hover:border-ink-300 hover:bg-surface-hover/40 " +
         (item.read ? "opacity-75 hover:opacity-100" : "")
@@ -488,16 +518,18 @@ export function ItemCard({
           className={
             "absolute top-2.5 right-2.5 rounded-md px-2 py-0.5 font-mono text-[12px] font-semibold tabular-nums " +
             (hasImage
-              ? item.score >= 70
+              ? scoreDisplay.value >= 70
                 ? "bg-deal-solid text-on-solid"
                 : "bg-overlay text-white"
-              : item.score >= 70
+              : scoreDisplay.value >= 70
                 ? "border border-deal-border bg-deal-subtle text-deal"
                 : "border border-ink-200 bg-surface text-ink-700")
           }
-          title={t("综合评分")}
+          title={scoreDisplay.title}
+          data-personal-score={scoreDisplay.hasPersonal ? Math.round(scoreDisplay.value) : undefined}
         >
-          {Math.round(item.score)}
+          {Math.round(scoreDisplay.value)}
+          {scoreDisplay.adjusted ? (scoreDisplay.multiplier > 1 ? "↑" : "↓") : ""}
         </span>
       </div>
 
@@ -706,6 +738,7 @@ export function ItemDetailDrawer({
   canLike?: boolean;
 }) {
   const exp = expiresLabel(item.expires_at);
+  const scoreDisplay = resolveDisplayScore(item);
   const codes = Array.isArray(item.codes) ? item.codes : [];
   const obtainMode = item.obtain ?? "free";
   const [traceOpen, setTraceOpen] = useState(false);
@@ -820,6 +853,17 @@ export function ItemDetailDrawer({
             <span className="rounded bg-ink-100 px-2 py-0.5 font-mono text-ink-700">
               {t("评分")} {Math.round(item.score)}
             </span>
+            {scoreDisplay.adjusted && (
+              <span
+                className="rounded bg-brand-subtle px-2 py-0.5 font-mono font-medium text-accent"
+                title={scoreDisplay.title}
+              >
+                {t("个性分 {personal}（×{mult}）", {
+                  personal: Math.round(scoreDisplay.value),
+                  mult: scoreDisplay.multiplier.toFixed(2),
+                })}
+              </span>
+            )}
             {exp && (
               <span className={"inline-flex items-center gap-1 " + (exp.urgent ? "font-medium text-code" : "text-ink-500")}>
                 <Clock3 size={11} /> {exp.text}
@@ -848,7 +892,15 @@ export function ItemDetailDrawer({
                       : "—"}
                 </span>
                 <span className="text-ink-300">·</span>
-                <span className={item.score >= 70 ? "font-semibold text-deal" : "text-ink-700"}>{Math.round(item.score)}</span>
+                <span className={scoreDisplay.value >= 70 ? "font-semibold text-deal" : "text-ink-700"} title={scoreDisplay.title}>
+                  {scoreDisplay.adjusted
+                    ? t("个性 {personal}（原 {raw} × {mult}）", {
+                        personal: Math.round(scoreDisplay.value),
+                        raw: Math.round(item.score),
+                        mult: scoreDisplay.multiplier.toFixed(2),
+                      })
+                    : Math.round(item.score)}
+                </span>
               </dd>
               <dd className="mt-0.5 font-mono text-[11px] tabular-nums text-ink-500">
                 {item.published_at ? item.published_at.replace("T", " ").slice(0, 16) : item.first_seen_at.replace("T", " ").slice(0, 16)}

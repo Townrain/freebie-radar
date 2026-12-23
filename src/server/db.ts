@@ -951,6 +951,25 @@ const MIGRATIONS: MigrationEntry[] = [
    * ADMIN_TOKEN、INGEST_TOKEN 全部正交，挂 users 会让「谁能发凭证」变成账号问题。
    */
   guarded((conn) => repairBotTokensTable(conn)),
+  /**
+   * v60：个性化闭环补齐（独立曝光表 `user_exposures`、可选手动分类微调 `user_preference_overrides`、
+   * 以及 `bot_tokens.user_id` 个人绑定列）。
+   *
+   * - `user_exposures` 与 `user_push_logs` 物理分离：网页浏览曝光与外部 Bot 上报的日报/即时曝光
+   *   绝不干扰个人推送的 `maxPerHour` 配额统计与推送日志；`user_id = 0` 表示自建站长哨兵。
+   * - `user_preference_overrides` 保存可选的分类手动倍率微调（0.70–1.30），默认为空 = 纯贝叶斯自动。
+   * - `bot_tokens.user_id` 允许把 Bot 凭证绑定到指定用户（自建站 NULL 默认走站长哨兵 0）。
+   * 全部幂等可重放（CREATE TABLE IF NOT EXISTS + PRAGMA table_info 列守卫）。
+   */
+  guarded((conn) => repairPersonalizeEnhancements(conn)),
+  /**
+   * v61：用户删除级联清理触发器（`cleanup_user_personalize_on_delete`）+ 补齐个性化新结构。
+   *
+   * `user_exposures` 与 `user_preference_overrides` 使用 `user_id = 0` 当自建站长哨兵，无法建指向
+   * `users(id)` 的外键；用 AFTER DELETE ON users 触发器在删号时原子撤销绑定该用户的 Bot 凭证
+   * （防止 `user_id` 置 NULL 后在 selfhost 下静默回落成站长 0）并清理该用户的曝光与手动微调记录。
+   */
+  guarded((conn) => repairPersonalizeEnhancements(conn)),
 ];
 /**
  * 迁移链的段数 = 最新 user_version。
@@ -1163,6 +1182,10 @@ const REQUIRED_COLUMNS: { table: string; column: string }[] = [
   { table: "source_health", column: "consecutive_fails" },
   { table: "source_health", column: "first_fail_at" },
   { table: "source_health", column: "alerted_at" },
+  // v60/v61：个性化闭环新表与 Bot 用户绑定列（配合 migrate() 启动自愈，绝不静默缺表）
+  { table: "user_exposures", column: "item_ids" },
+  { table: "user_preference_overrides", column: "multiplier" },
+  { table: "bot_tokens", column: "user_id" },
 ];
 
 function tableColumns(conn: DatabaseSync, table: string): string[] {
@@ -1171,6 +1194,10 @@ function tableColumns(conn: DatabaseSync, table: string): string[] {
 
 function tableExists(conn: DatabaseSync, table: string): boolean {
   return Boolean(conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table));
+}
+
+function triggerExists(conn: DatabaseSync, name: string): boolean {
+  return Boolean(conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(name));
 }
 
 /** 结构自检：返回缺失的「表.列」清单，空数组表示结构完整。 */
@@ -1455,12 +1482,63 @@ function repairBotTokensTable(conn: DatabaseSync): void {
       name         TEXT NOT NULL DEFAULT '',
       token_hash   TEXT NOT NULL UNIQUE,
       token_mask   TEXT NOT NULL DEFAULT '',
+      user_id      INTEGER,
       created_at   TEXT NOT NULL,
       revoked_at   TEXT,
       last_used_at TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_bot_tokens_hash ON bot_tokens(token_hash);
   `);
+}
+
+/** v60/v61：个性化独立曝光表、手动分类微调表、bot_tokens.user_id 列与删号级联触发器自愈（重放安全）。 */
+function repairPersonalizeEnhancements(conn: DatabaseSync): void {
+  conn.exec(`
+    CREATE TABLE IF NOT EXISTS user_exposures (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id    INTEGER NOT NULL DEFAULT 0,
+      source     TEXT NOT NULL DEFAULT 'bot',
+      item_ids   TEXT NOT NULL DEFAULT '[]',
+      count      INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_exposures_user_time ON user_exposures(user_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS user_preference_overrides (
+      user_id    INTEGER NOT NULL DEFAULT 0,
+      category   TEXT NOT NULL,
+      multiplier REAL NOT NULL DEFAULT 1.0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, category)
+    );
+  `);
+  if (!tableExists(conn, "bot_tokens")) repairBotTokensTable(conn);
+  if (!tableColumns(conn, "bot_tokens").includes("user_id")) {
+    conn.exec("ALTER TABLE bot_tokens ADD COLUMN user_id INTEGER");
+  }
+  conn.exec("CREATE INDEX IF NOT EXISTS idx_bot_tokens_user ON bot_tokens(user_id)");
+  if (tableExists(conn, "users")) {
+    conn.exec(`
+      CREATE TRIGGER IF NOT EXISTS cleanup_user_personalize_on_delete
+      AFTER DELETE ON users
+      BEGIN
+        UPDATE bot_tokens
+           SET revoked_at = COALESCE(revoked_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+               user_id = NULL
+         WHERE user_id = OLD.id;
+        DELETE FROM user_exposures WHERE user_id = OLD.id;
+        DELETE FROM user_preference_overrides WHERE user_id = OLD.id;
+      END;
+    `);
+  }
+}
+
+function needsPersonalizeEnhancementsRepair(conn: DatabaseSync): boolean {
+  if (!tableExists(conn, "users") || !tableExists(conn, "items")) return false;
+  if (!tableExists(conn, "user_exposures") || !tableExists(conn, "user_preference_overrides")) return true;
+  if (!tableExists(conn, "bot_tokens") || !tableColumns(conn, "bot_tokens").includes("user_id")) return true;
+  if (!triggerExists(conn, "cleanup_user_personalize_on_delete")) return true;
+  return false;
 }
 
 /** v56：为 `source_health` 补 `first_fail_at`（连续失败起始时间），重放安全。 */
@@ -1673,6 +1751,8 @@ function structureRepairMigration(conn: DatabaseSync): void {
   repairSourceSeedVersionsTable(conn);
   // v59：bot 接入凭证账本缺表自愈
   repairBotTokensTable(conn);
+  // v60：个性化独立曝光表、手动分类微调表与 bot_tokens.user_id 绑定列自愈
+  repairPersonalizeEnhancements(conn);
   // v49/v57：仅自愈 dedup_bucket 虚拟列与索引（纯 DDL）；
   // repairBankcardCategoryMigration 属于一次性数据迁移，不挂入结构自愈，避免覆盖管理员后续手动取消勾选的 bankcard。
   repairItemsDedupBucket(conn);
@@ -1931,6 +2011,23 @@ export function migrate(): number {
   // - 已经被上一版修复体卡在 uv = 44 的存量库（循环一次都不进）：v45 接管，同一份修复体再补一次。
   // 两者都幂等，所以「uv 到了、结构没到」的库第一次启动就自愈，不再需要手工回退 user_version。
   // 自检留在最后做兜底：真修不了（例如表都建不全）必须抛错，绝不返回一个看起来正常的版本号。
+  // v60/v61 自愈：即便 user_version 已停在最新一版，若外部误删了独立曝光表/手动微调表/触发器，
+  // 启动仍自动补齐（纯幂等 DDL，正常库零写入）；随后再由 REQUIRED_COLUMNS 做最终兜底断言。
+  if (needsPersonalizeEnhancementsRepair(conn)) {
+    conn.exec("BEGIN IMMEDIATE");
+    try {
+      repairPersonalizeEnhancements(conn);
+      conn.exec("COMMIT");
+    } catch (err) {
+      try {
+        conn.exec("ROLLBACK");
+      } catch {
+        /* 事务可能已自动回滚 */
+      }
+      throw err;
+    }
+  }
+
   const missing = missingRequiredColumns(conn);
   if (missing.length > 0) {
     // 文案必须真能执行（审查第二轮 P0-新-1：旧文案「备份后重试」什么都不会改变）。

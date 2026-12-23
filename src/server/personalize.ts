@@ -1,4 +1,5 @@
-import { all, dbRevision } from "./db.ts";
+import { all, dbRevision, run, tx } from "./db.ts";
+import { CATEGORY_SET } from "../shared/taxonomy.ts";
 import { clusterOfCategory } from "./rank/clusters.ts";
 
 /**
@@ -37,24 +38,33 @@ import { clusterOfCategory } from "./rank/clusters.ts";
  */
 
 const DAY_MS = 86_400_000;
-/** 只用最近 60 天的曝光日志算偏好（与 retention.pushLogDays 默认 60 天对齐） */
+/** 只用最近 60 天的曝光日志算偏好（与 retention.exposureDays / pushLogDays 默认 60 天对齐） */
 const WINDOW_DAYS = 60;
 /** 行为与曝光统一 30 天半衰期 */
 const HALF_LIFE_DAYS = 30;
 /** 缓存 TTL：正常请求不会每秒重扫一遍日志 */
 const CACHE_TTL_MS = 60_000;
 /** 去重后曝光条目不足这个数就认为样本太少，不做个性化（冷启动抖动） */
-const MIN_EXPOSURE_ITEMS = 20;
+export const MIN_EXPOSURE_ITEMS = 20;
 /** 单个分类（或其所属同质簇）的去重曝光样本不足这个数时不单独出偏好 */
 const MIN_CATEGORY_ITEMS = 5;
 /** 零活跃保护：衰减后总有效行为证据低于此值时跳过个性化 */
-const MIN_TOTAL_ACTIVITY = 0.5;
+export const MIN_TOTAL_ACTIVITY = 0.5;
 
-/** 偏好因子钳制区间 */
+/** 偏好因子钳制区间（自动贝叶斯） */
 export const MIN_MULTIPLIER = 0.85;
 export const MAX_MULTIPLIER = 1.15;
-/** 叠加来源门控后的总因子下限（避免压死条目出现机会） */
+/** 叠加来源门控后的自动总因子下限（避免压死条目出现机会） */
 export const MIN_TOTAL_MULTIPLIER = 0.80;
+/** 可选手动分类微调倍率区间（默认 1.00 = 纯自动不干预） */
+export const MANUAL_MIN_MULTIPLIER = 0.70;
+export const MANUAL_MAX_MULTIPLIER = 1.30;
+/** 自动倍率 × 手动微调的最终总因子钳制区间（防止手动值把低质水帖顶到最前） */
+export const COMBINED_MIN_MULTIPLIER = 0.65;
+export const COMBINED_MAX_MULTIPLIER = 1.35;
+
+export const EXPOSURE_SOURCES = ["web", "bot", "bot_daily", "bot_instant"] as const;
+export type ExposureSource = (typeof EXPOSURE_SOURCES)[number];
 
 /** 两级经验贝叶斯收缩强度（等效归一化曝光数） */
 const ALPHA_CLUSTER = 25;
@@ -183,11 +193,32 @@ export function parseExposureIds(raw: string): number[] {
   return ids;
 }
 
+export type PreferenceProfileReason = "ok" | "manual_only" | "cold_start" | "no_activity" | "no_spread";
+
+export type PreferenceProfileMeta = {
+  /** 近 60 天去重曝光条目数 */
+  exposureCount: number;
+  /** 冷启动所需去重曝光门槛 */
+  minExposures: number;
+  /** 衰减后有效互动权重总和 */
+  totalActivity: number;
+  /** 激活所需有效互动门槛 */
+  minActivity: number;
+  /** 当前状态说明 */
+  reason: PreferenceProfileReason;
+};
+
 export type PreferenceProfile = {
-  /** 是否存在可区分的个人偏好；false 时调用方必须原样返回列表 */
+  /** 是否存在可生效的个人偏好（自动画像激活或存在手动微调）；false 时调用方原样返回 */
   active: boolean;
-  /** 每个细分类的纯类别偏好倍数（[0.85, 1.15]，恰好 1.0 不写入） */
+  /** 自动贝叶斯模型是否已激活 */
+  bayesianActive: boolean;
+  /** 每个细分类的最终生效类别倍率（自动 × 手动；无手动微调时为 [0.85, 1.15]，恰好 1.0 不写入） */
   categoryMultipliers: Map<string, number>;
+  /** 每个细分类的纯自动贝叶斯倍率（[0.85, 1.15]，恰好 1.0 不写入） */
+  autoCategoryMultipliers: Map<string, number>;
+  /** 用户可选手动分类微调倍率（[0.70, 1.30]，恰好 1.0 不写入） */
+  manualOverrides: Map<string, number>;
   /** 每个达标细分类的对数偏好比（含低曝光 UCB 温和加成） */
   categoryLogRatio: Map<string, number>;
   /** 每个达标同质兴趣簇的对数偏好比（供极低曝光/未见细分类继承簇偏好） */
@@ -198,17 +229,265 @@ export type PreferenceProfile = {
   obtainLogRatio: Map<string, number>;
   /** `(source_id, cluster)` 连续门控系数（仅存 < 1.0 的条目，区间 [0.80, 1.0)） */
   sourceClusterGates: Map<string, number>;
+  /** 诊断元数据：供前端与 Bot 展示冷启动进度与激活原因 */
+  meta: PreferenceProfileMeta;
 };
 
-function emptyProfile(): PreferenceProfile {
+function makeInactiveProfile(
+  manualOverrides: Map<string, number>,
+  meta: Omit<PreferenceProfileMeta, "minExposures" | "minActivity" | "reason">,
+  inactiveReason: "cold_start" | "no_activity" | "no_spread",
+): PreferenceProfile {
+  const hasManual = manualOverrides.size > 0;
+  const categoryMultipliers = new Map<string, number>();
+  if (hasManual) {
+    for (const [cat, mult] of manualOverrides) {
+      if (Math.abs(mult - 1) > 1e-6) categoryMultipliers.set(cat, mult);
+    }
+  }
   return {
-    active: false,
-    categoryMultipliers: new Map(),
+    active: hasManual,
+    bayesianActive: false,
+    categoryMultipliers,
+    autoCategoryMultipliers: new Map(),
+    manualOverrides,
     categoryLogRatio: new Map(),
     clusterLogRatio: new Map(),
     kindLogRatio: new Map(),
     obtainLogRatio: new Map(),
     sourceClusterGates: new Map(),
+    meta: {
+      exposureCount: meta.exposureCount,
+      minExposures: MIN_EXPOSURE_ITEMS,
+      totalActivity: Math.round(meta.totalActivity * 100) / 100,
+      minActivity: MIN_TOTAL_ACTIVITY,
+      reason: hasManual ? "manual_only" : inactiveReason,
+    },
+  };
+}
+
+/** 规范化并钳制手动分类倍率到 [0.70, 1.30]（保留两位小数）。 */
+export function clampManualMultiplier(value: number): number {
+  const clamped = Math.min(MANUAL_MAX_MULTIPLIER, Math.max(MANUAL_MIN_MULTIPLIER, value));
+  return Math.round(clamped * 100) / 100;
+}
+
+/**
+ * 读取用户的可选手动分类微调倍率（按 user_id 严格隔离：自建未登录为 0，已登录为真实 userId）。
+ */
+export function loadManualOverrides(userId: number): Map<string, number> {
+  const result = new Map<string, number>();
+  const rows = all<{ category: string; multiplier: number }>(
+    "SELECT category, multiplier FROM user_preference_overrides WHERE user_id = ?",
+    userId,
+  );
+  for (const row of rows) {
+    if (!CATEGORY_SET.has(row.category) || !Number.isFinite(row.multiplier)) continue;
+    const clamped = clampManualMultiplier(row.multiplier);
+    if (Math.abs(clamped - 1) > 1e-4) result.set(row.category, clamped);
+  }
+  return result;
+}
+
+/**
+ * 保存用户的可选手动分类微调倍率：
+ * - 值为 null 或等于 1.00 时移除该分类的手动干预（回落纯自动）；
+ * - replaceAll=true 时整份替换（未列出的分类恢复 1.00）。
+ */
+export function saveManualOverrides(
+  userId: number,
+  patch: Record<string, number | null>,
+  options: { replaceAll?: boolean } = {},
+): Map<string, number> {
+  const entries = Object.entries(patch);
+  for (const [category, raw] of entries) {
+    if (!CATEGORY_SET.has(category)) {
+      throw new Error(`未知分类：${category}`);
+    }
+    if (raw !== null && (typeof raw !== "number" || !Number.isFinite(raw))) {
+      throw new Error(`分类 ${category} 的倍率无效`);
+    }
+  }
+  const now = new Date().toISOString();
+  tx(() => {
+    if (options.replaceAll) {
+      run("DELETE FROM user_preference_overrides WHERE user_id = ?", userId);
+    }
+    for (const [category, raw] of entries) {
+      if (raw === null) {
+        run("DELETE FROM user_preference_overrides WHERE user_id = ? AND category = ?", userId, category);
+        continue;
+      }
+      const value = clampManualMultiplier(raw);
+      if (Math.abs(value - 1) <= 1e-4) {
+        run("DELETE FROM user_preference_overrides WHERE user_id = ? AND category = ?", userId, category);
+      } else {
+        run(
+          `INSERT INTO user_preference_overrides (user_id, category, multiplier, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(user_id, category) DO UPDATE SET multiplier = excluded.multiplier, updated_at = excluded.updated_at`,
+          userId,
+          category,
+          value,
+          now,
+        );
+      }
+    }
+  });
+  return loadManualOverrides(userId);
+}
+
+/** 清空某用户的全部手动分类微调（恢复纯贝叶斯自动）。 */
+export function resetManualOverrides(userId: number): void {
+  run("DELETE FROM user_preference_overrides WHERE user_id = ?", userId);
+}
+
+/** 偏好倍率边界常量：供偏好画像与未绑定 Bot 响应共享，避免前后字段漂移。 */
+export const PERSONALIZE_BOUNDS = {
+  autoMin: MIN_MULTIPLIER,
+  autoMax: MAX_MULTIPLIER,
+  manualMin: MANUAL_MIN_MULTIPLIER,
+  manualMax: MANUAL_MAX_MULTIPLIER,
+  combinedMin: COMBINED_MIN_MULTIPLIER,
+  combinedMax: COMBINED_MAX_MULTIPLIER,
+} as const;
+
+export type RecordExposureOptions = {
+  createdAt?: string;
+  /** 仅允许 status='active' 的条目（公开站曝光口径；自建站可允许人工关闭但绝不允许 AI 关闭 / 软删 / 不存在） */
+  activeOnly?: boolean;
+};
+
+/**
+ * 写入一条独立曝光记录（Web 浏览 / 外部 Bot 日报与即时推送）。
+ *
+ * - 落到独立表 `user_exposures`，绝不污染 `user_push_logs` 与每小时推送配额统计；
+ * - 写入前按真实在库且可见的 `items` 校验过滤，剔除不存在、已软删、待审核或 AI 判噪关闭的伪造/失效 ID，
+ *   保留入参顺序（供 PBM 位置去偏使用），避免伪造 ID 刷满冷启动门槛。
+ */
+export function recordUserExposure(
+  userId: number,
+  source: ExposureSource,
+  itemIds: readonly number[],
+  createdAtOrOpts: string | RecordExposureOptions = new Date().toISOString(),
+): { recorded: number; skipped: number } {
+  const opts: RecordExposureOptions =
+    typeof createdAtOrOpts === "string" ? { createdAt: createdAtOrOpts } : createdAtOrOpts;
+  const createdAt = opts.createdAt ?? new Date().toISOString();
+  const safeSource: ExposureSource = (EXPOSURE_SOURCES as readonly string[]).includes(source) ? source : "bot";
+  const seen = new Set<number>();
+  const clean: number[] = [];
+  for (const value of itemIds) {
+    const id = typeof value === "number" ? value : Number(value);
+    if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id)) continue;
+    seen.add(id);
+    clean.push(id);
+    if (clean.length >= 200) break;
+  }
+  if (!clean.length) return { recorded: 0, skipped: 0 };
+
+  const visibilitySql = opts.activeOnly
+    ? "status = 'active'"
+    : "(status = 'active' OR (status = 'ignored' AND ignored_by IS NOT 'ai'))";
+  const existing = new Set<number>();
+  for (const chunk of chunks(clean)) {
+    const rows = all<{ id: number }>(
+      `SELECT id FROM items WHERE deleted_at IS NULL AND ${visibilitySql} AND id IN (${chunk.map(() => "?").join(",")})`,
+      ...chunk,
+    );
+    for (const r of rows) existing.add(r.id);
+  }
+  const valid = clean.filter((id) => existing.has(id));
+  const skipped = clean.length - valid.length;
+  if (!valid.length) return { recorded: 0, skipped };
+
+  run(
+    "INSERT INTO user_exposures (user_id, source, item_ids, count, created_at) VALUES (?, ?, ?, ?, ?)",
+    userId,
+    safeSource,
+    JSON.stringify(valid),
+    valid.length,
+    createdAt,
+  );
+  return { recorded: valid.length, skipped };
+}
+
+export type PreferenceSnapshot = {
+  active: boolean;
+  bayesianActive: boolean;
+  reason: PreferenceProfileReason;
+  exposureCount: number;
+  minExposures: number;
+  totalActivity: number;
+  minActivity: number;
+  bounds: {
+    autoMin: number;
+    autoMax: number;
+    manualMin: number;
+    manualMax: number;
+    combinedMin: number;
+    combinedMax: number;
+  };
+  categories: Array<{
+    category: string;
+    auto: number;
+    manual: number | null;
+    effective: number;
+  }>;
+  manualOverrides: Record<string, number>;
+  sourceClusterGates: Array<{
+    sourceId: string;
+    cluster: string;
+    gate: number;
+  }>;
+};
+
+/** 序列化偏好档案供 HTTP API（Web / Bot）直接消费。 */
+export function serializePreferenceProfile(profile: PreferenceProfile): PreferenceSnapshot {
+  const keys = new Set<string>([
+    ...profile.autoCategoryMultipliers.keys(),
+    ...profile.manualOverrides.keys(),
+  ]);
+  const categories = [...keys]
+    .map((category) => {
+      const auto = formatPersonalMultiplier(profile.autoCategoryMultipliers.get(category) ?? 1);
+      const manualRaw = profile.manualOverrides.get(category);
+      const manual = manualRaw === undefined ? null : formatPersonalMultiplier(manualRaw);
+      const effective = formatPersonalMultiplier(profile.categoryMultipliers.get(category) ?? 1);
+      return { category, auto, manual, effective };
+    })
+    .filter((entry) => entry.manual !== null || Math.abs(entry.effective - 1) >= 0.005 || Math.abs(entry.auto - 1) >= 0.005)
+    .sort((a, b) => b.effective - a.effective || a.category.localeCompare(b.category));
+
+  const manualOverrides: Record<string, number> = {};
+  for (const [category, value] of [...profile.manualOverrides.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    manualOverrides[category] = formatPersonalMultiplier(value);
+  }
+
+  const sourceClusterGates = [...profile.sourceClusterGates.entries()]
+    .filter(([, gate]) => gate < 0.995)
+    .map(([key, gate]) => {
+      const sep = key.indexOf("\u0000");
+      return {
+        sourceId: sep >= 0 ? key.slice(0, sep) : key,
+        cluster: sep >= 0 ? key.slice(sep + 1) : "",
+        gate: formatPersonalMultiplier(gate),
+      };
+    })
+    .sort((a, b) => a.gate - b.gate || a.sourceId.localeCompare(b.sourceId));
+
+  return {
+    active: profile.active,
+    bayesianActive: profile.bayesianActive,
+    reason: profile.meta.reason,
+    exposureCount: profile.meta.exposureCount,
+    minExposures: profile.meta.minExposures,
+    totalActivity: profile.meta.totalActivity,
+    minActivity: profile.meta.minActivity,
+    bounds: { ...PERSONALIZE_BOUNDS },
+    categories,
+    manualOverrides,
+    sourceClusterGates,
   };
 }
 
@@ -350,21 +629,46 @@ function computeFlatDimensionLogRatios(
 }
 
 function computePreferenceProfile(userId: number, now: number, allowDigestFallback: boolean): PreferenceProfile {
+  const manualOverrides = loadManualOverrides(userId);
   const since = new Date(now - WINDOW_DAYS * DAY_MS).toISOString();
   const recentDigests = () =>
     all<{ item_ids: string; created_at: string }>(
       "SELECT item_ids, created_at FROM digests WHERE (kind IS NULL OR kind = 'daily') AND created_at >= ? ORDER BY created_at DESC",
       since,
     );
-  let logs = isSelfhost(userId)
-    ? recentDigests()
-    : all<{ item_ids: string; created_at: string }>(
-        // 仅统计实际投递成功（ok = 1）的推送日志，失败推送用户并未真正看到，不得稀释冷启动与曝光分母
-        "SELECT item_ids, created_at FROM user_push_logs WHERE user_id = ? AND ok = 1 AND created_at >= ? ORDER BY created_at DESC",
-        userId,
-        since,
-      );
-  if (!logs.length && allowDigestFallback && !isSelfhost(userId)) logs = recentDigests();
+  const recentGlobalPushLogs = () =>
+    all<{ item_ids: string; created_at: string }>(
+      "SELECT item_ids, created_at FROM push_log WHERE ok = 1 AND created_at >= ? ORDER BY created_at DESC",
+      since,
+    );
+  const recentUserExposures = (uid: number) =>
+    all<{ item_ids: string; created_at: string }>(
+      "SELECT item_ids, created_at FROM user_exposures WHERE user_id = ? AND created_at >= ? ORDER BY created_at DESC",
+      uid,
+      since,
+    );
+  const recentUserPushLogs = (uid: number) =>
+    all<{ item_ids: string; created_at: string }>(
+      // 仅统计实际投递成功（ok = 1）的推送日志，失败推送用户并未真正看到，不得稀释冷启动与曝光分母
+      "SELECT item_ids, created_at FROM user_push_logs WHERE user_id = ? AND ok = 1 AND created_at >= ? ORDER BY created_at DESC",
+      uid,
+      since,
+    );
+
+  // 合并全部属于该身份的曝光源（不再「有 1 条 user_push_logs 就切断历史 digests 回落」）：
+  // - 自建站哨兵 (userId=0)：digests ∪ push_log(ok=1) ∪ user_exposures(0)（不读其他用户的 user_push_logs）；
+  // - 公开站登录用户：user_push_logs(userId, ok=1) ∪ user_exposures(userId)；
+  // - 自建站登录用户 (allowDigestFallback=true)：在上述个人曝光基础上并入全站 digests / push_log / user_exposures(0)。
+  const logs = isSelfhost(userId)
+    ? [...recentDigests(), ...recentGlobalPushLogs(), ...recentUserExposures(SELFHOST_USER_ID)]
+    : [
+        ...recentUserPushLogs(userId),
+        ...recentUserExposures(userId),
+        ...(allowDigestFallback ? [...recentDigests(), ...recentGlobalPushLogs(), ...recentUserExposures(SELFHOST_USER_ID)] : []),
+      ];
+  if (logs.length > 1) {
+    logs.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
+  }
 
   // 按条目去重曝光：同一条目同时进入 instant + daily 等多次推送时，用户行为表仅存 1 份状态，
   // 若逐条重复累加会把单次行为放大成 2×/3×；同日优先保留批长更大的记录（如日报位置分布），跨日保留较新记录（logs 已倒序）。
@@ -383,12 +687,28 @@ function computePreferenceProfile(userId: number, now: number, allowDigestFallba
       }
     });
   }
-  if (exposureByItem.size < MIN_EXPOSURE_ITEMS) return emptyProfile();
+  // 先核对条目在 items 中仍然真实存在且带有效分类，再判 20 条去重曝光冷启动门槛：
+  // 防止不存在的伪造 ID 或已被 retention 清理掉的历史 ID 虚增 exposureCount、击穿冷启动保护。
+  const rawIds = [...exposureByItem.keys()];
+  const features = loadItemFeatures(rawIds);
+  const exposures = [...exposureByItem.values()].filter((e) => Boolean(features.get(e.itemId)?.category));
+  const exposureCount = exposures.length;
+  if (exposureCount < MIN_EXPOSURE_ITEMS) {
+    // 冷启动阶段仍统计已曝光条目的真实有效互动权重，避免面板与 /prefs 误显示 0.00 / 0.5
+    let totalActivity = 0;
+    if (exposureCount > 0) {
+      const coldIds = exposures.map((e) => e.itemId);
+      const coldBehaviors = loadBehaviorEvidence(userId, coldIds, now, isSelfhost(userId) || allowDigestFallback);
+      for (const exposure of exposures) {
+        const ev = coldBehaviors.get(exposure.itemId);
+        if (ev) totalActivity += ev.pos + ev.neg;
+      }
+    }
+    return makeInactiveProfile(manualOverrides, { exposureCount, totalActivity }, "cold_start");
+  }
 
-  const exposures = [...exposureByItem.values()];
-  const ids = [...exposureByItem.keys()];
+  const ids = exposures.map((e) => e.itemId);
   const behaviors = loadBehaviorEvidence(userId, ids, now, isSelfhost(userId) || allowDigestFallback);
-  const features = loadItemFeatures(ids);
 
   const catStats = new Map<string, BucketAcc>();
   const clusterStats = new Map<string, BucketAcc>();
@@ -442,7 +762,10 @@ function computePreferenceProfile(userId: number, now: number, allowDigestFallba
     }
   }
 
-  if (totalExp <= 0 || totalPos + totalNeg < MIN_TOTAL_ACTIVITY) return emptyProfile();
+  const totalActivity = totalPos + totalNeg;
+  if (totalExp <= 0 || totalActivity < MIN_TOTAL_ACTIVITY) {
+    return makeInactiveProfile(manualOverrides, { exposureCount, totalActivity }, "no_activity");
+  }
 
   const hasPos = totalPos > 1e-9;
   const hasNeg = totalNeg > 1e-9;
@@ -569,30 +892,54 @@ function computePreferenceProfile(userId: number, now: number, allowDigestFallba
     minBaseDelta < -1e-6;
   const hasCatDiff = hasCatSpread || hasCatVsUnestimated || hasSolePureNegCat;
   const hasAnySignal = hasCatDiff || kindLogRatio.size > 0 || obtainLogRatio.size > 0 || sourceClusterGates.size > 0;
-  if (!hasAnySignal) return emptyProfile();
+  if (!hasAnySignal) {
+    return makeInactiveProfile(manualOverrides, { exposureCount, totalActivity }, "no_spread");
+  }
 
-  const categoryMultipliers = new Map<string, number>();
+  const autoCategoryMultipliers = new Map<string, number>();
   const categoryLogRatio = new Map<string, number>();
   if (hasCatDiff) {
     for (const [category, est] of catEstimates) {
       const totalDelta = est.baseDelta + est.ucbBonus;
       // 已独立估计的细分类必须保留键（含 0 值），防止 scoreItemMultiplier 在 |totalDelta| <= 1e-6 时静默回落到 clusterLogRatio
       categoryLogRatio.set(category, Math.abs(totalDelta) > 1e-6 ? totalDelta : 0);
-      if (Math.abs(est.mult - 1) > 1e-6) categoryMultipliers.set(category, est.mult);
+      if (Math.abs(est.mult - 1) > 1e-6) autoCategoryMultipliers.set(category, est.mult);
     }
   } else {
     // 分类维无基础区分度时清空簇偏好，避免单类 UCB 或全员等值负项把 kind/obtain 权重稀释 75%
     clusterLogRatio.clear();
   }
 
+  // 合并自动分类倍率与可选手动分类微调：无手动干预时与纯自动逐位一致
+  const categoryMultipliers = new Map<string, number>();
+  for (const category of new Set([...autoCategoryMultipliers.keys(), ...manualOverrides.keys()])) {
+    const auto = autoCategoryMultipliers.get(category) ?? 1;
+    const manual = manualOverrides.get(category);
+    const effective =
+      manual === undefined
+        ? auto
+        : Math.min(COMBINED_MAX_MULTIPLIER, Math.max(COMBINED_MIN_MULTIPLIER, auto * manual));
+    if (Math.abs(effective - 1) > 1e-6) categoryMultipliers.set(category, effective);
+  }
+
   return {
     active: true,
+    bayesianActive: true,
     categoryMultipliers,
+    autoCategoryMultipliers,
+    manualOverrides,
     categoryLogRatio,
     clusterLogRatio,
     kindLogRatio,
     obtainLogRatio,
     sourceClusterGates,
+    meta: {
+      exposureCount,
+      minExposures: MIN_EXPOSURE_ITEMS,
+      totalActivity: Math.round(totalActivity * 100) / 100,
+      minActivity: MIN_TOTAL_ACTIVITY,
+      reason: "ok",
+    },
   };
 }
 
@@ -629,10 +976,10 @@ type BehaviorEvidence = {
  */
 const ITEM_BEHAVIOR_SQL = `SELECT id AS item_id, starred, liked,
         CASE WHEN status = 'ignored' THEN NULL ELSE opened_at END AS opened_at,
-        CASE WHEN status = 'ignored' AND ignored_at IS NOT NULL THEN 1 ELSE 0 END AS hidden,
+        CASE WHEN status = 'ignored' AND ignored_at IS NOT NULL AND ignored_by IS NOT 'ai' THEN 1 ELSE 0 END AS hidden,
         CASE WHEN starred = 1 THEN COALESCE(starred_at, opened_at, read_at, first_seen_at) ELSE NULL END AS starred_at,
         CASE WHEN liked = 1 THEN COALESCE(liked_at, opened_at, read_at, first_seen_at) ELSE NULL END AS liked_at,
-        CASE WHEN status = 'ignored' THEN ignored_at ELSE NULL END AS hidden_at,
+        CASE WHEN status = 'ignored' AND ignored_by IS NOT 'ai' THEN ignored_at ELSE NULL END AS hidden_at,
         NULL AS fallback_at
    FROM items WHERE id IN`;
 
@@ -770,76 +1117,113 @@ export type PersonalizeKey = {
   score: number;
 };
 
+/** 供 scoreItemMultiplier / reorder* 接收的兼容类型（允许测试构造不含新扩展字段的精简 Profile）。 */
+export type PreferenceProfileInput = Omit<
+  PreferenceProfile,
+  "bayesianActive" | "autoCategoryMultipliers" | "manualOverrides" | "meta"
+> &
+  Partial<Pick<PreferenceProfile, "bayesianActive" | "autoCategoryMultipliers" | "manualOverrides" | "meta">>;
+
 function isPreferenceProfile(
-  input: ReadonlyMap<string, number> | PreferenceProfile,
-): input is PreferenceProfile {
+  input: ReadonlyMap<string, number> | PreferenceProfileInput,
+): input is PreferenceProfileInput {
   return !(input instanceof Map);
 }
 
 /**
- * 计算单条候选在用户 PreferenceProfile 下的综合倍率（含多因子融合与来源×簇门控，区间 [0.80, 1.15]）。
+ * 计算单条候选在用户 PreferenceProfile 下的综合倍率：
+ * - 无手动分类微调时：纯自动多因子融合 + 来源×簇门控，区间 [0.80, 1.15]；
+ * - 存在手动分类微调时：在自动倍率上叠乘手动微调并钳制在 [0.65, 1.35]。
  */
 export function scoreItemMultiplier(
-  profile: PreferenceProfile,
+  profile: PreferenceProfileInput,
   item: Omit<PersonalizeKey, "score">,
 ): number {
   if (!profile.active) return 1;
-  const cluster = clusterOfCategory(item.category);
+  let autoMult = 1;
+  const useBayesian = profile.bayesianActive ?? profile.active;
+  if (useBayesian) {
+    const cluster = clusterOfCategory(item.category);
 
-  const hasCatDim = profile.categoryLogRatio.size > 0 || profile.clusterLogRatio.size > 0;
-  const hasKindDim = profile.kindLogRatio.size > 0;
-  const hasObtainDim = profile.obtainLogRatio.size > 0;
+    const hasCatDim = profile.categoryLogRatio.size > 0 || profile.clusterLogRatio.size > 0;
+    const hasKindDim = profile.kindLogRatio.size > 0;
+    const hasObtainDim = profile.obtainLogRatio.size > 0;
 
-  let weightSum = 0;
-  let deltaSum = 0;
+    let weightSum = 0;
+    let deltaSum = 0;
 
-  // 同一次请求内所有候选必须共享同一套活跃维度分母，避免缺失 category/kind 的条目在剩余维度上被放大权重
-  if (hasCatDim) {
-    weightSum += WEIGHT_CATEGORY;
-    let catEll = 0;
-    if (item.category) {
-      // 显式用 has() 区分「已独立估计且净偏好为 0」与「未在历史曝光中估计，需继承同簇偏好」
-      if (profile.categoryLogRatio.has(item.category)) {
-        catEll = profile.categoryLogRatio.get(item.category)!;
-      } else if (cluster && profile.clusterLogRatio.has(cluster)) {
-        catEll = profile.clusterLogRatio.get(cluster)!;
+    // 同一次请求内所有候选必须共享同一套活跃维度分母，避免缺失 category/kind 的条目在剩余维度上被放大权重
+    if (hasCatDim) {
+      weightSum += WEIGHT_CATEGORY;
+      let catEll = 0;
+      if (item.category) {
+        // 显式用 has() 区分「已独立估计且净偏好为 0」与「未在历史曝光中估计，需继承同簇偏好」
+        if (profile.categoryLogRatio.has(item.category)) {
+          catEll = profile.categoryLogRatio.get(item.category)!;
+        } else if (cluster && profile.clusterLogRatio.has(cluster)) {
+          catEll = profile.clusterLogRatio.get(cluster)!;
+        }
       }
+      deltaSum += WEIGHT_CATEGORY * catEll;
     }
-    deltaSum += WEIGHT_CATEGORY * catEll;
-  }
-  if (hasKindDim) {
-    weightSum += WEIGHT_KIND;
-    deltaSum += WEIGHT_KIND * (item.kind ? (profile.kindLogRatio.get(item.kind) ?? 0) : 0);
-  }
-  if (hasObtainDim) {
-    weightSum += WEIGHT_OBTAIN;
-    deltaSum += WEIGHT_OBTAIN * (item.obtain ? (profile.obtainLogRatio.get(item.obtain) ?? 0) : 0);
+    if (hasKindDim) {
+      weightSum += WEIGHT_KIND;
+      deltaSum += WEIGHT_KIND * (item.kind ? (profile.kindLogRatio.get(item.kind) ?? 0) : 0);
+    }
+    if (hasObtainDim) {
+      weightSum += WEIGHT_OBTAIN;
+      deltaSum += WEIGHT_OBTAIN * (item.obtain ? (profile.obtainLogRatio.get(item.obtain) ?? 0) : 0);
+    }
+
+    const blendedDelta = weightSum > 0 ? deltaSum / weightSum : 0;
+    const factor = clampMultiplier(1 + FACTOR_SLOPE * blendedDelta, MIN_MULTIPLIER);
+    const gate = item.source_id && cluster ? (profile.sourceClusterGates.get(gateMapKey(item.source_id, cluster)) ?? 1) : 1;
+    autoMult = clampMultiplier(factor * gate, MIN_TOTAL_MULTIPLIER);
   }
 
-  const blendedDelta = weightSum > 0 ? deltaSum / weightSum : 0;
-  const factor = clampMultiplier(1 + FACTOR_SLOPE * blendedDelta, MIN_MULTIPLIER);
-  const gate = item.source_id && cluster ? (profile.sourceClusterGates.get(gateMapKey(item.source_id, cluster)) ?? 1) : 1;
-  return clampMultiplier(factor * gate, MIN_TOTAL_MULTIPLIER);
+  const manual = item.category ? profile.manualOverrides?.get(item.category) : undefined;
+  if (manual === undefined) return autoMult;
+  return Math.min(COMBINED_MAX_MULTIPLIER, Math.max(COMBINED_MIN_MULTIPLIER, autoMult * manual));
 }
 
+/** 展示用倍率（保留两位小数，如 1.08）。 */
+export function formatPersonalMultiplier(multiplier: number): number {
+  return Math.round(multiplier * 100) / 100;
+}
+
+/** 展示用个性化加权分（保留一位小数，如 91.8；排序与前端展示取整均以此为统一口径）。 */
+export function formatPersonalScore(score: number, multiplier: number): number {
+  return Math.round(score * multiplier * 10) / 10;
+}
+
+export type PersonalizedEntry<T> = {
+  item: T;
+  personalScore: number;
+  personalMultiplier: number;
+};
+
 /**
- * 按 score × 偏好倍率稳定重排，并在候选类别丰富时做温和贪心多样性打散。
+ * 按 score × 偏好倍率稳定重排，并返回每条的个性化分与倍率。
  *
- * - 兼容传入旧版 `ReadonlyMap<string, number>` 或完整 `PreferenceProfile`；
- * - 没有任何条目拿到 ≠ 1 的倍率时原样返回：守住「默认关闭 / 未登录 / 无行为逐条一致」红线；
- * - 多样性打散仅在传入 `PreferenceProfile`、`options.diversity !== false` 且候选包含 ≥ 3 个细分类时启用。
+ * - 即使单页内所有候选拿到同一倍率（或只有 1 条）不触发顺序变化，仍会忠实回传每条的
+ *   `personalMultiplier` 与 `personalScore`（例如按单一分类筛选时仍显示加权分）；
+ * - Profile 非激活时原样返回且倍率为 1。
  */
-export function reorderByPreference<T>(
+export function reorderWithPreference<T>(
   items: readonly T[],
-  preference: ReadonlyMap<string, number> | PreferenceProfile,
+  preference: ReadonlyMap<string, number> | PreferenceProfileInput,
   key: (item: T) => PersonalizeKey,
   options: { diversity?: boolean } = {},
-): T[] {
-  if (items.length < 2) return items.slice();
+): PersonalizedEntry<T>[] {
   const profile = isPreferenceProfile(preference) ? preference : null;
   const legacyMap = isPreferenceProfile(preference) ? null : preference;
-  if (profile && !profile.active) return items.slice();
-  if (legacyMap && legacyMap.size === 0) return items.slice();
+  const inactive = (profile && !profile.active) || (legacyMap !== null && legacyMap.size === 0);
+  if (inactive || items.length === 0) {
+    return items.map((item) => {
+      const info = key(item);
+      return { item, personalScore: formatPersonalScore(info.score, 1), personalMultiplier: 1 };
+    });
+  }
 
   const distinctCategories = new Set<string>();
   let minMult = Number.POSITIVE_INFINITY;
@@ -857,22 +1241,27 @@ export function reorderByPreference<T>(
       index,
       category: info.category ?? null,
       sourceId: info.source_id ?? null,
+      multiplier,
       value: info.score * multiplier,
+      personalScore: formatPersonalScore(info.score, multiplier),
+      personalMultiplier: formatPersonalMultiplier(multiplier),
     };
   });
 
-  // 全部候选拿到同一倍率（含全为 1.0 或全为 0.85）时无区分度，原样返回，不改原顺序也不触发多样性打散
-  if (maxMult - minMult <= 1e-9) return items.slice();
+  // 少于 2 条或全部候选拿到同一倍率时无区分度，保持原顺序也不触发多样性打散，但保留真实加权分
+  if (items.length < 2 || maxMult - minMult <= 1e-9) {
+    return weighted.map(({ item, personalScore, personalMultiplier }) => ({ item, personalScore, personalMultiplier }));
+  }
 
   const applyDiversity = Boolean(profile) && options.diversity !== false && distinctCategories.size >= DIVERSITY_MIN_CATEGORIES;
   if (!applyDiversity) {
     weighted.sort((a, b) => b.value - a.value || a.index - b.index);
-    return weighted.map((entry) => entry.item);
+    return weighted.map(({ item, personalScore, personalMultiplier }) => ({ item, personalScore, personalMultiplier }));
   }
 
   // 贪心多样性重排：每选入一条，同细分类/同来源后续候选施加有上限温和衰减，防热点刷屏
   const remaining = weighted.slice();
-  const result: T[] = [];
+  const result: PersonalizedEntry<T>[] = [];
   const catCounts = new Map<string, number>();
   const srcCounts = new Map<string, number>();
 
@@ -898,10 +1287,30 @@ export function reorderByPreference<T>(
       }
     }
     const chosen = remaining.splice(bestIdx, 1)[0]!;
-    result.push(chosen.item);
+    result.push({
+      item: chosen.item,
+      personalScore: chosen.personalScore,
+      personalMultiplier: chosen.personalMultiplier,
+    });
     if (chosen.category) catCounts.set(chosen.category, (catCounts.get(chosen.category) ?? 0) + 1);
     if (chosen.sourceId) srcCounts.set(chosen.sourceId, (srcCounts.get(chosen.sourceId) ?? 0) + 1);
   }
 
   return result;
+}
+
+/**
+ * 按 score × 偏好倍率稳定重排，并在候选类别丰富时做温和贪心多样性打散。
+ *
+ * - 兼容传入旧版 `ReadonlyMap<string, number>` 或完整 `PreferenceProfile`；
+ * - 没有任何条目拿到 ≠ 1 的倍率时原样返回：守住「默认关闭 / 未登录 / 无行为逐条一致」红线；
+ * - 多样性打散仅在传入 `PreferenceProfile`、`options.diversity !== false` 且候选包含 ≥ 3 个细分类时启用。
+ */
+export function reorderByPreference<T>(
+  items: readonly T[],
+  preference: ReadonlyMap<string, number> | PreferenceProfileInput,
+  key: (item: T) => PersonalizeKey,
+  options: { diversity?: boolean } = {},
+): T[] {
+  return reorderWithPreference(items, preference, key, options).map((entry) => entry.item);
 }

@@ -7,6 +7,7 @@ import { getPushSettings, passesPushFilters, sourceLabel } from "./push.ts";
 import { sendTelegram } from "./telegram.ts";
 import { buildBatchFooterKeyboard, telegramBotEnabled } from "./telegram-bot.ts";
 import { buildHotReport } from "./hot.ts";
+import { buildPreferenceProfile, reorderByPreference, SELFHOST_USER_ID } from "./personalize.ts";
 export { sendTelegram };
 export type DigestItem = {
   id: number;
@@ -124,13 +125,18 @@ export function pickDaily(date = new Date(), topN = config.dailyTopN): DigestIte
   });
 
   const hasSignal = (r: DigestItem) => aiKeepMap.get(r.id) === true || hasValueSignal(r.title, r.kind);
+  const rankForSelfhost = (candidates: DigestItem[]): DigestItem[] => {
+    if (isPublicSite) return candidates;
+    const profile = buildPreferenceProfile(SELFHOST_USER_ID, date.getTime(), true);
+    return profile.active ? reorderByPreference(candidates, profile, (r) => r) : candidates;
+  };
   const strictRaw = fresh.filter((r) => r.score >= MIN_DIGEST_SCORE && hasSignal(r) && !isNoiseTitle(r.title));
   const strict = dedupeByTitle(strictRaw, pushed.seeds);
-  if (strict.length >= Math.min(6, topN)) return strict.slice(0, topN);
+  if (strict.length >= Math.min(6, topN)) return rankForSelfhost(strict).slice(0, topN);
 
   const relaxedRaw = fresh.filter((r) => hasSignal(r) && !isNoiseTitle(r.title) && r.score >= MIN_DIGEST_SCORE - 10);
   const relaxed = dedupeByTitle(relaxedRaw, pushed.seeds);
-  return relaxed.slice(0, topN);
+  return rankForSelfhost(relaxed).slice(0, topN);
 }
 const MIN_DIGEST_SCORE = 55;
 

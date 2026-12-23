@@ -25,6 +25,8 @@ export type RetentionSettings = {
   ignoredDays: number;
   /** 推送日志保留天数 */
   pushLogDays: number;
+  /** 个性化独立曝光记录保留天数（默认 60 天，与 personalize.ts 曝光窗口对齐，与 pushLogDays 解耦） */
+  exposureDays: number;
   /** 每日精选保留天数 */
   digestDays: number;
   /** 采集运行记录（runs 表）保留天数：50+ 源 × 90s~1h 间隔，一天几千行 */
@@ -41,6 +43,8 @@ export const DEFAULT_RETENTION: RetentionSettings = {
   ignoredDays: 14,
   /** 推送日志保留天数（默认 60 天，与 personalize.ts 的 60 天曝光窗口对齐） */
   pushLogDays: 60,
+  /** 个性化独立曝光记录保留天数（默认 60 天；调短推送日志保留天数时不会误删画像曝光） */
+  exposureDays: 60,
   digestDays: 90,
   /** 运行记录留 30 天：够回溯「哪个源什么时候出错」，又不至于一年攒百万行 */
   runDays: 30,
@@ -67,6 +71,7 @@ export function getRetention(): RetentionSettings {
       keptDays: numOr(raw.keptDays, DEFAULT_RETENTION.keptDays, 1, 3650),
       ignoredDays: numOr(raw.ignoredDays, DEFAULT_RETENTION.ignoredDays, 1, 3650),
       pushLogDays: numOr(raw.pushLogDays, DEFAULT_RETENTION.pushLogDays, 1, 3650),
+      exposureDays: numOr(raw.exposureDays, DEFAULT_RETENTION.exposureDays, 1, 3650),
       digestDays: numOr(raw.digestDays, DEFAULT_RETENTION.digestDays, 1, 3650),
       runDays: numOr(raw.runDays, DEFAULT_RETENTION.runDays, 1, 3650),
       cacheDays: numOr(raw.cacheDays, DEFAULT_RETENTION.cacheDays, 1, 3650),
@@ -84,6 +89,7 @@ export function saveRetention(patch: Partial<RetentionSettings>): RetentionSetti
     keptDays: numOr(patch.keptDays ?? cur.keptDays, cur.keptDays, 1, 3650),
     ignoredDays: numOr(patch.ignoredDays ?? cur.ignoredDays, cur.ignoredDays, 1, 3650),
     pushLogDays: numOr(patch.pushLogDays ?? cur.pushLogDays, cur.pushLogDays, 1, 3650),
+    exposureDays: numOr(patch.exposureDays ?? cur.exposureDays, cur.exposureDays, 1, 3650),
     digestDays: numOr(patch.digestDays ?? cur.digestDays, cur.digestDays, 1, 3650),
     runDays: numOr(patch.runDays ?? cur.runDays, cur.runDays, 1, 3650),
     cacheDays: numOr(patch.cacheDays ?? cur.cacheDays, cur.cacheDays, 1, 3650),
@@ -246,6 +252,14 @@ function buildCleanupPlans(cfg: RetentionSettings, iso: (days: number) => string
       label: "个人推送日志",
       sql: "DELETE FROM user_push_logs WHERE created_at < ?",
       params: [iso(cfg.pushLogDays)],
+    },
+    {
+      // 个性化独立曝光记录（Web 浏览曝光 / 外部 Bot 上报曝光）：使用独立 exposureDays（默认 60 天），
+      // 与 pushLogDays 解耦，避免把推送日志保留期调成 1 天时把 60 天画像曝光一并清空
+      label: "个性化曝光记录",
+      sql: "DELETE FROM user_exposures WHERE created_at < ?",
+      params: [iso(cfg.exposureDays)],
+      slice: true,
     },
     // 这里刻意不清理 user_push_deliveries：它不是日志，而是「这个人推过这条没有」的去重记忆。
     // user-push.ts 的候选查询用 `d.status = 'sent'` 判断跳过，全程没有任何时间窗；

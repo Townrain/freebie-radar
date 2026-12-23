@@ -209,6 +209,7 @@ export const EN_OPS: Record<string, string> = {
   "AI 判福利": "AI-approved freebies",
   "手动关闭": "Manually dismissed",
   "推送日志": "Push logs",
+  "个性化曝光": "Personalization exposures",
   "每日精选": "Daily digest",
   "运行记录": "Run history",
   "外部检索缓存": "External search cache",

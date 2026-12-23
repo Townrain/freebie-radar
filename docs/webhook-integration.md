@@ -54,12 +54,14 @@ WxPusher 需要把 `appToken` 填进「校验密钥」字段（模板中的 `{{s
 2. 连端点（出站轮询，我不需要公网 IP）
    GET {BASE_URL}/api/bot/items?limit=20&since=<上次成功处理的 published_at>
    Header: Authorization: Bearer <BOT_TOKEN>
-   参数：limit 1–100（默认 20）；since 为 ISO 时间，增量拉取用；after 为 id 游标，按 id 倒序翻历史，可与 since 叠加。
-   响应：{"items":[...],"next_cursor":118,"has_more":true}；每条只含 12 个字段：id, title, url, category, obtain, score, expires_at, image_url, codes, ai_reason, source, published_at。
-   站点已用与推送引擎相同的规则完成屏蔽词、标题去重、AI 验真、价格/形态/分类筛选，拿到即可直接渲染，不要另起一套过滤。
+   参数：limit 1–100（默认 20）；since 为 ISO 时间，增量拉取用；after 仅 sort=id 可用（id 倒序游标）；sort=score 时改用 offset 翻页（返回 next_offset）。
+   个性化：加 personal=1 额外返回 personal_score / personal_multiplier（不改原始 score）与顶层 personal_active；日报选条用 sort=score&personal=1。
+   响应：{"items":[...],"next_cursor":118,"has_more":true}；默认每条 12 个字段（personal=1 为 14 个），站点已用与推送引擎相同的规则完成屏蔽词、标题去重、AI 验真、价格/形态/分类筛选，拿到即可直接渲染，不要另起一套过滤。
 
-3. 消费与游标
+3. 消费、游标与曝光回传
    - 按 title / url / codes / ai_reason 渲染成我常用的渠道消息，兑换码和截止时间优先展示；
+   - 发完日报或即时推送后，调 POST {BASE_URL}/api/bot/exposures 上报 {"kind":"daily","itemIds":[...]}（写独立曝光表，不要改库或写 user_push_logs）；
+   - 查询当前偏好画像调 GET {BASE_URL}/api/bot/preferences；同步聊天内收藏/点赞/不想看调 POST {BASE_URL}/api/bot/feedback；
    - 只有整页成功处理完才把 since 推进到本轮最大的 published_at（at-least-once，不因中断丢条目）；
    - 网络异常或 5xx 退避重试，绝不提前推进游标；
    - 轮换 token 后旧 token 立即失效，把新 token 写回配置再重启任务。

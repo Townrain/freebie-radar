@@ -19,6 +19,18 @@ export function botFeedUrl(baseUrl: string): string {
   return `${rootOf(baseUrl)}/api/bot/items`;
 }
 
+export function botExposuresUrl(baseUrl: string): string {
+  return `${rootOf(baseUrl)}/api/bot/exposures`;
+}
+
+export function botPreferencesUrl(baseUrl: string): string {
+  return `${rootOf(baseUrl)}/api/bot/preferences`;
+}
+
+export function botFeedbackUrl(baseUrl: string): string {
+  return `${rootOf(baseUrl)}/api/bot/feedback`;
+}
+
 export function botWsUrl(baseUrl: string): string {
   return `${rootOf(baseUrl)}/api/push/ws`;
 }
@@ -47,11 +59,14 @@ export function buildBotAccessPrompt(baseUrl: string, channelType: WebhookChanne
     t("2. 拉取条目（出站轮询，我不需要公网 IP）"),
     `   GET ${botFeedUrl(root)}?limit=20&since=${t("上次成功处理的 published_at")}`,
     "   Header: Authorization: Bearer <BOT_TOKEN>",
-    t("   参数：limit 1–100（默认 20）；since 为 ISO 时间做增量；after 为 id 游标，可与 since 叠加。"),
-    t("   响应：{\"items\":[...],\"next_cursor\":118,\"has_more\":true}；每条 12 个字段，站点已按推送规则完成筛选，拿到直接渲染。"),
+    t("   参数：limit 1–100（默认 20）；since 为 ISO 时间做增量；after 仅 sort=id 可用（id 游标），sort=score 改用 offset / next_offset 翻页。"),
+    t("   个性化扩展：加 personal=1 返回 personal_score / personal_multiplier（不改原始 score）；做日报选条可加 sort=score&personal=1 按雷达个性化重排。"),
+    t("   响应：{\"items\":[...],\"next_cursor\":118,\"has_more\":true}；默认每条 12 个字段（personal=1 为 14 个），站点已按推送规则完成筛选，拿到直接渲染。"),
     "",
     t("3. 消费与游标"),
     t("   - 按 title / url / codes / ai_reason 渲染成我的渠道消息，兑换码和截止时间优先展示；"),
+    t("   - 发完日报或即时推送后，调 POST /api/bot/exposures 上报 {\"kind\":\"daily\",\"itemIds\":[...]}，让雷达个性化持续学习（不要直接改数据库或写 user_push_logs）；"),
+    t("   - 需要查看当前偏好画像可调 GET /api/bot/preferences；需要回传收藏/点赞/不想看可调 POST /api/bot/feedback；"),
     t("   - 只有整页成功处理完才把 since 推进到本轮最大的 published_at（at-least-once，不因中断丢条目）；"),
     t("   - 网络异常或 5xx 退避重试，绝不提前推进游标；"),
     t("   - 轮换 token 后旧 token 立即失效，把新 token 写回配置再重启任务；"),

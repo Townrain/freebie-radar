@@ -205,21 +205,33 @@ export function renderPrefsPanel(now = Date.now()): { text: string; replyMarkup:
 
   if (!profile.active) {
     lines.push("状态：冷启动中（未激活）");
-    lines.push("说明：最近 60 天去重曝光需满 20 条，且衰减后有效互动 ≥ 0.5 才会生效。");
-    lines.push("提示：直接在推送消息下方点 👍 / ⭐ / 🚫 即可快速积累偏好。");
+    lines.push(
+      `说明：最近 60 天去重曝光需满 ${profile.meta.minExposures} 条（当前 ${profile.meta.exposureCount}），且衰减后有效互动 ≥ ${profile.meta.minActivity}（当前 ${profile.meta.totalActivity}）才会自动生效。`,
+    );
+    lines.push("提示：直接在推送消息下方点 👍 / ⭐ / 🚫，或在网页偏好面板中设置手动微调。");
   } else {
-    lines.push("状态：已激活");
+    const modeLabel =
+      profile.bayesianActive && profile.manualOverrides.size > 0
+        ? "（自动 + 手动微调）"
+        : !profile.bayesianActive && profile.manualOverrides.size > 0
+          ? "（仅手动微调，自动画像积累中）"
+          : "";
+    lines.push(`状态：已激活${modeLabel}`);
     const entries = [...profile.categoryMultipliers.entries()];
     const boosted = entries.filter(([, v]) => v > 1.005).sort((a, b) => b[1] - a[1]).slice(0, 5);
     const lowered = entries.filter(([, v]) => v < 0.995).sort((a, b) => a[1] - b[1]).slice(0, 5);
+    const formatCat = (cat: string, mul: number) => {
+      const manual = profile.manualOverrides.get(cat);
+      return `• ${cat}  ×${mul.toFixed(2)}${manual !== undefined ? `（手动 ×${manual.toFixed(2)}）` : ""}`;
+    };
 
     if (boosted.length) {
       lines.push("", "📈 偏爱分类：");
-      for (const [cat, mul] of boosted) lines.push("• " + cat + "  ×" + mul.toFixed(2));
+      for (const [cat, mul] of boosted) lines.push(formatCat(cat, mul));
     }
     if (lowered.length) {
       lines.push("", "📉 降权分类：");
-      for (const [cat, mul] of lowered) lines.push("• " + cat + "  ×" + mul.toFixed(2));
+      for (const [cat, mul] of lowered) lines.push(formatCat(cat, mul));
     }
     const gates = [...profile.sourceClusterGates.entries()]
       .filter(([, gate]) => gate < 0.995)

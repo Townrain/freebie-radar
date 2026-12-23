@@ -23,6 +23,10 @@ export type Item = {
   matched: string[];
   blockedBy?: string | null;
   score: number;
+  /** 仅在开启个性化排序且偏好激活时返回：个性化加权分（保留一位小数），不修改原始 score */
+  personalScore?: number;
+  /** 仅在开启个性化排序且偏好激活时返回：综合偏好倍率（保留两位小数） */
+  personalMultiplier?: number;
   expires_at: string | null;
   published_at: string | null;
   pushed_at: string | null;
@@ -39,6 +43,47 @@ export type Item = {
   /** 同一福利被多少个源报道（1 = 只有这一条） */
   dupCount?: number;
   manualClassification?: { category: string | null; kind: string | null; note: string; updated_at: string } | null;
+};
+
+export type FeedPersonalMeta = {
+  active: boolean;
+  bayesianActive: boolean;
+  reason: "ok" | "manual_only" | "cold_start" | "no_activity" | "no_spread";
+  exposureCount: number;
+  minExposures: number;
+  totalActivity: number;
+  minActivity: number;
+  manualCount: number;
+};
+
+export type PreferenceSnapshot = {
+  active: boolean;
+  bayesianActive: boolean;
+  reason: "ok" | "manual_only" | "cold_start" | "no_activity" | "no_spread";
+  exposureCount: number;
+  minExposures: number;
+  totalActivity: number;
+  minActivity: number;
+  bounds: {
+    autoMin: number;
+    autoMax: number;
+    manualMin: number;
+    manualMax: number;
+    combinedMin: number;
+    combinedMax: number;
+  };
+  categories: Array<{
+    category: string;
+    auto: number;
+    manual: number | null;
+    effective: number;
+  }>;
+  manualOverrides: Record<string, number>;
+  sourceClusterGates: Array<{
+    sourceId: string;
+    cluster: string;
+    gate: number;
+  }>;
 };
 
 export type Stats = {
@@ -365,6 +410,7 @@ export type RetentionSettings = {
   keptDays: number;
   ignoredDays: number;
   pushLogDays: number;
+  exposureDays: number;
   digestDays: number;
   runDays: number;
   cacheDays: number;

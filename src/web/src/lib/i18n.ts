@@ -22,6 +22,7 @@ import { EN_OPS } from "./i18n/en/ops.ts";
 import { EN_AI } from "./i18n/en/ai.ts";
 import { EN_USERPUSH } from "./i18n/en/userpush.ts";
 import { EN_BOTACCESS } from "./i18n/en/botaccess.ts";
+import { EN_PREFS } from "./i18n/en/prefs.ts";
 import { EN_EXTERNAL } from "./i18n/en/external.ts";
 import { EN_CHANNELS } from "./i18n/en/channels.ts";
 import { EN_TOUR } from "./i18n/en/tour.ts";
@@ -49,6 +50,7 @@ const EN: Record<string, string> = {
   ...EN_AI,
   ...EN_USERPUSH,
   ...EN_BOTACCESS,
+  ...EN_PREFS,
   ...EN_EXTERNAL,
   ...EN_CHANNELS,
   ...EN_TOUR,

@@ -2,7 +2,7 @@ import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { Hono } from "hono";
 import { applyChannelQuery } from "../src/shared/channel-query.ts";
-import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedPolicyLabels, personalizeQueryFlag, personalStateAvailable, personalStateWritePath, readFeedState, writeFeedSearch, type FeedState } from "../src/web/src/lib/feedQuery.ts";
+import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedPolicyLabels, personalPreferencePaths, personalizeQueryFlag, personalStateAvailable, personalStateWritePath, readFeedState, writeFeedSearch, type FeedState } from "../src/web/src/lib/feedQuery.ts";
 import { configurationBase, configurationScope, readTab, readWorkspaceScope, tabUrl } from "../src/web/src/lib/navigation.ts";
 
 const state = (patch: Partial<FeedState> = {}): FeedState => ({ ...DEFAULT_FEED_STATE, categories: [], ...patch });
@@ -151,4 +151,6 @@ test("个人状态的写入落点必须与读取口径一致", () => {
   assert.equal(personalStateWritePath(true).batch, "/api/me/items/batch");
   assert.equal(personalStateWritePath(false).item(7), "/api/self/items/7");
   assert.equal(personalStateWritePath(false).batch, "/api/self/items/batch");
+  assert.deepEqual(personalPreferencePaths(true), { preferences: "/api/me/preferences", exposures: "/api/me/exposures" });
+  assert.deepEqual(personalPreferencePaths(false), { preferences: "/api/self/preferences", exposures: "/api/self/exposures" });
 });

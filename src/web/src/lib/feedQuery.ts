@@ -241,6 +241,13 @@ export function personalStateWritePath(loggedIn: boolean): { item: (id: number) 
     : { item: (id: number) => `/api/self/items/${id}`, batch: "/api/self/items/batch" };
 }
 
+/** 个性化偏好与曝光上报的接口落点：与 personalStateWritePath 同源（已登录走 /api/me/*，自建未登录走 /api/self/*）。 */
+export function personalPreferencePaths(loggedIn: boolean): { preferences: string; exposures: string } {
+  return loggedIn
+    ? { preferences: "/api/me/preferences", exposures: "/api/me/exposures" }
+    : { preferences: "/api/self/preferences", exposures: "/api/self/exposures" };
+}
+
 /**
  * 筛选条里那几项「继承自频道」的默认标签（形态 / 方式 / 时间）。按**实际请求口径**算：
  * 配置加载失败时会降级成「全部收录」，此时不能继续显示原频道的「真福利 / 7天内」，否则用户会

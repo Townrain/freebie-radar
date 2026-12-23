@@ -12,7 +12,7 @@ import {
   Wand2,
 } from "lucide-react";
 import { t } from "../lib/i18n.ts";
-import { botFeedUrl, botWsUrl, buildBotAccessPrompt } from "../lib/botAccess.ts";
+import { botExposuresUrl, botFeedbackUrl, botFeedUrl, botPreferencesUrl, botWsUrl, buildBotAccessPrompt } from "../lib/botAccess.ts";
 import {
   WEBHOOK_CHANNEL_TYPES,
   isWebhookChannelType,
@@ -24,6 +24,7 @@ type BotTokenView = {
   id: number;
   name: string;
   tokenMask: string;
+  userId?: number | null;
   createdAt: string;
   revokedAt: string | null;
   revoked: boolean;
@@ -51,13 +52,14 @@ function AddressRow({ label, value, onCopy }: { label: string; value: string; on
   );
 }
 
-/** 极简 Bot 接入配置页：生成/复制 token、选渠道、复制提示词、显示 feed/WS 地址。 */
-export function BotAccessPanel() {
+/** 极简 Bot 接入配置页：生成/复制 token、绑定用户、选渠道、复制提示词、显示端点地址。 */
+export function BotAccessPanel({ isPublicSite = false }: { isPublicSite?: boolean }) {
   const [tokens, setTokens] = useState<BotTokenView[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [name, setName] = useState(t("我的个人 Bot"));
+  const [userIdInput, setUserIdInput] = useState("");
   const [channel, setChannel] = useState<WebhookChannelType>("generic");
   const [fresh, setFresh] = useState<{ token: string; action: "create" | "rotate" } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -66,6 +68,9 @@ export function BotAccessPanel() {
 
   const origin = typeof window === "undefined" ? "https://example.com" : window.location.origin;
   const feed = useMemo(() => botFeedUrl(origin), [origin]);
+  const exposures = useMemo(() => botExposuresUrl(origin), [origin]);
+  const preferences = useMemo(() => botPreferencesUrl(origin), [origin]);
+  const feedback = useMemo(() => botFeedbackUrl(origin), [origin]);
   const ws = useMemo(() => botWsUrl(origin), [origin]);
   const prompt = useMemo(() => buildBotAccessPrompt(origin, channel), [origin, channel]);
 
@@ -112,12 +117,25 @@ export function BotAccessPanel() {
   }, [notify]);
 
   const create = useCallback(async () => {
+    const trimmedUid = userIdInput.trim();
+    let parsedUserId: number | null = null;
+    if (trimmedUid) {
+      const n = /^\d+$/.test(trimmedUid) ? Number(trimmedUid) : NaN;
+      if (!Number.isSafeInteger(n) || n <= 0) {
+        notify(t("用户 ID 必须是正整数（自建单人留空即可）"));
+        return;
+      }
+      parsedUserId = n;
+    }
     setBusy("create");
     try {
       const res = await fetch("/api/admin/bot-tokens", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: name.trim() || t("我的个人 Bot") }),
+        body: JSON.stringify({
+          name: name.trim() || t("我的个人 Bot"),
+          ...(parsedUserId !== null ? { userId: parsedUserId } : {}),
+        }),
       });
       const data = (await res.json().catch(() => null)) as { token?: string; error?: string } | null;
       if (!res.ok || typeof data?.token !== "string") {
@@ -132,7 +150,7 @@ export function BotAccessPanel() {
     } finally {
       setBusy(null);
     }
-  }, [load, name, notify]);
+  }, [load, name, notify, userIdInput]);
 
   const rotate = useCallback(async (id: number) => {
     setBusy(`rotate-${id}`);
@@ -152,6 +170,46 @@ export function BotAccessPanel() {
       setBusy(null);
     }
   }, [load, notify]);
+
+  const rebindUser = useCallback(async (item: BotTokenView) => {
+    const initial = item.userId != null ? String(item.userId) : "";
+    const raw = window.prompt(
+      isPublicSite
+        ? t("输入要绑定的用户 ID（留空解绑，解绑后无法启用个性化与曝光回传）")
+        : t("输入要绑定的用户 ID（留空解绑，自建单人站留空自动走站长画像）"),
+      initial,
+    );
+    if (raw === null) return;
+    const trimmed = raw.trim();
+    let userId: number | null = null;
+    if (trimmed) {
+      const n = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+      if (!Number.isSafeInteger(n) || n <= 0) {
+        notify(t("用户 ID 必须是正整数（自建单人留空即可）"));
+        return;
+      }
+      userId = n;
+    }
+    setBusy(`bind-${item.id}`);
+    try {
+      const res = await fetch(`/api/admin/bot-tokens/${item.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ userId }),
+      });
+      const data = (await res.json().catch(() => null)) as { error?: string } | null;
+      if (!res.ok) {
+        notify(data?.error ?? t("改绑失败"));
+        return;
+      }
+      notify(userId !== null ? t("已绑定到用户 #{id}", { id: userId }) : t("已解除用户绑定"));
+      void load();
+    } catch {
+      notify(t("网络异常，改绑失败，请重试"));
+    } finally {
+      setBusy(null);
+    }
+  }, [isPublicSite, load, notify]);
 
   const revoke = useCallback(async (id: number) => {
     if (!window.confirm(t("撤销后旧 token 立即失效，继续吗？"))) return;
@@ -196,6 +254,14 @@ export function BotAccessPanel() {
             placeholder={t("我的个人 Bot")}
             className="min-w-[180px] flex-1 rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 text-[12px] text-ink-950 outline-none focus:border-accent"
           />
+          <input
+            value={userIdInput}
+            onChange={(e) => setUserIdInput(e.target.value)}
+            placeholder={t("绑定用户 ID（自建留空）")}
+            inputMode="numeric"
+            className="w-[175px] rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 text-[12px] text-ink-950 outline-none focus:border-accent"
+            title={t("公开站需要填对应登录用户 ID 以启用个性化与曝光回传；自建单人站留空自动走站长画像")}
+          />
           <button
             type="button"
             onClick={() => void create()}
@@ -231,11 +297,29 @@ export function BotAccessPanel() {
                   <div className="flex flex-wrap items-center gap-2 text-[12px] font-medium text-ink-900">
                     <span>{item.name || t("未命名")}</span>
                     <code className="font-mono text-ink-500">{item.tokenMask}</code>
+                    {item.userId != null ? (
+                      <span className="rounded bg-brand-subtle px-1.5 py-0.5 font-mono text-[11px] text-accent">
+                        {t("用户 #{id}", { id: item.userId })}
+                      </span>
+                    ) : (
+                      <span className="rounded bg-canvas px-1.5 py-0.5 text-[11px] text-ink-500">
+                        {isPublicSite ? t("未绑定（不可个性化）") : t("站长默认画像")}
+                      </span>
+                    )}
                     {item.revoked && <span className="rounded bg-ink-100 px-1.5 py-0.5 text-[11px] text-ink-500">{t("已撤销")}</span>}
                   </div>
                   <div className="mt-0.5 text-[11px] text-ink-500">{item.createdAt.replace("T", " ").slice(0, 19)}</div>
                 </div>
                 <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void rebindUser(item)}
+                    disabled={item.revoked}
+                    className="inline-flex items-center gap-1 rounded border border-ink-200 bg-surface px-2 py-1 text-[12px] font-medium text-ink-700 hover:bg-ink-100 disabled:opacity-40"
+                  >
+                    {busy === `bind-${item.id}` ? <Loader2 size={12} className="animate-spin" /> : null}
+                    {item.userId != null ? t("改绑/解绑") : t("绑定用户")}
+                  </button>
                   <button
                     type="button"
                     onClick={() => void rotate(item.id)}
@@ -297,10 +381,13 @@ export function BotAccessPanel() {
           <Link2 size={14} className="text-accent" /> {t("端点地址")}
         </div>
         <AddressRow label={t("Feed 地址")} value={feed} onCopy={() => void copy(feed)} />
+        <AddressRow label={t("曝光上报")} value={exposures} onCopy={() => void copy(exposures)} />
+        <AddressRow label={t("偏好查询")} value={preferences} onCopy={() => void copy(preferences)} />
+        <AddressRow label={t("反馈同步")} value={feedback} onCopy={() => void copy(feedback)} />
         <AddressRow label={t("WebSocket 地址")} value={ws} onCopy={() => void copy(ws)} />
         <p className="text-[12px] leading-relaxed text-ink-500">{t("/api/push/ws 只认登录会话 Cookie，不能用 bot token 连。")}</p>
         <div className="flex items-center gap-1.5 border-t border-ink-100 pt-3 text-[11px] text-ink-500">
-          <Check size={12} className="text-deal" /> {t("端点与提示词复用 224 / 225 的既有契约，本页不新增后端逻辑。")}
+          <Check size={12} className="text-deal" /> {t("拉取接口支持 ?sort=score&personal=1 输出雷达加权分；发送后调曝光接口回传，网页/日报/Bot 共用同一份画像。")}
         </div>
       </section>
 

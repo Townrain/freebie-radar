@@ -51,7 +51,7 @@ test("S4-2 資料保留清理：user_push_logs 照常清理，投递记录（去
   // R3-P1-1 之后 items 仍然在清单里（三条：过期非福利 / 过期福利 / AI 判噪硬删 + 一条软删）
   assert.deepEqual(
     [...new Set(tables)].sort(),
-    ["digests", "external_cache", "items", "push_log", "runs", "user_push_logs"],
+    ["digests", "external_cache", "items", "push_log", "runs", "user_exposures", "user_push_logs"],
   );
   assert.equal(tables.includes("user_push_deliveries"), false);
   // 把 pushLogDays 调到最小（1 天）也不会冒出来

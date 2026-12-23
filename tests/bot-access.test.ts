@@ -1,16 +1,30 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-const { botFeedUrl, botWsUrl, botTokenManageUrl, buildBotAccessPrompt } = await import("../src/web/src/lib/botAccess.ts");
+const {
+  botExposuresUrl,
+  botFeedbackUrl,
+  botFeedUrl,
+  botPreferencesUrl,
+  botWsUrl,
+  botTokenManageUrl,
+  buildBotAccessPrompt,
+} = await import("../src/web/src/lib/botAccess.ts");
 const { WEBHOOK_CHANNEL_TYPES } = await import("../src/shared/webhook-templates.ts");
 
 const BASE = "https://radar.example.com";
 
 test("bot 接入端点按站点地址生成，并去掉末尾斜杠", () => {
   assert.equal(botFeedUrl(BASE), `${BASE}/api/bot/items`);
+  assert.equal(botExposuresUrl(BASE), `${BASE}/api/bot/exposures`);
+  assert.equal(botPreferencesUrl(BASE), `${BASE}/api/bot/preferences`);
+  assert.equal(botFeedbackUrl(BASE), `${BASE}/api/bot/feedback`);
   assert.equal(botWsUrl(BASE), `${BASE}/api/push/ws`);
   assert.equal(botTokenManageUrl(BASE), `${BASE}/api/admin/bot-tokens`);
   assert.equal(botFeedUrl(`${BASE}/`), `${BASE}/api/bot/items`);
+  assert.equal(botExposuresUrl(`${BASE}//`), `${BASE}/api/bot/exposures`);
+  assert.equal(botPreferencesUrl(`${BASE}/`), `${BASE}/api/bot/preferences`);
+  assert.equal(botFeedbackUrl(`${BASE}/`), `${BASE}/api/bot/feedback`);
   assert.equal(botWsUrl(`${BASE}///`), `${BASE}/api/push/ws`);
 });
 

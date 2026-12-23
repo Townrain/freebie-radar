@@ -58,6 +58,9 @@ const REQUIRED: [string, string][] = [
   ["source_health", "consecutive_fails"],
   ["source_health", "first_fail_at"],
   ["source_health", "alerted_at"],
+  ["user_exposures", "item_ids"],
+  ["user_preference_overrides", "multiplier"],
+  ["bot_tokens", "user_id"],
 ];
 
 const columnsOf = (table: string): string[] =>

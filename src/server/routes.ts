@@ -14,13 +14,36 @@ import {
   type SqlValue,
 } from "./db.ts";
 import { randomToken, timingSafeEqualStr } from "./crypto.ts";
-import { authenticateBot, createBotToken, listBotTokens, revokeBotToken, rotateBotToken } from "./bot-token.ts";
+import {
+  authenticateBot,
+  createBotToken,
+  listBotTokens,
+  resolveBotTargetUserId,
+  revokeBotToken,
+  rotateBotToken,
+  updateBotTokenUser,
+} from "./bot-token.ts";
 import { listBotItems } from "./bot-items.ts";
 import { registerSecurity, registerPublicCache, limitUserAction, adminHostAllowed, clientAddress } from "./security.ts";
 import { generateInitialPassword, hashPassword, validateLocalUsername, validatePassword } from "./password.ts";
 import { reconcileSourceCategory, getSourceHints, getManualClassification } from "./source-settings.ts";
 import { getClassificationSettings, readClassificationAudit, saveClassificationSettings } from "./classification-settings.ts";
-import { buildPreferenceProfile, reorderByPreference, SELFHOST_USER_ID } from "./personalize.ts";
+import {
+  buildPreferenceProfile,
+  formatPersonalMultiplier,
+  formatPersonalScore,
+  MIN_EXPOSURE_ITEMS,
+  MIN_TOTAL_ACTIVITY,
+  PERSONALIZE_BOUNDS,
+  recordUserExposure,
+  reorderWithPreference,
+  resetManualOverrides,
+  saveManualOverrides,
+  scoreItemMultiplier,
+  SELFHOST_USER_ID,
+  serializePreferenceProfile,
+  type ExposureSource,
+} from "./personalize.ts";
 import { getChannels, getChannelsSnapshot, resetChannels, saveChannels } from "./channels.ts";
 import { DEFAULT_CHANNELS } from "../shared/channels.ts";
 import { contentSignals } from "./enrich/evidence.ts";
@@ -524,13 +547,13 @@ function writePersonalVisibility(
     return "ok";
   }
   // 关闭方向：只有 active → ignored 这一跳才算「用户亲手关的」（复验第 7 条）。
-  // 对已经 ignored 的条目再关一次（重试 / 双击）**不能改写原归因**，否则「AI 关闭项不能个人恢复」
-  // 可以用一次重复关闭绕过去（AI 的 'ai' 被改成 'user'，随后 restore 就放行）。
-  // COALESCE(?, ignored_by) 正是「只有本次是新的关闭才落 'user'」。
+  // 对已经 ignored 的条目再关一次（重试 / 双击 / Bot 重复 hide）直接幂等返回，绝不写 ignored_at
+  // 也不改写 ignored_by —— 否则既会把 AI 判噪关闭项污染成带 ignored_at 的用户负反馈，
+  // 也会把人工已关闭项的衰减时间刷新成当前时刻。
+  if (row.status === "ignored") return "ok";
   run(
-    "UPDATE items SET status = 'ignored', ignored_at = ?, ignored_by = COALESCE(?, ignored_by) WHERE id = ?",
+    "UPDATE items SET status = 'ignored', ignored_at = ?, ignored_by = 'user' WHERE id = ?",
     now,
-    row.status === "ignored" ? null : "user",
     itemId,
   );
   return "ok";
@@ -1658,7 +1681,9 @@ export function registerApi(app: Hono, options: { upgradeWebSocket?: UpgradeWebS
     // 公开站一律 404（不是 403）：不暴露这条路径存在，也不提供跨站写个人状态的入口。
     if (path.startsWith("/api/self/")) {
       if (siteMode !== "selfhost") return c.json({ error: "not found" }, 404);
-      if (!(method === "PATCH" || method === "POST")) return c.json({ error: "not found" }, 404);
+      if (!(method === "PATCH" || method === "POST" || (method === "GET" && path === "/api/self/preferences"))) {
+        return c.json({ error: "not found" }, 404);
+      }
       // 开了登录的自建站：已登录成员的状态在 user_item_states，items 全局列是「未登录的站长本人」。
       // 前端 personalStateWritePath(Boolean(me)) 对已登录用户走 /api/me/*，这里挡住手工调用，
       // 否则「站点配了 ADMIN_TOKEN 时成员改不了 items 全局列」这条管理边界会被这条新通道绕开。
@@ -1734,7 +1759,10 @@ export function registerApi(app: Hono, options: { upgradeWebSocket?: UpgradeWebS
     // 公开站未登录访客仍然不参与个性化（个人状态在 localStorage）。
     // 自建站开了登录时，匿名访客不是站长本人：用哨兵 0 会拿站长的收藏/关闭行为给他重排
     // （审查 R3-P2-1），所以与 globalStateHidden 同一判据 —— 状态不属于他就不要个性化。
-    const personalKey = scope.userId ?? (id.siteMode === "selfhost" && !viewer.hideGlobalState ? SELFHOST_USER_ID : null);
+    const personalKey =
+      scope.userId !== null
+        ? (id.personalSuspended ? null : scope.userId)
+        : (id.siteMode === "selfhost" && !viewer.hideGlobalState ? SELFHOST_USER_ID : null);
     // 曝光源跟着站点形态走：自建站跑全局日报、从不写 user_push_logs，
     // 即使开了登录也必须从 digests 取曝光，否则「开关亮着、顺序不动」。
     const personal = q.personal === "1" && effectiveSort === "score" && personalKey !== null
@@ -1842,6 +1870,19 @@ export function registerApi(app: Hono, options: { upgradeWebSocket?: UpgradeWebS
       ? get<{ n: number }>("SELECT COUNT(*) AS n FROM radar_list_reps")?.n ?? 0
       : get<{ n: number }>(`SELECT COUNT(*) AS n FROM items ${clause}`, ...listParams)?.n ?? 0;
 
+    const personalMeta = personal
+      ? {
+          active: personal.active,
+          bayesianActive: personal.bayesianActive,
+          reason: personal.meta.reason,
+          exposureCount: personal.meta.exposureCount,
+          minExposures: personal.meta.minExposures,
+          totalActivity: personal.meta.totalActivity,
+          minActivity: personal.meta.minActivity,
+          manualCount: personal.manualOverrides.size,
+        }
+      : undefined;
+
     if (!merge) {
       const rows = all<ItemRow>(
         `SELECT ${FEED_COLUMNS} FROM items ${clause} ORDER BY ${order} LIMIT ? OFFSET ?`,
@@ -1850,16 +1891,24 @@ export function registerApi(app: Hono, options: { upgradeWebSocket?: UpgradeWebS
         offset,
       );
       if (timing) timing.sqlMs = performance.now() - timing.start;
-      const ordered = personal ? reorderByPreference(rows, personal, (row) => row) : rows;
+      const ordered = personal
+        ? reorderWithPreference(rows, personal, (row) => row)
+        : rows.map((row) => ({ item: row, personalScore: row.score, personalMultiplier: 1 }));
       if (timing) timing.dedupeMs = performance.now() - timing.start - timing.sqlMs;
+      const attachPersonal = Boolean(personal?.active);
       const payload = {
         total: rawTotal,
         limit,
         offset,
+        ...(personalMeta ? { personal: personalMeta } : {}),
         items: applyUserStates(
-          ordered.map((r) => {
+          ordered.map(({ item: r, personalScore, personalMultiplier }) => {
             const hit = includeBlocked ? matchBlockRules(r, rules) : null;
-            return { ...shape(r, subKeywords, hit ? hit.pattern : null, viewer), dupCount: 1 };
+            return {
+              ...shape(r, subKeywords, hit ? hit.pattern : null, viewer),
+              dupCount: 1,
+              ...(attachPersonal ? { personalScore, personalMultiplier } : {}),
+            };
           }),
           scope.userId,
         ),
@@ -1898,18 +1947,23 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const total = Math.max(representatives.length, rawTotal - extraMerged);
     const page = representatives.slice(offset, offset + limit);
     // 重排只作用于这一页最终结果（≤ limit），不参与 SQL 召回，也不改 total 与分页语义
-    const orderedPage = personal ? reorderByPreference(page, personal, (entry) => entry.row) : page;
+    const orderedPage = personal
+      ? reorderWithPreference(page, personal, (entry) => entry.row)
+      : page.map((entry) => ({ item: entry, personalScore: entry.row.score, personalMultiplier: 1 }));
+    const attachPersonal = Boolean(personal?.active);
 
     const payload = {
       total,
       limit,
       offset,
+      ...(personalMeta ? { personal: personalMeta } : {}),
       items: applyUserStates(
-        orderedPage.map(({ row: r, dupCount }) => {
+        orderedPage.map(({ item: { row: r, dupCount }, personalScore, personalMultiplier }) => {
           const hit = includeBlocked ? matchBlockRules(r, rules) : null;
           return {
             ...shape(r, subKeywords, hit ? hit.pattern : null, viewer),
             dupCount,
+            ...(attachPersonal ? { personalScore, personalMultiplier } : {}),
           };
         }),
         scope.userId,
@@ -2024,7 +2078,27 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     // 与站点形态无关（自建站开了登录时，写入也已经改成 /api/me/*）。
     const pubUser = id.user?.id ?? null;
     const subKeywords = subKeywordsFor({ userId: pubUser, hideGlobalState: globalStateHidden(id) });
-    return c.json({ ...applyUserStates([shape(row, subKeywords, null, viewerOf(c))], pubUser)[0],
+    const viewer = viewerOf(c);
+    let personalExtra: { personalScore: number; personalMultiplier: number } | undefined;
+    if (c.req.query("personal") === "1") {
+      const personalKey =
+        pubUser !== null
+          ? (id.personalSuspended ? null : pubUser)
+          : (id.siteMode === "selfhost" && !viewer.hideGlobalState ? SELFHOST_USER_ID : null);
+      if (personalKey !== null) {
+        const profile = buildPreferenceProfile(personalKey, Date.now(), id.siteMode === "selfhost");
+        if (profile.active) {
+          const mult = scoreItemMultiplier(profile, row);
+          personalExtra = {
+            personalScore: formatPersonalScore(row.score, mult),
+            personalMultiplier: formatPersonalMultiplier(mult),
+          };
+        }
+      }
+    }
+    return c.json({
+      ...applyUserStates([shape(row, subKeywords, null, viewer)], pubUser)[0],
+      ...(personalExtra ?? {}),
       ...(id.isAdmin ? { manualClassification: getManualClassification(row.id) } : {}),
     });
   });
@@ -2255,6 +2329,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     if (statusRejected) {
       return c.json({ error: "这条当前的状态是 expired 或 review，不能从个人通道改；请用管理入口 /api/items/:id" }, 400);
     }
+    if (wantsStatus) resyncBlockedForItem(id);
     // 同 /api/items/:id：写响应只回状态字段（审查必改第 8 条），不回传条目内容。
     const row = get<ItemRow>("SELECT * FROM items WHERE id = ?", id);
     return row
@@ -2325,7 +2400,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
             continue;
           }
           run(
-            "UPDATE items SET status = 'ignored', ignored_at = ?, ignored_by = COALESCE(?, ignored_by) WHERE id = ?",
+            "UPDATE items SET status = 'ignored', ignored_at = CASE WHEN status = 'ignored' THEN ignored_at ELSE ? END, ignored_by = COALESCE(?, ignored_by) WHERE id = ?",
             now,
             previous.get(itemId) === "ignored" ? null : "user",
             itemId,
@@ -2339,6 +2414,84 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       for (const itemId of ids) writeItemsState(itemId, body.action === "read" ? { read: true } : body.action === "unread" ? { read: false } : body.action === "like" ? { liked: true } : { liked: false });
     });
     return c.json({ ok: true, updated: ids.length });
+  });
+
+  /** 解析偏好微调更新载荷：供 /api/self/preferences 与 /api/me/preferences 共用。 */
+  function applyPreferencePatch(
+    userId: number,
+    body: { overrides?: unknown; resetManual?: unknown; replaceAll?: unknown },
+    allowDigestFallback: boolean,
+  ): { ok: true; data: ReturnType<typeof serializePreferenceProfile> } | { ok: false; error: string } {
+    if (body.resetManual === true) {
+      resetManualOverrides(userId);
+      return { ok: true, data: serializePreferenceProfile(buildPreferenceProfile(userId, Date.now(), allowDigestFallback)) };
+    }
+    if (!body.overrides || typeof body.overrides !== "object" || Array.isArray(body.overrides)) {
+      return { ok: false, error: "overrides 必填（分类到倍率的键值对象）或传 resetManual: true" };
+    }
+    const clean: Record<string, number | null> = {};
+    for (const [k, v] of Object.entries(body.overrides as Record<string, unknown>)) {
+      if (v === null) clean[k] = null;
+      else if (typeof v === "number" && Number.isFinite(v)) clean[k] = v;
+      else return { ok: false, error: `分类 ${k} 的倍率必须是有限数字或 null` };
+    }
+    try {
+      saveManualOverrides(userId, clean, { replaceAll: body.replaceAll === true });
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : "保存偏好失败" };
+    }
+    return { ok: true, data: serializePreferenceProfile(buildPreferenceProfile(userId, Date.now(), allowDigestFallback)) };
+  }
+
+  /** 解析曝光上报载荷：兼容 itemIds / item_ids 与 kind / source；未知非空来源直接 400 拒绝。 */
+  function parseExposureRequest(
+    body: { itemIds?: unknown; item_ids?: unknown; source?: unknown; kind?: unknown },
+    defaultSource: ExposureSource,
+  ): { ok: true; itemIds: number[]; source: ExposureSource } | { ok: false; error: string } {
+    const rawIds = body.itemIds ?? body.item_ids;
+    if (!Array.isArray(rawIds) || !rawIds.length) {
+      return { ok: false, error: "itemIds 必须是非空数字数组" };
+    }
+    if (rawIds.length > 200) {
+      return { ok: false, error: "单次最多上报 200 条曝光" };
+    }
+    const itemIds = rawIds.filter((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0);
+    if (!itemIds.length) {
+      return { ok: false, error: "itemIds 中没有有效的正整数条目 ID" };
+    }
+    const rawSourceField = body.source !== undefined ? body.source : body.kind;
+    if (rawSourceField !== undefined && rawSourceField !== null && typeof rawSourceField !== "string") {
+      return { ok: false, error: "source/kind 必须是字符串" };
+    }
+    const rawKind = typeof rawSourceField === "string" ? rawSourceField.trim() : "";
+    let source: ExposureSource = defaultSource;
+    if (rawKind === "") source = defaultSource;
+    else if (rawKind === "web") source = "web";
+    else if (rawKind === "daily" || rawKind === "bot_daily") source = "bot_daily";
+    else if (rawKind === "instant" || rawKind === "bot_instant") source = "bot_instant";
+    else if (rawKind === "bot" || rawKind === "batch") source = "bot";
+    else return { ok: false, error: `不支持的曝光来源：${rawKind}（可选 web / daily / instant / batch / bot）` };
+    return { ok: true, itemIds, source };
+  }
+
+  app.get("/api/self/preferences", (c) => {
+    const profile = buildPreferenceProfile(SELFHOST_USER_ID, Date.now(), true);
+    return c.json(serializePreferenceProfile(profile));
+  });
+
+  app.patch("/api/self/preferences", async (c) => {
+    const body = await jsonObject<{ overrides?: unknown; resetManual?: unknown; replaceAll?: unknown }>(c);
+    const result = applyPreferencePatch(SELFHOST_USER_ID, body, true);
+    if (!result.ok) return c.json({ error: result.error }, 400);
+    return c.json(result.data);
+  });
+
+  app.post("/api/self/exposures", async (c) => {
+    const body = await jsonObject<{ itemIds?: unknown; item_ids?: unknown; source?: unknown; kind?: unknown }>(c);
+    const parsed = parseExposureRequest(body, "web");
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+    const res = recordUserExposure(SELFHOST_USER_ID, parsed.source, parsed.itemIds, { activeOnly: false });
+    return c.json({ ok: true, recorded: res.recorded, skipped: res.skipped });
   });
 
   // ---- 分类口径（前端/第三方客户端据此渲染，与主页频道保持同一份定义）----
@@ -3624,6 +3777,29 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     });
   });
 
+  app.get("/api/me/preferences", (c) => {
+    const userId = currentUserId(c);
+    const profile = buildPreferenceProfile(userId, Date.now(), siteMode === "selfhost");
+    return c.json(serializePreferenceProfile(profile));
+  });
+
+  app.patch("/api/me/preferences", async (c) => {
+    const userId = currentUserId(c);
+    const body = await jsonObject<{ overrides?: unknown; resetManual?: unknown; replaceAll?: unknown }>(c);
+    const result = applyPreferencePatch(userId, body, siteMode === "selfhost");
+    if (!result.ok) return c.json({ error: result.error }, 400);
+    return c.json(result.data);
+  });
+
+  app.post("/api/me/exposures", async (c) => {
+    const userId = currentUserId(c);
+    const body = await jsonObject<{ itemIds?: unknown; item_ids?: unknown; source?: unknown; kind?: unknown }>(c);
+    const parsed = parseExposureRequest(body, "web");
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+    const res = recordUserExposure(userId, parsed.source, parsed.itemIds, { activeOnly: siteMode === "public" });
+    return c.json({ ok: true, recorded: res.recorded, skipped: res.skipped });
+  });
+
   /* ---- 个人屏蔽词 ---- */
   const userBlockRuleStatsCache = new Map<string, { enriched: Array<Omit<BlockRule, "enabled"> & { enabled: boolean; hits: number }>; totalBlocked: number }>();
   const USER_BLOCK_STATS_CACHE_MAX = 256;
@@ -4367,27 +4543,202 @@ function ifNoneMatchHit(header: string | undefined, etag: string): boolean {
    * 只认独立 bot token（Authorization: Bearer frbot_...）：登录会话、ADMIN_TOKEN、
    * INGEST_TOKEN、RSS token 全都不认。筛选口径与站点推送完全一致（见 bot-items.ts）。
    */
+  function botTargetErrorResponse(
+    c: Context,
+    reason: "unbound" | "user_missing" | "user_disabled",
+    actionLabel: string,
+  ) {
+    if (reason === "user_disabled") return c.json({ error: "该 Bot 绑定的用户已被禁用" }, 403);
+    if (reason === "user_missing") return c.json({ error: "该 Bot 绑定的用户已不存在" }, 403);
+    return c.json({ error: `该 Bot token 未绑定用户，无法${actionLabel}（请在管理区绑定 userId）` }, 400);
+  }
+
   app.get("/api/bot/items", (c) => {
     const bot = authenticateBot(c);
     if (!bot) return c.json({ error: "bot token 无效或已撤销" }, 401);
+    const target = resolveBotTargetUserId(bot, siteMode);
+    if (!target.ok && (target.reason === "user_disabled" || target.reason === "user_missing")) {
+      return botTargetErrorResponse(c, target.reason, "拉取条目");
+    }
     const limit = c.req.query("limit");
     const after = c.req.query("after");
+    const offset = c.req.query("offset");
+    const rawSort = c.req.query("sort");
+    if (rawSort !== undefined && rawSort !== "" && rawSort !== "id" && rawSort !== "score") {
+      return c.json({ error: `不支持的 sort：${rawSort}（可选 id / score）` }, 400);
+    }
+    const sort = rawSort === "score" ? "score" : "id";
+    if (sort === "score" && after !== undefined && after !== "") {
+      return c.json({ error: "sort=score 不支持 id 游标 after，请改用 offset 翻页（或切回 sort=id）" }, 400);
+    }
+    if (sort === "id" && offset !== undefined && offset !== "") {
+      return c.json({ error: "sort=id 使用 id 游标 after 翻页，不支持 offset（按分数翻页请传 sort=score）" }, 400);
+    }
+    const personal = c.req.query("personal") === "1" || c.req.query("personal") === "true";
+    const personalSuspendedForTarget = target.ok && target.userId > 0 && identityOf(c).personalSuspended;
+    const personalUserId = personal && target.ok && !personalSuspendedForTarget ? target.userId : null;
     const result = listBotItems({
       limit: limit === undefined ? undefined : Number(limit),
       since: c.req.query("since") || undefined,
       after: after === undefined ? undefined : Number(after),
+      offset: offset === undefined ? undefined : Number(offset),
+      sort,
+      personal,
+      personalUserId,
+      allowDigestFallback: siteMode === "selfhost",
     });
     return c.json(result);
+  });
+
+  /**
+   * POST /api/bot/exposures：个人 Bot 发完日报或即时推送后上报曝光的条目 ID。
+   * 写入独立表 `user_exposures`，绝不污染 `user_push_logs` 和每小时推送频控。
+   */
+  app.post("/api/bot/exposures", async (c) => {
+    const bot = authenticateBot(c);
+    if (!bot) return c.json({ error: "bot token 无效或已撤销" }, 401);
+    const target = resolveBotTargetUserId(bot, siteMode);
+    if (!target.ok) return botTargetErrorResponse(c, target.reason, "记录个人曝光");
+    if (target.userId > 0 && identityOf(c).personalSuspended) {
+      return c.json({ error: "站点已暂停个人功能" }, 403);
+    }
+    const body = await jsonObject<{ itemIds?: unknown; item_ids?: unknown; source?: unknown; kind?: unknown }>(c);
+    const parsed = parseExposureRequest(body, "bot");
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+    const res = recordUserExposure(target.userId, parsed.source, parsed.itemIds, { activeOnly: siteMode === "public" });
+    return c.json({ ok: true, recorded: res.recorded, skipped: res.skipped, userId: target.userId });
+  });
+
+  /** GET /api/bot/preferences：供个人 Bot 查询当前绑定用户的个性化画像与手动微调倍率。 */
+  app.get("/api/bot/preferences", (c) => {
+    const bot = authenticateBot(c);
+    if (!bot) return c.json({ error: "bot token 无效或已撤销" }, 401);
+    const target = resolveBotTargetUserId(bot, siteMode);
+    if (!target.ok) {
+      if (target.reason === "user_disabled" || target.reason === "user_missing") {
+        return botTargetErrorResponse(c, target.reason, "查询偏好画像");
+      }
+      return c.json({
+        bound: false,
+        userId: null,
+        active: false,
+        bayesianActive: false,
+        reason: "unbound",
+        exposureCount: 0,
+        minExposures: MIN_EXPOSURE_ITEMS,
+        totalActivity: 0,
+        minActivity: MIN_TOTAL_ACTIVITY,
+        bounds: { ...PERSONALIZE_BOUNDS },
+        categories: [],
+        manualOverrides: {},
+        sourceClusterGates: [],
+      });
+    }
+    if (target.userId > 0 && identityOf(c).personalSuspended) {
+      return c.json({ error: "站点已暂停个人功能" }, 403);
+    }
+    const profile = buildPreferenceProfile(target.userId, Date.now(), siteMode === "selfhost");
+    return c.json({
+      bound: true,
+      userId: target.userId,
+      ...serializePreferenceProfile(profile),
+    });
+  });
+
+  /**
+   * POST /api/bot/feedback：个人 Bot 把用户在聊天里的收藏 / 点赞 / 点开 / 不想看同步回雷达，
+   * 与网页和 Telegram Bot 共用同一套行为口径。
+   */
+  app.post("/api/bot/feedback", async (c) => {
+    const bot = authenticateBot(c);
+    if (!bot) return c.json({ error: "bot token 无效或已撤销" }, 401);
+    const target = resolveBotTargetUserId(bot, siteMode);
+    if (!target.ok) return botTargetErrorResponse(c, target.reason, "写入个人反馈");
+    const targetUserId = target.userId;
+    if (targetUserId > 0 && identityOf(c).personalSuspended) {
+      return c.json({ error: "站点已暂停个人功能" }, 403);
+    }
+    const body = await jsonObject<{ itemId?: unknown; item_id?: unknown; action?: unknown }>(c);
+    const rawId = body.itemId ?? body.item_id;
+    const itemId =
+      typeof rawId === "number"
+        ? rawId
+        : typeof rawId === "string" && /^\d+$/.test(rawId.trim())
+          ? Number(rawId.trim())
+          : NaN;
+    if (!Number.isSafeInteger(itemId) || itemId < 1) {
+      return c.json({ error: "itemId 必须是正整数" }, 400);
+    }
+    const action = typeof body.action === "string" ? body.action.trim() : "";
+    const ALLOWED = ["star", "unstar", "like", "unlike", "open", "hide", "restore"] as const;
+    if (!(ALLOWED as readonly string[]).includes(action)) {
+      return c.json({ error: `不支持的 action：${action}（可选 star/unstar/like/unlike/open/hide/restore）` }, 400);
+    }
+    if (!get("SELECT id FROM items WHERE id = ?", itemId)) {
+      return c.json({ error: "not found" }, 404);
+    }
+
+    if (targetUserId === SELFHOST_USER_ID) {
+      if (action === "hide" || action === "restore") {
+        const result = writePersonalVisibility(itemId, action === "hide" ? "ignored" : "active");
+        if (result === "ai-closed") {
+          return c.json({ error: "这条是 AI 判定关闭的，不能从个人通道恢复" }, 400);
+        }
+        if (result !== "ok") {
+          return c.json({ error: "这条当前的状态是 expired 或 review，不能从个人通道改" }, 400);
+        }
+        resyncBlockedForItem(itemId);
+      } else if (action === "star" || action === "unstar") {
+        writeItemsState(itemId, { starred: action === "star" });
+      } else if (action === "like" || action === "unlike") {
+        writeItemsState(itemId, { liked: action === "like" });
+      } else if (action === "open") {
+        writeItemsState(itemId, { opened: true, read: true });
+      }
+      return c.json({ ok: true, itemId, action, userId: targetUserId });
+    }
+
+    if (action === "star" || action === "unstar") upsertUserState(targetUserId, itemId, { starred: action === "star" });
+    else if (action === "like" || action === "unlike") upsertUserState(targetUserId, itemId, { liked: action === "like" });
+    else if (action === "open") upsertUserState(targetUserId, itemId, { opened: true, read: true });
+    else if (action === "hide" || action === "restore") upsertUserState(targetUserId, itemId, { hidden: action === "hide" });
+    return c.json({ ok: true, itemId, action, userId: targetUserId });
   });
 
   /* ---- Bot token 管理：留在管理区，沿用 ADMIN_TOKEN 闸门 ---- */
   app.get("/api/admin/bot-tokens", (c) => c.json({ tokens: listBotTokens() }));
 
   app.post("/api/admin/bot-tokens", async (c) => {
-    const body = await jsonObject<{ name?: string }>(c);
-    const created = createBotToken(typeof body.name === "string" ? body.name : "");
-    // 明文只在这一次响应里出现；之后列表只能看到掩码。
-    return c.json({ token: created.token, view: created.view }, 201);
+    const body = await jsonObject<{ name?: string; userId?: number | null }>(c);
+    const rawUid = body.userId === undefined ? null : body.userId;
+    if (rawUid !== null && (typeof rawUid !== "number" || !Number.isSafeInteger(rawUid) || rawUid <= 0)) {
+      return c.json({ error: "userId 必须是正整数或 null" }, 400);
+    }
+    try {
+      const created = createBotToken(typeof body.name === "string" ? body.name : "", rawUid);
+      // 明文只在这一次响应里出现；之后列表只能看到掩码。
+      return c.json({ token: created.token, view: created.view }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "创建凭证失败" }, 400);
+    }
+  });
+
+  app.patch("/api/admin/bot-tokens/:id", async (c) => {
+    const id = Number(c.req.param("id"));
+    if (!Number.isInteger(id) || id <= 0) return c.json({ error: "凭证 id 无效" }, 400);
+    const body = await jsonObject<{ userId?: number | null }>(c);
+    if (!("userId" in body)) return c.json({ error: "缺少 userId 字段" }, 400);
+    const rawUid = body.userId ?? null;
+    if (rawUid !== null && (typeof rawUid !== "number" || !Number.isSafeInteger(rawUid) || rawUid <= 0)) {
+      return c.json({ error: "userId 必须是正整数或 null" }, 400);
+    }
+    try {
+      const updated = updateBotTokenUser(id, rawUid);
+      if (!updated) return c.json({ error: "凭证不存在或已撤销" }, 404);
+      return c.json({ view: updated });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "更新凭证失败" }, 400);
+    }
   });
 
   app.post("/api/admin/bot-tokens/:id/revoke", (c) => {

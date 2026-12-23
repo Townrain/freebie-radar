@@ -54,7 +54,7 @@ import { FeedToolbar } from "./components/FeedToolbar.tsx";
 import { ActiveFilters, type FilterKey } from "./components/ActiveFilters.tsx";
 import { SourcePanel } from "./components/SourcePanel.tsx";
 import { ADMIN_AUTH_EVENT, getToken } from "./lib/auth.ts";
-import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedItemsUrl, feedPolicyLabels, feedStateReady, filtersAfterPresetSwitch, inheritedFilterLabels, personalizeQueryFlag, personalStateAvailable, personalStateWritePath, presetAfterSave, readFeedState, requestPreset, resyncPreset, shouldResyncUrl, tabChannels, writeFeedSearch, type FeedState } from "./lib/feedQuery.ts";
+import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedItemsUrl, feedPolicyLabels, feedStateReady, filtersAfterPresetSwitch, inheritedFilterLabels, personalPreferencePaths, personalizeQueryFlag, personalStateAvailable, personalStateWritePath, presetAfterSave, readFeedState, requestPreset, resyncPreset, shouldResyncUrl, tabChannels, writeFeedSearch, type FeedState } from "./lib/feedQuery.ts";
 import { configurationBase, configurationScope, readSearchState, readTab, readWorkspaceScope, searchUrl, tabUrl, type Tab, type WorkspaceScope } from "./lib/navigation.ts";
 import {
   guestAddBlock,
@@ -74,6 +74,7 @@ import { shouldShowLoginWall } from "./lib/loginWall.ts";
 import { WelcomeModal } from "./components/WelcomeModal.tsx";
 import { LoginWall } from "./components/LoginWall.tsx";
 import { AccountPanel } from "./components/AccountPanel.tsx";
+import { Dialog } from "./components/Dialog.tsx";
 import { RssModal } from "./components/RssModal.tsx";
 import { TourOverlay } from "./components/TourOverlay.tsx";
 import { applyTourStart, shouldAutoStartTour, tourCloseOutcome, tourSeen, tourSeenKey, tourSteps, type TourCloseReason } from "./lib/tour.ts";
@@ -91,6 +92,7 @@ const SiteAdminPanel = lazy(async () => ({ default: (await import("./components/
 const UserPushPanel = lazy(async () => ({ default: (await import("./components/UserPushPanel.tsx")).UserPushPanel }));
 const BotAccessPanel = lazy(async () => ({ default: (await import("./components/BotAccessPanel.tsx")).BotAccessPanel }));
 const ChannelsPanel = lazy(async () => ({ default: (await import("./components/ChannelsPanel.tsx")).ChannelsPanel }));
+const PreferencesPanel = lazy(async () => ({ default: (await import("./components/PreferencesPanel.tsx")).PreferencesPanel }));
 
 /** 自动开始导览：等首屏出现第一个可见的 [data-tour]，最多等这么久 */
 const TOUR_TARGET_WAIT_MS = 3000;
@@ -106,6 +108,7 @@ function readTourStorage(): Storage | null {
 import type {
   BlockPreset,
   BlockRule,
+  FeedPersonalMeta,
   HotReport,
   HotScope,
   Item,
@@ -478,6 +481,7 @@ export function App() {
   // 所以同样置灰 —— 写和读必须是同一个身份（审查必改第 6 条）。
   const adminGateActive = !isPublicSite && Boolean(bootData?.adminConfigured) && !adminReady && !me;
   const personalStateReady = personalStateAvailable(isPublicSite, Boolean(me), adminGateActive, Boolean(bootData?.loginEnabled));
+  const personalSuspended = Boolean(me && bootData && !bootData.loginEnabled && bootData.suspendUserSessionsOnClose);
   const canLike = personalStateReady;
   const canPersonalize = personalStateReady;
   const syncGuest = useCallback(() => setGuest(readGuest()), []);
@@ -637,6 +641,7 @@ export function App() {
   const [personalSort, setPersonalSort] = useState(() => {
     try { return localStorage.getItem("radar_personal_sort") === "true"; } catch { return false; }
   });
+  const [prefsOpen, setPrefsOpen] = useState(false);
   const togglePersonalSort = () => {
     setPersonalSort((current) => {
       const next = !current;
@@ -820,7 +825,7 @@ export function App() {
   // 不能在这里重新 buildFeedQuery —— 那会让 since 每次渲染都变、请求串持续触发重发（S5）。
   // 两边合并：上游的登录墙门禁（feedReady && !wallMode）+ 本分支的可用性判定（canPersonalize）。
   // canPersonalize 在公开站等价于 Boolean(me)，自建站恒为真 —— 否则自建站永远不发 personal=1。
-  const items = useApi<{ total: number; items: Item[] }>(feedItemsUrl(feedReady && !wallMode, query, guestIds + personalizeQueryFlag(sort, personalSort, canPersonalize)), identityScope);
+  const items = useApi<{ total: number; items: Item[]; personal?: FeedPersonalMeta }>(feedItemsUrl(feedReady && !wallMode, query, guestIds + personalizeQueryFlag(sort, personalSort, canPersonalize)), identityScope);
   // 「已关闭 N」与列表同源：游客态单独问一次 hidden 视图的 total —— 服务端只数 status='active'、
   // 未删除、且通过游客可见性过滤的行，而 localStorage 里的 id 是历史累积（含已下线 / 已删除的）。
   // 正在看「已关闭」时直接用列表那次请求（同一个 URL），不重复发。
@@ -885,8 +890,164 @@ export function App() {
     overlayEpoch.current += 1;
     setDetail(null); setQuickBlock(null); setCmdOpen(false); setShortcutsOpen(false); setRelatedOpen(null); setRelatedMap({});
     setPushPreview(null); setBlockedPreview(null); setCatOpen(false); setMobileFilterBar(false);
-    setAuthOpen(false); setRssOpen(false); setWelcomeOpen(false); setDetailError(null); setDetailLoading(false);
+    setAuthOpen(false); setRssOpen(false); setWelcomeOpen(false); setPrefsOpen(false); setDetailError(null); setDetailLoading(false);
   }, []);
+
+  // 网页端视口曝光上报（IntersectionObserver）：
+  // 1) 覆盖整页全部可见条目（含第 41–100 条），仅在条目真实进入视口后入队；
+  // 2) 按 identityScope + 当日缓存到 sessionStorage，避免刷新重复刷曝光；
+  // 3) 仅在服务端返回 2xx 后才记入已报集合，瞬态失败回退待发队列自动重试；
+  // 4) personalSuspended 维护暂停期间完全静默，不持续触发 403。
+  const feedListRef = useRef<HTMLDivElement | null>(null);
+  const reportedExposuresRef = useRef<Set<number>>(new Set());
+  const pendingExposuresRef = useRef<Set<number>>(new Set());
+  const inFlightExposuresRef = useRef<Set<number>>(new Set());
+  const exposureStorageKey = useMemo(() => {
+    const day = new Date().toISOString().slice(0, 10);
+    return `radar_exposures_v1:${identityScope}:${day}`;
+  }, [identityScope]);
+  useEffect(() => {
+    const loaded = new Set<number>();
+    try {
+      const raw = sessionStorage.getItem(exposureStorageKey);
+      if (raw) {
+        const arr = JSON.parse(raw) as unknown;
+        if (Array.isArray(arr)) {
+          for (const n of arr) if (typeof n === "number" && Number.isSafeInteger(n) && n > 0) loaded.add(n);
+        }
+      }
+    } catch {
+      /* 隐私模式忽略 */
+    }
+    reportedExposuresRef.current = loaded;
+    pendingExposuresRef.current = new Set();
+    inFlightExposuresRef.current = new Set();
+  }, [exposureStorageKey]);
+  useEffect(() => {
+    if (tab !== "feed" || !personalStateReady || personalSuspended || preset === "starred" || preset === "hidden") return;
+    const container = feedListRef.current;
+    const rows = items.data?.items;
+    if (!container || !rows?.length) return;
+
+    let disposed = false;
+    let timer: number | null = null;
+    let inFlight = false;
+    let retryCount = 0;
+    const targetReported = reportedExposuresRef.current;
+    const targetPending = pendingExposuresRef.current;
+    const targetInFlight = inFlightExposuresRef.current;
+    const storageKey = exposureStorageKey;
+    const exposuresUrl = personalPreferencePaths(Boolean(me)).exposures;
+
+    const persistReported = () => {
+      if (reportedExposuresRef.current !== targetReported) return;
+      try {
+        sessionStorage.setItem(storageKey, JSON.stringify([...targetReported].slice(-500)));
+      } catch {
+        /* ignore */
+      }
+    };
+    const scheduleFlush = (delayMs = 1500) => {
+      if (disposed || timer !== null) return;
+      timer = window.setTimeout(() => flush(false), delayMs);
+    };
+    const flush = (keepalive = false) => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      if (inFlight || targetPending.size === 0) return;
+      const batch = [...targetPending].slice(0, 200);
+      for (const id of batch) {
+        targetPending.delete(id);
+        targetInFlight.add(id);
+      }
+      inFlight = true;
+      let shouldRetry = false;
+      void fetch(exposuresUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ itemIds: batch, source: "web" }),
+        ...(keepalive ? { keepalive: true } : {}),
+      })
+        .then((res) => {
+          if (reportedExposuresRef.current !== targetReported) return;
+          if (res.ok) {
+            retryCount = 0;
+            for (const id of batch) targetReported.add(id);
+            persistReported();
+          } else if (res.status >= 500 || res.status === 429) {
+            shouldRetry = true;
+            for (const id of batch) if (targetPending.size < 200) targetPending.add(id);
+          }
+        })
+        .catch(() => {
+          if (reportedExposuresRef.current !== targetReported) return;
+          shouldRetry = true;
+          for (const id of batch) if (targetPending.size < 200) targetPending.add(id);
+        })
+        .finally(() => {
+          inFlight = false;
+          for (const id of batch) targetInFlight.delete(id);
+          if (disposed || reportedExposuresRef.current !== targetReported || targetPending.size === 0) return;
+          if (shouldRetry) {
+            if (retryCount < 2) {
+              retryCount += 1;
+              scheduleFlush(retryCount * 3000);
+            }
+          } else {
+            scheduleFlush(500);
+          }
+        });
+    };
+    const queueId = (id: number) => {
+      if (disposed || !Number.isSafeInteger(id) || id <= 0) return;
+      if (targetReported.has(id) || targetPending.has(id) || targetInFlight.has(id)) return;
+      targetPending.add(id);
+      scheduleFlush();
+    };
+
+    const onHidden = () => {
+      if (document.visibilityState === "hidden") flush(true);
+    };
+    const onPageHide = () => flush(true);
+    document.addEventListener("visibilitychange", onHidden);
+    window.addEventListener("pagehide", onPageHide);
+
+    if (typeof IntersectionObserver === "undefined") {
+      for (const it of rows) queueId(it.id);
+      return () => {
+        disposed = true;
+        document.removeEventListener("visibilitychange", onHidden);
+        window.removeEventListener("pagehide", onPageHide);
+        if (timer !== null) window.clearTimeout(timer);
+        if (reportedExposuresRef.current === targetReported) flush(true);
+      };
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const rawId = (entry.target as HTMLElement).dataset.itemId;
+          const id = rawId ? Number(rawId) : NaN;
+          queueId(id);
+          observer.unobserve(entry.target);
+        }
+      },
+      { threshold: 0.35 },
+    );
+    const nodes = container.querySelectorAll<HTMLElement>("[data-item-id]");
+    nodes.forEach((node) => observer.observe(node));
+    return () => {
+      disposed = true;
+      observer.disconnect();
+      document.removeEventListener("visibilitychange", onHidden);
+      window.removeEventListener("pagehide", onPageHide);
+      if (timer !== null) window.clearTimeout(timer);
+      if (reportedExposuresRef.current === targetReported) flush(true);
+    };
+  }, [tab, personalStateReady, personalSuspended, preset, items.data?.items, viewMode, me, exposureStorageKey]);
   const contextKey = identityScope + ":" + effectiveScope + ":" + tab;
   const previousContext = useRef(contextKey);
   useEffect(() => {
@@ -932,19 +1093,28 @@ export function App() {
     if (url !== location.pathname + location.search + location.hash) history.replaceState(history.state, "", url);
   }, [feedState, tab, workspaceScope, channelsStatus, feedSynced]);
   const detailId = detail?.id;
+  // 与列表口径（personalizeQueryFlag）保持一致：仅在「高分 + 个性化排序」生效且未暂停个人功能时请求加权分，
+  // 避免 sort=newest 下列表显示原分、点开详情后闪烁跳出加权分且用户无法在菜单里关闭开关。
+  const detailPersonalSuffix = canPersonalize && !personalSuspended && personalSort && sort === "score" ? "?personal=1" : "";
   useEffect(() => {
     if (!detailId) return;
     const ac = new AbortController();
     setDetailLoading(true); setDetailError(null);
-    fetch(`/api/items/${detailId}`, { signal: ac.signal }).then(async (res) => {
+    fetch(`/api/items/${detailId}${detailPersonalSuffix}`, { signal: ac.signal }).then(async (res) => {
       if (!res.ok) throw new Error(t("详情加载失败，请重试"));
       return await res.json() as Item;
     }).then((full) => {
-      if (!ac.signal.aborted) setDetail((current) => current?.id === detailId ? { ...current, ...full } : current);
+      if (!ac.signal.aborted) {
+        setDetail((current) =>
+          current?.id === detailId
+            ? { ...current, personalScore: undefined, personalMultiplier: undefined, ...full }
+            : current,
+        );
+      }
     }).catch((err: unknown) => { if (!ac.signal.aborted) setDetailError(String(err)); })
       .finally(() => { if (!ac.signal.aborted) setDetailLoading(false); });
     return () => ac.abort();
-  }, [detailId, detailNonce]);
+  }, [detailId, detailNonce, detailPersonalSuffix]);
 
   const patch = useCallback(
     async (id: number, body: Record<string, unknown>) => {
@@ -998,11 +1168,18 @@ export function App() {
       // 只有当前在日报页时才真的发请求（用户不在该 tab 时 url 为 null，reload 只会推高 nonce）。
       if (tab === "digest") digestDetail.reload();
       if (detail && detail.id === id) {
-        const next = await fetch(`/api/items/${id}`).then((r) => r.json());
-        setDetail((current) => current?.id === id ? next as Item : current);
+        const detailRes = await fetch(`/api/items/${id}${detailPersonalSuffix}`);
+        if (detailRes.ok) {
+          const next = (await detailRes.json()) as Item;
+          setDetail((current) =>
+            current?.id === id
+              ? { ...current, personalScore: undefined, personalMultiplier: undefined, ...next }
+              : current,
+          );
+        }
       }
     },
-    [items, stats, detail, guestMode, me, syncGuest, notify, bootData, digestDetail, tab, adminGateActive, personalStateReady],
+    [items, stats, detail, guestMode, me, syncGuest, notify, bootData, digestDetail, tab, adminGateActive, personalStateReady, detailPersonalSuffix],
   );
 
   const addRule = useCallback(
@@ -1830,9 +2007,12 @@ export function App() {
                 canMarkRead={personalStateReady && visible.some((item) => !item.read)}
                 onMarkRead={() => void markVisibleRead()}
                 canPersonalize={canPersonalize}
-                personalAvailable={sort === "score"}
+                personalAvailable={sort === "score" && !personalSuspended}
+                personalSuspended={personalSuspended}
                 personal={personalSort}
                 onTogglePersonal={togglePersonalSort}
+                personalMeta={items.data?.personal ?? null}
+                onOpenPreferences={!personalSuspended ? () => setPrefsOpen(true) : undefined}
               /></div>
               {/* 40px 细线筛选条（根据当前频道自适应隐藏无关的价格/方式筛选） */}
               <div
@@ -2129,6 +2309,7 @@ export function App() {
                 </div>)}
               </div>}
 
+              <div ref={feedListRef}>
               {viewMode === "compact" ? (
                 <div key={`compact-${preset}`} className="list-enter">
                   {visible.map((item, idx) => (
@@ -2203,6 +2384,7 @@ export function App() {
                   ))}
                 </div>
               )}
+              </div>
 
               {feedReady && !items.loading && !items.error && !visible.length && (
                 <div className="flex flex-col items-center gap-3 px-6 py-20 text-center">
@@ -2263,7 +2445,7 @@ export function App() {
                   return;
                 }
                 try {
-                  const res = await fetch("/api/items/" + id);
+                  const res = await fetch(`/api/items/${id}${detailPersonalSuffix}`);
                   if (res.ok) {
                     const item = (await res.json()) as Item;
                     if (epoch !== overlayEpoch.current) return;
@@ -2439,7 +2621,7 @@ export function App() {
                   return;
                 }
                 try {
-                  const res = await fetch("/api/items/" + id);
+                  const res = await fetch(`/api/items/${id}${detailPersonalSuffix}`);
                   if (res.ok) {
                     const item = (await res.json()) as Item;
                     if (epoch !== overlayEpoch.current) return;
@@ -2461,6 +2643,13 @@ export function App() {
           {me && tab === "me" && bootData && (
             <div className="space-y-3">
               <AccountPanel boot={bootData} />
+              {!personalSuspended && (
+                <PreferencesPanel
+                  key={`prefs-${me.id}`}
+                  endpoint={personalPreferencePaths(true).preferences}
+                  onSaved={() => { items.reload(); setDetailNonce((n) => n + 1); }}
+                />
+              )}
               <UserPushPanel key={me.id} boot={bootData} />
             </div>
           )}
@@ -2478,7 +2667,7 @@ export function App() {
             />
           )}
           {adminReady && tab === "site" && <SiteAdminPanel onPublicConfigChange={boot.reload} />}
-          {adminReady && tab === "bot" && <BotAccessPanel />}
+          {adminReady && tab === "bot" && <BotAccessPanel isPublicSite={isPublicSite} />}
           {adminReady && tab === "ops" && (
             <OpsPanel
               onClassificationChanged={() => { refreshAll(); hot.reload(); digestDetail.reload(); }}
@@ -2603,7 +2792,7 @@ export function App() {
             const result = await response.json() as { error?: string };
             if (!response.ok) throw new Error(result.error ?? t("保存分类失败"));
             // A fresh detail carries personal state and manual metadata without crossing user/admin scopes.
-            const fullResponse = await fetch(`/api/items/${id}`);
+            const fullResponse = await fetch(`/api/items/${id}${detailPersonalSuffix}`);
             if (fullResponse.ok) {
               const full = await fullResponse.json() as Item;
               setDetail((current) => current?.id === id ? full : current);
@@ -2656,6 +2845,19 @@ export function App() {
       )}
 
       {rssOpen && bootData && <RssModal boot={bootData} currentQuery={query} channels={channels} onClose={() => setRssOpen(false)} />}
+
+      {prefsOpen && canPersonalize && !personalSuspended && (
+        <Dialog label={t("个性化偏好与权重微调")} onClose={() => setPrefsOpen(false)} className="w-full max-w-[600px] overflow-hidden rounded-xl border border-ink-200 bg-surface p-0 text-left shadow-xl">
+          <Suspense fallback={<div className="p-6 text-[12px] text-ink-500">{t("加载中…")}</div>}>
+            <PreferencesPanel
+              compact
+              endpoint={personalPreferencePaths(Boolean(me)).preferences}
+              onSaved={() => { items.reload(); setDetailNonce((n) => n + 1); }}
+              onClose={() => setPrefsOpen(false)}
+            />
+          </Suspense>
+        </Dialog>
+      )}
 
       {cmdOpen && <CommandPalette commands={commandList} onClose={() => setCmdOpen(false)} />}
 
