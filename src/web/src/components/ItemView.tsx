@@ -16,7 +16,7 @@ import {
   ThumbsUp,
   X,
 } from "lucide-react";
-import { KIND_LABEL, OBTAIN_HINT, OBTAIN_LABEL, categoryLabelForKind, deadlineCountdown, expiresLabel, extractBlockCandidates, formatItemTime } from "../lib/sources.ts";
+import { FRICTION_HINT, FRICTION_LABEL, KIND_LABEL, OBTAIN_HINT, OBTAIN_LABEL, categoryLabelForKind, deadlineCountdown, expiresLabel, extractBlockCandidates, formatItemTime } from "../lib/sources.ts";
 import type { Item } from "../types.ts";
 import { ItemClassificationEditor, type ClassificationPatch } from "./ItemClassificationEditor.tsx";
 import { t } from "../lib/i18n.ts";
@@ -151,6 +151,43 @@ function ObtainBadge({ obtain, inline = false }: { obtain: string | null | undef
     >
       {t(OBTAIN_LABEL[mode] ?? mode)}
     </span>
+  );
+}
+
+/** 领取门槛警示徽章（需绑卡 / 自动续费 / 需实名 / 学生认证 / 需邮寄 / 需拉新）。 */
+function FrictionBadges({
+  friction,
+  inline = false,
+  maxVisible = 2,
+}: {
+  friction?: string[] | null;
+  inline?: boolean;
+  maxVisible?: number;
+}) {
+  if (!Array.isArray(friction) || friction.length === 0) return null;
+  const shown = maxVisible > 0 ? friction.slice(0, maxVisible) : friction;
+  const overflow = maxVisible > 0 ? friction.slice(maxVisible) : [];
+  return (
+    <>
+      {shown.map((tag) => (
+        <span
+          key={tag}
+          data-friction-badge={tag}
+          className={(inline ? "shrink-0 " : "") + "inline-flex items-center rounded bg-alert-subtle px-1.5 py-0.5 text-[11px] font-medium text-alert"}
+          title={t(FRICTION_HINT[tag] ?? FRICTION_LABEL[tag] ?? tag)}
+        >
+          {t(FRICTION_LABEL[tag] ?? tag)}
+        </span>
+      ))}
+      {overflow.length > 0 && (
+        <span
+          className={(inline ? "shrink-0 " : "") + "inline-flex items-center rounded bg-alert-subtle px-1.5 py-0.5 font-mono text-[11px] font-medium text-alert"}
+          title={overflow.map((tag) => t(FRICTION_LABEL[tag] ?? tag)).join(" · ")}
+        >
+          +{overflow.length}
+        </span>
+      )}
+    </>
   );
 }
 
@@ -308,6 +345,7 @@ export function CompactRow({
             <KindBadge kind={item.kind} category={item.category} inline />
             {showPrice && <PriceBadge item={item} inline />}
             {showPrice && <ObtainBadge obtain={item.obtain} inline />}
+            {showPrice && <FrictionBadges friction={item.friction} inline maxVisible={2} />}
             {matched.length > 0 && (
               <span className="rounded bg-code-subtle px-1.5 py-0.5 text-[11px] font-medium text-code">
                 {t("命中：")}{matched.join("/")}
@@ -567,6 +605,7 @@ export function ItemCard({
             <KindBadge kind={item.kind} category={item.category} />
             {item.kind !== "news" && item.kind !== "info" && <PriceBadge item={item} />}
             {item.kind !== "news" && item.kind !== "info" && <ObtainBadge obtain={item.obtain} />}
+            {item.kind !== "news" && item.kind !== "info" && <FrictionBadges friction={item.friction} maxVisible={2} />}
           </div>
           {!hasImage && (
             <span
@@ -882,6 +921,7 @@ export function ItemDetailDrawer({
             )}
             {item.kind !== "news" && item.kind !== "info" && <PriceBadge item={item} />}
             {item.kind !== "news" && item.kind !== "info" && <ObtainBadge obtain={item.obtain} />}
+            {item.kind !== "news" && item.kind !== "info" && <FrictionBadges friction={item.friction} maxVisible={0} />}
             <span className="rounded bg-ink-100 px-2 py-0.5 font-mono text-ink-700">
               {t("评分")} {Math.round(item.score)}
             </span>

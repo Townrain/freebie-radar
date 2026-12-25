@@ -12,7 +12,7 @@ import type { ObtainMode } from "./obtain.ts";
 import { isContentKind, type ContentKind } from "./kind.ts";
 import { finishAiJob, recordAiBatch, startAiJob } from "./ai-telemetry.ts";
 
-import { CATEGORY_DESC, CATEGORY_KEYS, isCategory, isObtainMode } from "../../shared/taxonomy.ts";
+import { CATEGORY_DESC, CATEGORY_KEYS, FRICTION_KEYS, isCategory, isObtainMode, normalizeFrictionTags, type FrictionTag } from "../../shared/taxonomy.ts";
 import { CLASSIFICATION_PROMPT } from "./evidence.ts";
 
 export type AiVerdict = {
@@ -28,6 +28,8 @@ export type AiVerdict = {
   quality?: number;
   /** 检索用短标签（品牌/平台/品类），不参与频道路由；缺省表示模型没给 */
   tags?: string[];
+  /** 领取门槛受控标签（需绑卡/自动续费/实名/学生认证/邮寄/拉新），缺省或空数组表示无明显门槛 */
+  friction?: FrictionTag[];
 };
 
 export type AiSourceMode = "all" | "exclude" | "only";
@@ -85,6 +87,7 @@ const DEFAULT_MAX_ITEMS = 60;
 /** 分类清单与说明由 shared/taxonomy.ts 生成，加分类不用再改提示词 */
 const CATEGORY_PROMPT_LINE = `分类 category 只能是：${CATEGORY_KEYS.join(" | ")}`;
 const CATEGORY_DESC_LINE = `细分类参考：${CATEGORY_KEYS.map((k) => `${k}=${CATEGORY_DESC[k]}`).join("；")}。`;
+const FRICTION_PROMPT_LINE = `可选字段 friction（领取门槛标签数组，仅在明确存在该门槛时填写，无则省略或空数组；新闻/资讯留空），只能取：${FRICTION_KEYS.join(" | ")}（含义：card_required=需绑卡、auto_renew=试用后自动续费、realname_cn=需国内实名、edu_required=需学生/教育认证、physical_ship=需邮寄地址或自付运费、invite_only=需拉新/邀请助力）。`;
 /**
  * 平台核心审核红线：线上 settings 表可能持久化了旧版 systemPrompt/extraPrompt，
  * 所以这段必须每次请求都拼在最终 system prompt 末尾，不依赖改库。
@@ -130,7 +133,8 @@ const DEFAULT_PROMPT = [
   "- paid：需实际付费购买（如黑五特价 VPS、史低游戏、买断软件）",
   "",
   "同时给出 1-5 的 quality 质量评分：5=极高价值（3A喜加一/神价黑五VPS/爆款开源/大额Token/重大央媒头条），4=明确好内容（新:free模型/高性价比年付鸡/实用开源工具/重要财经科技资讯），3=一般或有条件，2=限制极多/鸡肋，1=噪音。",
-  '按 JSON 数组返回，元素形如 {"index":0,"keep":true,"kind":"deal","category":"vps","obtain":"paid","quality":5,"reason":"黑五特价 $10.99/年 KVM VPS"}。',
+  FRICTION_PROMPT_LINE,
+  '按 JSON 数组返回，元素形如 {"index":0,"keep":true,"kind":"deal","category":"vps","obtain":"paid","quality":5,"friction":[],"reason":"黑五特价 $10.99/年 KVM VPS"}。',
   "reason 用一句不超过 20 字的中文说清亮点或拦截原因，不要输出多余文本。",
 ].join("\n");
 
@@ -356,7 +360,7 @@ export function buildSystemPrompt(s: AiSettings): string {
   const custom = s.systemPrompt.trim();
   const parts: string[] = [custom || DEFAULT_PROMPT];
   // 自定义/云端 system prompt 也要补分类清单，否则模型不知道 category 能取哪些值
-  if (custom) parts.push("", CATEGORY_PROMPT_LINE, CATEGORY_DESC_LINE);
+  if (custom) parts.push("", CATEGORY_PROMPT_LINE, CATEGORY_DESC_LINE, FRICTION_PROMPT_LINE);
   if (s.extraPrompt.trim()) {
     parts.push("", "补充审核规则（务必优先遵守）：", s.extraPrompt.trim());
   }
@@ -486,6 +490,7 @@ async function callOnce(
         console.warn(`${tag} 丢弃无效结论 index=${v.index} category=${String(v.category)}`);
         continue;
       }
+      const friction = normalizeFrictionTags(v.friction);
       // 仅保留白名单字段并截断 reason 长度，防止模型输出多余字段或超长文本写入 items.ai
       const cleanVerdict: AiVerdict = {
         index: v.index,
@@ -496,6 +501,7 @@ async function callOnce(
         ...(v.obtain !== undefined ? { obtain: v.obtain } : {}),
         ...(v.quality !== undefined ? { quality: v.quality } : {}),
         tags: normalizeAiTags(v.tags),
+        ...(friction.length ? { friction } : {}),
       };
       map.set(v.index, cleanVerdict);
     }

@@ -121,4 +121,20 @@ export const EN_TAXONOMY: Record<string, string> = {
   "免费试用 N 天或首月免费，到期要付费": "Free trial of N days or first month free, paid afterwards",
   "本质是商家推广自家付费服务，福利是引流钩子": "Essentially an ad for a paid service; the freebie is the hook",
   "要实付钱才拿得到": "Requires actual payment",
+
+  /* ---------------- 领取门槛 ---------------- */
+  需绑卡: "Card required",
+  自动续费: "Auto-renew",
+  需实名: "ID/KYC",
+  学生认证: "Student ID",
+  需邮寄: "Shipping",
+  需拉新: "Referral",
+
+  /* ---------------- 领取门槛说明 ---------------- */
+  "需要绑定信用卡 / 借记卡或验证支付方式": "Requires linking a credit/debit card or payment method",
+  "试用或首期后会自动续费扣款，需手动取消": "Auto-renews and charges after trial unless canceled",
+  "需要国内实名认证、身份证或刷脸验证": "Requires mainland China real-name KYC or face verification",
+  "需要学生身份、学信网或 .edu 教育邮箱认证": "Requires student verification or an .edu email",
+  "需要填写收货地址寄送实物或自付运费": "Requires a shipping address or paying postage",
+  "需要邀请好友、拉新助力或裂变解锁": "Requires inviting friends or referrals to unlock",
 };

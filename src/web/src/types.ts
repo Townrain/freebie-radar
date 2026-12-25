@@ -15,6 +15,8 @@ export type Item = {
   image_url?: string | null;
   tags: string[];
   codes: string[];
+  /** 领取门槛受控标签（需绑卡 / 自动续费 / 需实名 / 学生认证 / 需邮寄 / 需拉新） */
+  friction?: string[];
   content: string | null;
   price: number | null;
   is_free: number;
@@ -37,7 +39,7 @@ export type Item = {
   status: string;
   starred: boolean;
   liked: boolean;
-  ai: { keep?: boolean; reason?: string; category?: string; obtain?: string; quality?: number } | null;
+  ai: { keep?: boolean; reason?: string; category?: string; obtain?: string; quality?: number; friction?: string[] } | null;
   first_seen_at: string;
   last_seen_at: string;
   /** 同一福利被多少个源报道（1 = 只有这一条） */

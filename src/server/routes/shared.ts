@@ -54,6 +54,7 @@ import { getChannels, getChannelsSnapshot, resetChannels, saveChannels } from ".
 import { DEFAULT_CHANNELS } from "../../shared/channels.ts";
 import { contentSignals } from "../enrich/evidence.ts";
 import { enrichItem, resolveKind } from "../enrich/index.ts";
+import { resolveItemFriction } from "../enrich/friction.ts";
 import { guessObtain } from "../enrich/obtain.ts";
 import { applyChannelQuery } from "../../shared/channel-query.ts";
 import { TitleDeduper } from "../enrich/dedup.ts";
@@ -172,12 +173,15 @@ import {
   CATEGORY_GROUPS,
   CATEGORY_KEYS,
   CATEGORY_LABEL,
+  FRICTION_KEYS,
+  FRICTION_LABEL,
   KIND_LABEL,
   KIND_ORDER,
   OBTAIN_KEYS,
   OBTAIN_LABEL,
   isCategory,
   isContentKind,
+  isFrictionTag,
 } from "../../shared/taxonomy.ts";
 
 /**
@@ -720,10 +724,18 @@ export function shape(row: ItemRow, keywords: string[] = [], blockedBy: string |
       ai = null;
     }
   }
+  const friction = resolveItemFriction({
+    ai,
+    title: row.title,
+    summary: row.summary,
+    kind: row.kind,
+    category: row.category,
+  });
   return {
     ...row,
     tags,
     codes,
+    friction,
     ai,
     ...itemStateFlags(row, viewer),
     raw: undefined,
@@ -1550,6 +1562,14 @@ export function buildItemsQuery(
     if (modes.length) {
       where.push(`obtain IN (${modes.map(() => "?").join(",")})`);
       params.push(...modes);
+    }
+  }
+  // 排除领取门槛：默认不传时零开销；传入时综合 AI 标签与规则兜底做排除，兼容存量老数据与无 AI 部署
+  if (q.excludeFriction) {
+    const excluded = [...new Set(q.excludeFriction.split(",").map((s) => s.trim()).filter(isFrictionTag))];
+    if (excluded.length) {
+      where.push("has_any_friction(ai, title, summary, kind, category, ?) = 0");
+      params.push(excluded.join(","));
     }
   }
 

@@ -1,9 +1,9 @@
 import { X } from "lucide-react";
 import type { FeedState } from "../lib/feedQuery.ts";
 import { t } from "../lib/i18n.ts";
-import { KIND_LABEL, OBTAIN_LABEL } from "../../../shared/taxonomy.ts";
+import { FRICTION_LABEL, KIND_LABEL, OBTAIN_LABEL } from "../../../shared/taxonomy.ts";
 
-export type FilterKey = "search" | "source" | "category" | "lang" | "price" | "obtain" | "range" | "score" | "kind" | "unread";
+export type FilterKey = "search" | "source" | "category" | "lang" | "price" | "obtain" | "range" | "score" | "kind" | "friction" | "unread";
 
 type Chip = { key: FilterKey; value?: string; label: string; tone?: "accent" | "plain" };
 
@@ -18,6 +18,7 @@ export function activeFilterChips(
   if (state.lang !== "all") chips.push({ key: "lang", label: t("语言：{v}", { v: state.lang === "zh" ? t("仅看中文") : t("仅看英文") }) });
   if (state.kindFilter !== "auto") chips.push({ key: "kind", label: t("形态：{v}", { v: state.kindFilter === "all" ? t("全部") : t(KIND_LABEL[state.kindFilter] ?? state.kindFilter) }) });
   if (state.obtain !== "auto") chips.push({ key: "obtain", label: t("方式：{v}", { v: state.obtain === "all" ? t("全部") : t(OBTAIN_LABEL[state.obtain] ?? state.obtain) }) });
+  for (const tag of state.excludeFriction) chips.push({ key: "friction", value: tag, label: t("排除：{name}", { name: t(FRICTION_LABEL[tag] ?? tag) }) });
   if (state.priceCap !== "auto") chips.push({ key: "price", label: t("价格：{v}", { v: state.priceCap === "all" ? t("不限") : state.priceCap === "free" ? t("仅白嫖") : t("≤{v}元", { v: state.priceCap }) }) });
   if (state.range !== "auto") chips.push({ key: "range", label: t("时间：{v}", { v: state.range === "all" ? t("不限") : state.range === "1d" ? t("1 天内") : t("{n} 天内", { n: state.range.replace("d", "") }) }) });
   if (state.minScore !== "all") chips.push({ key: "score", label: t("评分：≥{n}", { n: state.minScore }) });

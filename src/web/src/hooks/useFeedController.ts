@@ -314,6 +314,9 @@ export function useFeedController() {
   const [categories, setCategories] = useState<string[]>(initialFeed.categories);
   const [catOpen, setCatOpen] = useState(false);
   const catRef = useRef<HTMLDivElement | null>(null);
+  const [excludeFriction, setExcludeFriction] = useState<string[]>(initialFeed.excludeFriction);
+  const [frictionOpen, setFrictionOpen] = useState(false);
+  const frictionRef = useRef<HTMLDivElement | null>(null);
   const [lang, setLang] = useState<"all" | "zh" | "en">(initialFeed.lang);
   const [sort, setSort] = useState(initialFeed.sort);
   const [range, setRange] = useState(initialFeed.range);
@@ -443,9 +446,22 @@ export function useFeedController() {
     return () => { document.removeEventListener("mousedown", onDoc); document.removeEventListener("keydown", onEscape); };
   }, [catOpen]);
 
+  useEffect(() => {
+    if (!frictionOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (frictionRef.current && !frictionRef.current.contains(e.target as Node)) setFrictionOpen(false);
+    };
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setFrictionOpen(false); frictionRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    };
+    document.addEventListener("mousedown", onDoc); document.addEventListener("keydown", onEscape);
+    return () => { document.removeEventListener("mousedown", onDoc); document.removeEventListener("keydown", onEscape); };
+  }, [frictionOpen]);
+
   const feedState = useMemo<FeedState>(() => ({
-    preset, search: debounced, source, categories, lang, sort, range, priceCap, minScore, obtain, kindFilter, unreadOnly,
-  }), [preset, debounced, source, categories, lang, sort, range, priceCap, minScore, obtain, kindFilter, unreadOnly]);
+    preset, search: debounced, source, categories, excludeFriction, lang, sort, range, priceCap, minScore, obtain, kindFilter, unreadOnly,
+  }), [preset, debounced, source, categories, excludeFriction, lang, sort, range, priceCap, minScore, obtain, kindFilter, unreadOnly]);
   // 请求口径：配置加载失败时把频道 preset 降到「全部收录」（固定视图不需要频道配置）。
   // state 与地址栏仍保留原 preset，配置恢复后再校验，见 requestPreset。
   const requestFeed = useMemo<FeedState>(() => {
@@ -485,6 +501,7 @@ export function useFeedController() {
     if (next.obtain !== undefined) setObtain(next.obtain);
     if (next.priceCap !== undefined) setPriceCap(next.priceCap);
     if (next.categories !== undefined) setCategories(next.categories);
+    if (next.excludeFriction !== undefined) setExcludeFriction(next.excludeFriction);
   }, [feedState, channels]);
 
   const activeFilterCount = countAdditionalFilters(feedState);
@@ -492,6 +509,7 @@ export function useFeedController() {
   const resetFilters = useCallback(() => {
     setSource("");
     setCategories([]);
+    setExcludeFriction([]);
     setLang("all");
     setSearch("");
     setDebounced("");
@@ -506,6 +524,7 @@ export function useFeedController() {
   const removeFilter = useCallback((key: FilterKey, value?: string) => {
     if (key === "search") { setSearch(""); setDebounced(""); }
     else if (key === "category") { if (value) setCategories((cur) => cur.filter((c) => c !== value)); }
+    else if (key === "friction") { if (value) setExcludeFriction((cur) => cur.filter((x) => x !== value)); }
     else if (key === "source") setSource("");
     else if (key === "lang") setLang("all");
     else if (key === "price") setPriceCap("auto");
@@ -584,6 +603,7 @@ export function useFeedController() {
     setPreset(next.preset);
     setSearch(next.search); setDebounced(next.search.trim()); setSource(next.source);
     setCategories((current) => current.join(",") === next.categories.join(",") ? current : next.categories);
+    setExcludeFriction((current) => current.join(",") === next.excludeFriction.join(",") ? current : next.excludeFriction);
     setLang(next.lang); setSort(next.sort); setRange(next.range); setPriceCap(next.priceCap);
     setMinScore(next.minScore); setObtain(next.obtain); setKindFilter(next.kindFilter); setUnreadOnly(next.unreadOnly);
   }, []);
@@ -591,7 +611,7 @@ export function useFeedController() {
   const closeOverlays = useCallback(() => {
     overlayEpoch.current += 1;
     setDetail(null); setQuickBlock(null); setCmdOpen(false); setShortcutsOpen(false); setRelatedOpen(null); setRelatedMap({});
-    setPushPreview(null); setBlockedPreview(null); setCatOpen(false); setMobileFilterBar(false);
+    setPushPreview(null); setBlockedPreview(null); setCatOpen(false); setFrictionOpen(false); setMobileFilterBar(false);
     setAuthOpen(false); setRssOpen(false); setWelcomeOpen(false); setPrefsOpen(false); setSourceDrawerOpen(false); setDetailError(null); setDetailLoading(false);
   }, []);
 
@@ -1225,7 +1245,7 @@ export function useFeedController() {
   // ⌘K / Ctrl+K 命令面板 & Readwise 风格键盘分诊流（仅 feed 视图且未聚焦输入框时生效）
   useEffect(() => {
     setActiveIndex(-1);
-  }, [preset, source, debounced, viewMode, tab, categories, lang, sort, range, priceCap, minScore, obtain, kindFilter, unreadOnly]);
+  }, [preset, source, debounced, viewMode, tab, categories, excludeFriction, lang, sort, range, priceCap, minScore, obtain, kindFilter, unreadOnly]);
 
   useEffect(() => {
     if (activeIndex >= visible.length) {
@@ -1474,6 +1494,11 @@ export function useFeedController() {
     catOpen,
     setCatOpen,
     catRef,
+    excludeFriction,
+    setExcludeFriction,
+    frictionOpen,
+    setFrictionOpen,
+    frictionRef,
     lang,
     setLang,
     sort,

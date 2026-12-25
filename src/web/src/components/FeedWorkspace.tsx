@@ -14,7 +14,7 @@ import { FeedToolbar } from "./FeedToolbar.tsx";
 import { ActiveFilters } from "./ActiveFilters.tsx";
 import { SECONDARY_VIEWS } from "../lib/channels.ts";
 import { t } from "../lib/i18n.ts";
-import { KIND_LABEL, KIND_ORDER, OBTAIN_HINT, categoriesForPreset, categoryLabelForPreset } from "../lib/sources.ts";
+import { FRICTION_HINT, FRICTION_LABEL, FRICTION_ORDER, KIND_LABEL, KIND_ORDER, OBTAIN_HINT, categoriesForPreset, categoryLabelForPreset } from "../lib/sources.ts";
 import { inheritedFilterLabels } from "../lib/feedQuery.ts";
 import { sourceName } from "../lib/sourceNames.ts";
 import type { FeedController } from "../hooks/useFeedController.ts";
@@ -22,7 +22,7 @@ import { SetupChecklist, SelfhostAdminHint, resolveChecklistRole, type Checklist
 
 /** 资源流工作区：频道栏、工具栏、筛选条、列表与空态。 */
 export function FeedWorkspace({ controller }: { controller: FeedController }) {
-  const { tab, channels, channelsStatus, feedReady, detail, setDetail, setQuickBlock, setCmdOpen, activeIndex, setActiveIndex, relatedOpen, setRelatedOpen, relatedMap, channelRef, channelScroll, syncChannelScroll, retryChannels, channelTabs, bootData, me, isPublicSite, adminReady, handleTab, handleMeSection, presets, guestHidden, guest, guestMode, personalStateReady, personalSuspended, canLike, canPersonalize, search, setSearch, setDebounced, source, setSourceDrawerOpen, categories, setCategories, catOpen, setCatOpen, catRef, lang, setLang, sort, setSort, range, setRange, priceCap, setPriceCap, minScore, setMinScore, obtain, setObtain, kindFilter, setKindFilter, preset, setPreset, viewMode, showRowSummary, toggleRowSummary, personalSort, setPrefsOpen, togglePersonalSort, updateViewMode, unreadOnly, setUnreadOnly, mobileFilterBar, setMobileFilterBar, advancedFilters, setAdvancedFilters, copyCode, feedState, requestFeed, policyLabels, switchPreset, activeFilterCount, resetFilters, removeFilter, stats, items, closedResolved, feedListRef, patch, refreshAll, markVisibleRead, visible, feedTotal, pruneClosed, exportUrl } = controller;
+  const { tab, channels, channelsStatus, feedReady, detail, setDetail, setQuickBlock, setCmdOpen, activeIndex, setActiveIndex, relatedOpen, setRelatedOpen, relatedMap, channelRef, channelScroll, syncChannelScroll, retryChannels, channelTabs, bootData, me, isPublicSite, adminReady, handleTab, handleMeSection, presets, guestHidden, guest, guestMode, personalStateReady, personalSuspended, canLike, canPersonalize, search, setSearch, setDebounced, source, setSourceDrawerOpen, categories, setCategories, catOpen, setCatOpen, catRef, excludeFriction, setExcludeFriction, frictionOpen, setFrictionOpen, frictionRef, lang, setLang, sort, setSort, range, setRange, priceCap, setPriceCap, minScore, setMinScore, obtain, setObtain, kindFilter, setKindFilter, preset, setPreset, viewMode, showRowSummary, toggleRowSummary, personalSort, setPrefsOpen, togglePersonalSort, updateViewMode, unreadOnly, setUnreadOnly, mobileFilterBar, setMobileFilterBar, advancedFilters, setAdvancedFilters, copyCode, feedState, requestFeed, policyLabels, switchPreset, activeFilterCount, resetFilters, removeFilter, stats, items, closedResolved, feedListRef, patch, refreshAll, markVisibleRead, visible, feedTotal, pruneClosed, exportUrl } = controller;
   const checklistRole = bootData ? resolveChecklistRole({ siteMode: bootData.siteMode, adminReady, isAdmin: Boolean(bootData.isAdmin) }) : "reader";
   const handleChecklistAction = (target: ChecklistTarget) => {
     if (target === "channels") {
@@ -254,6 +254,81 @@ export function FeedWorkspace({ controller }: { controller: FeedController }) {
                       </div>
                     )}
                   </div>
+
+                  {/* 领取门槛排除多选浮层（避坑：需绑卡 / 自动续费 / 需实名 / 学生认证 / 需邮寄 / 需拉新） */}
+                  {preset !== "news" && preset !== "info" && (
+                    <div className="filter-friction relative" ref={frictionRef}>
+                      <button
+                        type="button"
+                        aria-expanded={frictionOpen}
+                        aria-controls="friction-filter-options"
+                        onClick={() => setFrictionOpen((v) => !v)}
+                        className={
+                          "inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] transition-colors " +
+                          (excludeFriction.length
+                            ? "border-alert-border bg-alert-subtle font-medium text-alert"
+                            : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                        }
+                        title={t("一键排除需绑卡、自动续费、需实名等门槛较高的条目")}
+                      >
+                        <span>
+                          {excludeFriction.length === 0
+                            ? t("排除门槛")
+                            : excludeFriction.length === 1
+                              ? t("排除：{name}", { name: t(FRICTION_LABEL[excludeFriction[0]!] ?? excludeFriction[0]!) })
+                              : t("排除门槛：已选 {n} 项", { n: excludeFriction.length })}
+                        </span>
+                        <ChevronDown size={12} />
+                      </button>
+                      {frictionOpen && (
+                        <div
+                          id="friction-filter-options"
+                          role="group"
+                          aria-label={t("排除领取门槛")}
+                          className="pop-enter panel absolute top-full left-0 z-40 mt-1.5 w-[250px] p-2.5 shadow-lg"
+                        >
+                          <div className="mb-2 flex items-center justify-between text-[11px] text-ink-500">
+                            <span>{t("勾选要隐藏的领取门槛")}</span>
+                            {excludeFriction.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setExcludeFriction([])}
+                                className="font-medium text-accent hover:underline"
+                              >
+                                {t("清空")}
+                              </button>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-2 gap-1">
+                            {FRICTION_ORDER.map((tag) => {
+                              const checked = excludeFriction.includes(tag);
+                              return (
+                                <button
+                                  key={tag}
+                                  type="button"
+                                  aria-pressed={checked}
+                                  title={t(FRICTION_HINT[tag] ?? "")}
+                                  onClick={() =>
+                                    setExcludeFriction((cur) =>
+                                      cur.includes(tag) ? cur.filter((x) => x !== tag) : [...cur, tag],
+                                    )
+                                  }
+                                  className={
+                                    "rounded border px-2 py-1.5 text-left text-[12px] transition-colors " +
+                                    (checked
+                                      ? "border-alert-border bg-alert-subtle font-medium text-alert"
+                                      : "border-ink-200 bg-surface text-ink-700 hover:bg-ink-100")
+                                  }
+                                >
+                                  <span className="truncate">{t(FRICTION_LABEL[tag] ?? tag)}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* 内容形态筛选 */}
                   {advancedFilters && <select

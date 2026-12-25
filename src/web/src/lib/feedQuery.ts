@@ -1,5 +1,5 @@
 import { applyChannelQuery } from "../../../shared/channel-query.ts";
-import { isCategory, isContentKind, isObtainMode } from "../../../shared/taxonomy.ts";
+import { isCategory, isContentKind, isFrictionTag, isObtainMode } from "../../../shared/taxonomy.ts";
 import { DEFAULT_CHANNELS, FIXED_VIEW_KEYS, categoriesForPreset, visibleChannels, type ChannelConfig, type ChannelLoadStatus } from "../../../shared/channels.ts";
 export type FeedState = {
   preset: string;
@@ -13,12 +13,13 @@ export type FeedState = {
   minScore: string;
   obtain: string;
   kindFilter: string;
+  excludeFriction: string[];
   unreadOnly: boolean;
 };
 
 export const DEFAULT_FEED_STATE: FeedState = {
   preset: "verified", search: "", source: "", categories: [], lang: "all", sort: "newest",
-  range: "auto", priceCap: "auto", minScore: "all", obtain: "auto", kindFilter: "auto", unreadOnly: false,
+  range: "auto", priceCap: "auto", minScore: "all", obtain: "auto", kindFilter: "auto", excludeFriction: [], unreadOnly: false,
 };
 
 /**
@@ -85,6 +86,7 @@ export function readFeedState(
     minScore: pick(p.get("score"), ["all", "50", "60", "70"], "all"),
     obtain: obtain === "all" || isObtainMode(obtain) ? obtain : "auto",
     kindFilter: kind === "all" || isContentKind(kind) ? kind : "auto",
+    excludeFriction: [...new Set((p.get("excludeFriction") ?? "").split(",").filter((v) => isFrictionTag(v)))],
     unreadOnly: p.get("unread") === "1",
   };
 }
@@ -99,8 +101,9 @@ export function writeFeedSearch(search: string, state: FeedState): string {
     // 一旦被省略，链接在配置变化后就指向了别的频道（S2：切一次 tab 就丢 preset 就是从这里来的）。
     if (field === "preset" || value !== DEFAULT_FEED_STATE[field]) p.set(key, value);
   }
-  p.delete("category"); p.delete("unread");
+  p.delete("category"); p.delete("excludeFriction"); p.delete("unread");
   if (state.categories.length) p.set("category", state.categories.join(","));
+  if (state.excludeFriction.length) p.set("excludeFriction", state.excludeFriction.join(","));
   if (state.unreadOnly) p.set("unread", "1");
   const result = p.toString();
   return result ? "?" + result : "";
@@ -114,6 +117,7 @@ export function buildFeedQuery(state: FeedState, now = Date.now(), channels: Cha
   if (state.lang !== "all") q.lang = state.lang;
   if (state.kindFilter !== "auto") q.kind = state.kindFilter === "all" ? "" : state.kindFilter;
   if (state.obtain !== "auto") q.obtain = state.obtain === "all" ? "" : state.obtain;
+  if (state.excludeFriction.length) q.excludeFriction = state.excludeFriction.join(",");
   if (state.priceCap === "free") q.freeOnly = "1";
   else if (state.priceCap !== "auto" && state.priceCap !== "all") q.maxPrice = state.priceCap;
   if (state.minScore !== "all") q.minScore = state.minScore;
@@ -170,6 +174,7 @@ export function filtersAfterPresetSwitch(state: FeedState, nextPreset: string, c
     obtain: "auto",
     priceCap: "auto",
     categories: state.categories.filter((key) => allowed.has(key)),
+    ...(nextPreset === "news" || nextPreset === "info" ? { excludeFriction: [] } : {}),
   };
 }
 
@@ -297,7 +302,7 @@ export function buildStatsQuery(query: string): string {
 }
 
 export function countAdditionalFilters(state: FeedState): number {
-  return [state.source, state.categories.length, state.lang !== "all", state.search.trim(), state.minScore !== "all", state.unreadOnly, state.kindFilter !== "auto", state.priceCap !== "auto", state.obtain !== "auto", state.range !== "auto", state.sort !== "newest"].filter(Boolean).length;
+  return [state.source, state.categories.length, state.excludeFriction.length, state.lang !== "all", state.search.trim(), state.minScore !== "all", state.unreadOnly, state.kindFilter !== "auto", state.priceCap !== "auto", state.obtain !== "auto", state.range !== "auto", state.sort !== "newest"].filter(Boolean).length;
 }
 
 /** Describe actual enforced constraints, not a blanket claim that AI keep means free. */

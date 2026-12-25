@@ -253,6 +253,64 @@ export function isObtainMode(v: unknown): v is ObtainMode {
 }
 
 /* ------------------------------------------------------------------ *
+ * 领取门槛（friction）
+ * ------------------------------------------------------------------ */
+
+export const FRICTION_KEYS = [
+  "card_required",
+  "auto_renew",
+  "realname_cn",
+  "edu_required",
+  "physical_ship",
+  "invite_only",
+] as const;
+
+export type FrictionTag = (typeof FRICTION_KEYS)[number];
+
+const FRICTION_LABEL_BY_KEY = {
+  card_required: "需绑卡",
+  auto_renew: "自动续费",
+  realname_cn: "需实名",
+  edu_required: "学生认证",
+  physical_ship: "需邮寄",
+  invite_only: "需拉新",
+} satisfies Record<FrictionTag, string>;
+
+export const FRICTION_LABEL: Record<string, string> = FRICTION_LABEL_BY_KEY;
+
+const FRICTION_HINT_BY_KEY = {
+  card_required: "需要绑定信用卡 / 借记卡或验证支付方式",
+  auto_renew: "试用或首期后会自动续费扣款，需手动取消",
+  realname_cn: "需要国内实名认证、身份证或刷脸验证",
+  edu_required: "需要学生身份、学信网或 .edu 教育邮箱认证",
+  physical_ship: "需要填写收货地址寄送实物或自理邮费",
+  invite_only: "需要邀请好友、拉新助力或裂变解锁",
+} satisfies Record<FrictionTag, string>;
+
+export const FRICTION_HINT: Record<string, string> = FRICTION_HINT_BY_KEY;
+
+export const FRICTION_ORDER = FRICTION_KEYS;
+
+export const FRICTION_SET: ReadonlySet<string> = new Set<string>(FRICTION_KEYS);
+
+export function isFrictionTag(v: unknown): v is FrictionTag {
+  return typeof v === "string" && FRICTION_SET.has(v);
+}
+
+/** 过滤并去重领取门槛标签，按固定展示顺序返回。 */
+export function normalizeFrictionTags(raw: unknown): FrictionTag[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<FrictionTag>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const key = item.trim();
+    if (isFrictionTag(key)) seen.add(key);
+  }
+  if (!seen.size) return [];
+  return FRICTION_ORDER.filter((k) => seen.has(k));
+}
+
+/* ------------------------------------------------------------------ *
  * 下拉选项（数据源运维 / 推送规则共用）
  * ------------------------------------------------------------------ */
 
