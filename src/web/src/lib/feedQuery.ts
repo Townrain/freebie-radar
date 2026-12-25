@@ -86,7 +86,7 @@ export function readFeedState(
     minScore: pick(p.get("score"), ["all", "50", "60", "70"], "all"),
     obtain: obtain === "all" || isObtainMode(obtain) ? obtain : "auto",
     kindFilter: kind === "all" || isContentKind(kind) ? kind : "auto",
-    excludeFriction: [...new Set((p.get("excludeFriction") ?? "").split(",").filter((v) => isFrictionTag(v)))],
+    excludeFriction: [...new Set((p.get("excludeFriction") ?? "").split(",").map((v) => v.trim()).filter((v) => isFrictionTag(v)))],
     unreadOnly: p.get("unread") === "1",
   };
 }

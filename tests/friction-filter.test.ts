@@ -105,6 +105,17 @@ test("guessFriction 准确识别 6 类门槛并避开显式否定、非银行卡
     guessFriction("免费领取软件激活码，需提供卡密兑换，需打卡 3 天，无拉新不拉新，需要月卡用户"),
     [],
   );
+  // Review P2-2 反例：含填充词的否定表达不得误标
+  assert.deepEqual(guessFriction("无需进行实名认证即可领取"), []);
+  assert.deepEqual(guessFriction("无需任何实名认证"), []);
+  assert.deepEqual(guessFriction("无需提供信用卡"), []);
+  assert.deepEqual(guessFriction("可随时取消自动续费"), []);
+
+  // Review P2-2 正例：常见带量词 / 简称写法不得漏标
+  assert.deepEqual(guessFriction("需要一张海外信用卡"), ["card_required"]);
+  assert.deepEqual(guessFriction("绑卡送 20 元"), ["card_required"]);
+  assert.deepEqual(guessFriction("需要实名"), ["realname_cn"]);
+  assert.deepEqual(guessFriction("免绑卡送 20 元"), []);
 
   // 新闻/资讯不标门槛
   assert.deepEqual(
@@ -230,10 +241,60 @@ test("GET /api/items?excludeFriction 精确排除 AI 与规则命中的门槛条
       [cleanId],
     );
   }
+
+  // 单传 /api/stats?excludeFriction=（不带 preset）时 byCategory 与列表口径一致
+  const statsRes = await app.request("/api/stats?excludeFriction=card_required,edu_required");
+  assert.equal(statsRes.status, 200);
+  const statsBody = (await statsRes.json()) as { byCategory: Array<{ category: string | null; n: number }> };
+  const aiCount = statsBody.byCategory.find((c) => c.category === "ai")?.n ?? 0;
+  assert.equal(aiCount, 1);
+});
+
+test("长摘要（>200 字）下列表返回的 friction、详情返回的 friction 与 excludeFriction SQL 排除完全一致", async () => {
+  const padding = "活动背景与玩法介绍。".repeat(30); // > 250 字，门槛词在第 200 字之后
+  const longSummary = `${padding}注意：领取前需要一张海外信用卡用于验证，试用期满会自动续费。`;
+  const longId = insertItem({
+    title: "某云免费开发者额度（长说明）",
+    summary: longSummary,
+    ai: null,
+  });
+  const cleanId = insertItem({
+    title: "普通免门槛开源工具",
+    summary: "点开即用，无需绑定任何卡。",
+    ai: null,
+  });
+
+  // 列表虽然截断 summary 到 200 字，但经由 SQL 投影 friction_csv 仍基于全量 summary 返回完整门槛徽章
+  const listRes = await app.request("/api/items?preset=all&limit=20");
+  assert.equal(listRes.status, 200);
+  const listBody = (await listRes.json()) as {
+    items: Array<{ id: number; summary: string | null; friction: string[] }>;
+  };
+  const listedLong = listBody.items.find((it) => it.id === longId);
+  assert.ok(listedLong);
+  assert.equal(listedLong.summary?.length, 200);
+  assert.deepEqual(listedLong.friction, ["card_required", "auto_renew"]);
+
+  // 详情返回与列表完全一致
+  const detailRes = await app.request(`/api/items/${longId}`);
+  assert.equal(detailRes.status, 200);
+  const detailBody = (await detailRes.json()) as { id: number; friction: string[] };
+  assert.deepEqual(detailBody.friction, ["card_required", "auto_renew"]);
+
+  // 排除需绑卡后该长摘要条目被一致过滤掉
+  const filteredRes = await app.request("/api/items?preset=all&excludeFriction=card_required");
+  assert.equal(filteredRes.status, 200);
+  const filteredBody = (await filteredRes.json()) as { total: number; items: Array<{ id: number }> };
+  assert.equal(filteredBody.total, 1);
+  assert.deepEqual(
+    filteredBody.items.map((it) => it.id),
+    [cleanId],
+  );
 });
 
 test("feedQuery 正确读写、统计并在切到 news/info 频道时清空 excludeFriction", () => {
-  const parsed = readFeedState("?preset=verified&excludeFriction=card_required,invalid,auto_renew,card_required");
+  // 带空格逗号分隔与重复/非法值也能规范化解析（与后端 trim 口径一致）
+  const parsed = readFeedState("?preset=verified&excludeFriction=card_required, invalid, auto_renew , card_required");
   assert.deepEqual(parsed.excludeFriction, ["card_required", "auto_renew"]);
   assert.equal(countAdditionalFilters(parsed), 1);
 

@@ -120,7 +120,7 @@ curl -X POST https://your-host/api/admin/bot-tokens \
 ### 字段表
 
 默认返回下面 12 个核心字段；传 `personal=1` 时额外附带 `personal_score` 与 `personal_multiplier`（共 14 个字段）及顶层 `personal_active`。
-**不含** `summary / tags / raw / status / starred / liked / read / ai` 原对象等网页专用字段。
+**不含** `summary / tags / friction / raw / status / starred / liked / read / ai` 原对象等网页专用字段（网页与公开 RSS 列表接口 `/api/items`、`/api/items/:id` 额外返回 `friction` 领取门槛数组并支持 `?excludeFriction=card_required,auto_renew,realname_cn,edu_required,physical_ship,invite_only` 排除筛选）。
 `null` 表示站点没有该数据；`codes` 恒为数组。
 
 | 字段 | 类型 | 含义 |

@@ -9,15 +9,15 @@ import { FRICTION_ORDER, isFrictionTag, normalizeFrictionTags, type FrictionTag 
 
 const CARD_MODIFIER = "(?:海外|境外|国外|国际|国内|外币|双币|虚拟|实体|美区|港区|visa|mastercard|amex|\\s)*";
 const NEG_CARD_RE = new RegExp(
-  `(?:无需|无须|不用|不必|不需要|免|不需|未要求)\\s*(?:绑定?|验证|填写)?\\s*${CARD_MODIFIER}(?:信用|银行|借记|外币|双币|虚拟|支付)?卡|\\bno\\s+(?:credit\\s+)?card(?:\\s+required|\\s+needed)?\\b|\\bwithout\\s+(?:a\\s+)?(?:credit\\s+)?card\\b|\\bcardless\\b`,
+  `(?:无需|无须|不用|不必|不需要|免|不需|未要求)\\s*(?:绑定?|验证|填写|提供|使用|输入|准备|持有|进行|任何|一张|1张|\\s)*${CARD_MODIFIER}(?:信用|银行|借记|外币|双币|虚拟|支付)?卡|\\bno\\s+(?:credit\\s+)?card(?:\\s+required|\\s+needed)?\\b|\\bwithout\\s+(?:a\\s+)?(?:credit\\s+)?card\\b|\\bcardless\\b`,
   "gi",
 );
 // 注意：无「绑」字时必须明确出现银行/信用/借记/外币/双币/支付卡，防止「需提供卡密」「需要月卡」「需打卡」误报
 const POS_CARD_RE = new RegExp(
-  `(?:需(?:要)?|须|必须|要求|强制)\\s*(?:绑定?|验证|提供)?\\s*${CARD_MODIFIER}(?:信用|银行|借记|外币|双币|支付)卡` +
-    `|(?:需(?:要)?|须|必须|要求|强制)\\s*绑(?:定)?\\s*${CARD_MODIFIER}(?:虚拟)?卡` +
-    `|绑(?:定)?\\s*${CARD_MODIFIER}(?:信用|银行|借记|外币|双币|虚拟|支付)卡` +
-    `|绑卡(?:领取|验证|试用|开通|免费|可领|才能|才可|白嫖)|验卡|预授权扣费` +
+  `(?:需(?:要)?|须|必须|要求|强制)\\s*(?:绑定?|验证|提供|准备|持有|一张|1张|\\s)*${CARD_MODIFIER}(?:信用|银行|借记|外币|双币|支付)卡` +
+    `|(?:需(?:要)?|须|必须|要求|强制)\\s*绑(?:定)?\\s*(?:一张|1张|\\s)*${CARD_MODIFIER}(?:虚拟)?卡` +
+    `|绑(?:定)?\\s*(?:一张|1张|\\s)*${CARD_MODIFIER}(?:信用|银行|借记|外币|双币|虚拟|支付)卡` +
+    `|绑卡(?:领取|验证|试用|开通|免费|可领|才能|才可|白嫖|送|得|领|即|返|立减|激活|奖励)|验卡|预授权扣费` +
     `|\\b(?:credit|debit|billing)\\s+card\\s+(?:is\\s+)?required\\b` +
     `|\\brequires?\\s+(?:a\\s+)?(?:credit|debit|billing)\\s+card\\b` +
     `|\\bcard\\s+required\\b`,
@@ -25,14 +25,14 @@ const POS_CARD_RE = new RegExp(
 );
 
 const NEG_AUTO_RENEW_RE =
-  /(?:不会|无需担心|没有|无|不)\s*(?:自动续费|自动扣费|自动扣款|自动转付费|到期自动扣)|\bno\s+auto[\s-]?renew(?:al)?\b|\bdoes\s+not\s+auto[\s-]?renew\b/gi;
+  /(?:不会|无需担心|没有|无|不)\s*(?:自动续费|自动扣费|自动扣款|自动转付费|到期自动扣)|(?:可|支持)?随时取消(?:自动)?续费|\bno\s+auto[\s-]?renew(?:al)?\b|\bdoes\s+not\s+auto[\s-]?renew\b/gi;
 const POS_AUTO_RENEW_RE =
   /自动续费|自动扣费|自动扣款|自动转付费|到期自动(?:扣|续)|记得(?:及时)?取消(?:订阅|续费)|忘记取消会扣|\bauto[\s-]?renew(?:s|al|ing)?\b|\bautomatically\s+renew(?:s|ed)?\b|\bbilled\s+(?:monthly|annually|yearly|after\s+(?:the\s+)?trial)\b/i;
 
 const NEG_REALNAME_RE =
-  /(?:无需|无须|不用|不必|不需要|免|不需)\s*(?:国内)?(?:实名|身份(?:证)?(?:认证|验证)?|人脸(?:识别)?|刷脸)|\bno\s+kyc\b/gi;
+  /(?:无需|无须|不用|不必|不需要|免|不需)\s*(?:进行|完成|做|填写|提交|提供|任何|\s)*(?:国内)?(?:实名(?:认证|核验|验证)?|身份(?:证)?(?:认证|验证|核验)?|人脸(?:识别)?|刷脸)|\bno\s+kyc\b/gi;
 const POS_REALNAME_RE =
-  /(?:需(?:要)?|须|必须)?(?:国内)?实名认证|需实名|实名(?:核验|认证|才能|才可|领取)|身份证(?:认证|验证|核验)|人脸识别|扫脸认证|刷脸认证|活体检测|支付宝实名/i;
+  /(?:需(?:要)?|须|必须|要求)?\s*(?:进行|完成|做|先)?\s*(?:国内)?实名认证|(?:需(?:要)?|须|必须|要求)\s*(?:进行|完成|做|先)?\s*(?:国内)?实名|实名(?:核验|才能|才可|领取)|身份证(?:认证|验证|核验)|人脸识别|扫脸认证|刷脸认证|活体检测|支付宝实名/i;
 
 const NEG_EDU_RE =
   /(?:无需|无须|不用|不必|不需要|免|不限|非)\s*(?:学生(?:认证|身份)?|教育(?:邮箱|认证)|\.edu)/gi;
@@ -140,6 +140,18 @@ export function resolveItemFriction(input: {
     merged.add(tag);
   }
   return FRICTION_ORDER.filter((tag) => merged.has(tag));
+}
+
+/** 供 SQLite 列表投影函数 `friction_csv` 调用：基于全量 `summary` 与 `ai` 返回逗号分隔门槛列表。 */
+export function resolveItemFrictionCsv(input: {
+  ai?: string | null;
+  title: string;
+  summary?: string | null;
+  kind?: string | null;
+  category?: string | null;
+}): string {
+  const tags = resolveItemFriction(input);
+  return tags.length ? tags.join(",") : "";
 }
 
 let cachedTargetsCsv = "";

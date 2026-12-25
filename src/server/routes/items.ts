@@ -831,7 +831,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     );
 
     const hasChannelFilter = Boolean(
-      q.preset || q.kind || q.obtain || q.aiOnly || q.hideRejected || q.unexpired || q.freeOnly || q.maxPrice ||
+      q.preset || q.kind || q.obtain || q.excludeFriction || q.aiOnly || q.hideRejected || q.unexpired || q.freeOnly || q.maxPrice ||
       q.source || q.search || q.since || q.lang || q.hasCodes || q.expiring || q.starred ||
       q.unread || q.subscribed || q.minScore || q.status,
     );

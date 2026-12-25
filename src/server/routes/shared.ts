@@ -271,12 +271,14 @@ export type ItemRow = {
   first_seen_at: string;
   last_seen_at: string;
   canonical_id?: number | null;
+  /** SQL 投影基于全量 summary + ai 预计算的逗号分隔领取门槛，避免列表 200 字截断造成徽章与筛选口径漂移 */
+  friction_csv?: string | null;
 };
 
 // List payloads never select full snapshots. The drawer fetches content on demand.
 // liked 也必须在列表里：自建模式的点赞状态就存在 items 上，没有 applyUserStates 覆盖层，
 // 少了这一列前端永远显示「未赞」，从列表点一次也取消不掉。
-export const LIST_COLUMNS = "id, source_id, external_id, url, url_key, title_key, title, SUBSTR(summary, 1, 1200) AS summary, author, category, image_url, kind, ai_quality, tags, codes, price, is_free, obtain, score, expires_at, published_at, status, starred, liked, ai, read_at, opened_at, pushed_at, first_seen_at, last_seen_at, canonical_id";
+export const LIST_COLUMNS = "id, source_id, external_id, url, url_key, title_key, title, SUBSTR(summary, 1, 1200) AS summary, author, category, image_url, kind, ai_quality, tags, codes, price, is_free, obtain, score, expires_at, published_at, status, starred, liked, ai, read_at, opened_at, pushed_at, first_seen_at, last_seen_at, canonical_id, friction_csv(ai, title, summary, kind, category) AS friction_csv";
 /**
  * `/api/items` 的**列表投影**：和 LIST_COLUMNS 逐列相同，只有摘要截 200 而不是 1200。
  *
@@ -724,15 +726,19 @@ export function shape(row: ItemRow, keywords: string[] = [], blockedBy: string |
       ai = null;
     }
   }
-  const friction = resolveItemFriction({
-    ai,
-    title: row.title,
-    summary: row.summary,
-    kind: row.kind,
-    category: row.category,
-  });
+  const friction =
+    typeof row.friction_csv === "string"
+      ? (row.friction_csv ? row.friction_csv.split(",").filter(isFrictionTag) : [])
+      : resolveItemFriction({
+          ai,
+          title: row.title,
+          summary: row.summary,
+          kind: row.kind,
+          category: row.category,
+        });
   return {
     ...row,
+    friction_csv: undefined,
     tags,
     codes,
     friction,

@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import { config } from "./config.ts";
 import { noteQuery, slowQueryEnabled } from "./slowlog.ts";
 import { bankcardPeriodicMergeKey } from "./enrich/dedup.ts";
-import { hasAnyFriction } from "./enrich/friction.ts";
+import { hasAnyFriction, resolveItemFrictionCsv } from "./enrich/friction.ts";
 
 let db: DatabaseSync | null = null;
 let dbGeneration = 0;
@@ -1062,6 +1062,15 @@ export function getDb(): DatabaseSync {
       targetsCsv: csv,
     }) ? 1 : 0;
   });
+  db.function("friction_csv", { deterministic: true }, (ai, title, summary, kind, category) =>
+    resolveItemFrictionCsv({
+      ai: typeof ai === "string" ? ai : null,
+      title: typeof title === "string" ? title : "",
+      summary: typeof summary === "string" ? summary : null,
+      kind: typeof kind === "string" ? kind : null,
+      category: typeof category === "string" ? category : null,
+    }),
+  );
   return db;
 }
 

@@ -139,7 +139,7 @@ SESSION_SECRET=
 
 | 地址 | 说明 |
 | --- | --- |
-| `/rss.xml` | 公开源，支持 `preset` `kind` `category` `excludeCategory` `source` `obtain` `minScore` `freeOnly` `hasCodes` `lang` `search` `limit` |
+| `/rss.xml` | 公开源，支持 `preset` `kind` `category` `excludeCategory` `source` `obtain` `excludeFriction` `minScore` `freeOnly` `hasCodes` `lang` `search` `limit` |
 | `/api/rss` | 同上，别名 |
 | `/rss/u/<token>.xml` | 个人源：自动排除你关掉的条目 + 你的个人屏蔽词 |
 | `/rss/u/<token>.xml?mode=push` | 完全按你的个人推送规则过滤 |

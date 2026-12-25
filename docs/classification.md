@@ -72,3 +72,20 @@
 优先级：**人工纠正 > 源固定分类 > 内容证据校验 > 关键词/AI建议**。人工分类在重采、后台 AI 审核、历史重整及 CLI 写入时保持；SQLite 触发器额外保护不会被其它写入覆盖。可只固定一个维度，其余维度保持自动。
 
 人工移动只改全站分类/形态，不改变发布/过期状态、不触发推送、不把被 AI 拒绝的条目重新放行。普通用户仅可修改个人状态，无法修改全站分类；备注和人工管理信息也不向普通接口返回。
+
+## 领取门槛（`friction`）标签
+
+除「内容形态（`kind`）× 领域（`category`）× 获取方式（`obtain`）」外，条目还会产出受控的领取门槛数组 `friction`（定义源见 `src/shared/taxonomy.ts`）：
+
+| 枚举 | 中文标签 | 说明 |
+| --- | --- | --- |
+| `card_required` | 需绑卡 | 需要绑定信用卡 / 借记卡或验证支付方式 |
+| `auto_renew` | 自动续费 | 试用或首期后会自动续费扣款，需手动取消 |
+| `realname_cn` | 需实名 | 需要国内实名认证、身份证或刷脸验证 |
+| `edu_required` | 学生认证 | 需要学生身份、学信网或 `.edu` 教育邮箱认证 |
+| `physical_ship` | 需邮寄 | 需要填写收货地址寄送实物或自理邮费 |
+| `invite_only` | 需拉新 | 需要邀请好友、拉新助力或裂变解锁 |
+
+- **全站共享、零 Schema 迁移**：AI 一审 JSON 顺带输出可选 `friction` 字段存进 `items.ai`，并由 `src/server/enrich/friction.ts` 零 Token 规则兜底与融合（剥离「免绑卡 / 无需实名 / 可随时取消自动续费」等否定表达，跳过 `news` / `info`）。
+- **列表与详情口径一致**：列表投影通过 SQL 确定性函数 `friction_csv(...)` 基于全量 `summary` 与 `ai` 计算 `friction`，并与 `GET /api/items?excludeFriction=card_required,realname_cn`、`/api/stats`、`/rss.xml` 共用同一判定口径。
+
