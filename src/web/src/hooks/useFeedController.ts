@@ -732,18 +732,25 @@ export function useFeedController() {
     };
 
     let cancelDwell: () => void = () => {};
-    const onHidden = () => {
+    let reobserveVisible: () => void = () => {};
+    const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
         cancelDwell();
         flush(true);
+      } else if (document.visibilityState === "visible") {
+        reobserveVisible();
       }
     };
     const onPageHide = () => {
       cancelDwell();
       flush(true);
     };
-    document.addEventListener("visibilitychange", onHidden);
+    const onPageShow = () => {
+      if (document.visibilityState !== "hidden") reobserveVisible();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
 
     // 上一个 effect 卸载时可能留下未发出的 pending（在途请求占着并发位没发出去），挂载即补一次调度。
     if (targetPending.size > 0) scheduleFlush(0);
@@ -753,8 +760,9 @@ export function useFeedController() {
       return () => {
         disposed = true;
         if (exposureFlushRef.current === kick) exposureFlushRef.current = null;
-        document.removeEventListener("visibilitychange", onHidden);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
         window.removeEventListener("pagehide", onPageHide);
+        window.removeEventListener("pageshow", onPageShow);
         if (timer !== null) window.clearTimeout(timer);
         if (reportedExposuresRef.current === targetReported) flush(true);
       };
@@ -770,9 +778,24 @@ export function useFeedController() {
       onStopObserving: (target) => observer?.unobserve(target),
     });
     cancelDwell = () => dwellTracker.cancelAll();
+    reobserveVisible = () => {
+      if (disposed || !observer) return;
+      // 切后台/bfcache 恢复后露出比例未变，IntersectionObserver 不会自动重发回调；
+      // 对尚未处理的节点重新 observe 以开启新一轮 700ms 停留计时。
+      const currentNodes = container.querySelectorAll<HTMLElement>("[data-item-id]");
+      currentNodes.forEach((node) => {
+        const rawId = node.dataset.itemId;
+        const id = rawId ? Number(rawId) : NaN;
+        if (!Number.isSafeInteger(id) || id <= 0) return;
+        if (targetReported.has(id) || targetPending.has(id) || targetInFlight.has(id)) return;
+        observer!.unobserve(node);
+        observer!.observe(node);
+      });
+    };
 
     observer = new IntersectionObserver(
       (entries) => {
+        if (document.visibilityState === "hidden") return;
         dwellTracker.handleEntries(
           entries.map((entry) => {
             const rawId = (entry.target as HTMLElement).dataset.itemId;
@@ -794,8 +817,9 @@ export function useFeedController() {
       dwellTracker.dispose();
       if (exposureFlushRef.current === kick) exposureFlushRef.current = null;
       observer?.disconnect();
-      document.removeEventListener("visibilitychange", onHidden);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
       if (timer !== null) window.clearTimeout(timer);
       if (reportedExposuresRef.current === targetReported) flush(true);
     };

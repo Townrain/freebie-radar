@@ -714,4 +714,50 @@ describe("推送面板组件行为（真实浏览器）", () => {
       await page.close();
     }
   });
+
+  test("App 曝光上报（真实 Chrome）：700ms 内切后台再切回前台且不滚动，仍能补报视口曝光", async () => {
+    assert.ok(browser, "浏览器未启动");
+    const page = await newHarnessPage(browser);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.addInitScript(() => {
+      let vis: DocumentVisibilityState = "visible";
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => vis,
+      });
+      (window as unknown as { __setVisibility: (next: DocumentVisibilityState) => void }).__setVisibility = (next) => {
+        vis = next;
+        document.dispatchEvent(new Event("visibilitychange"));
+      };
+    });
+    const posts: Array<{ itemIds: number[]; source?: string }> = [];
+    try {
+      await stubAppApi(page, {
+        items: [appItem(301), appItem(302)],
+        onExposure: (body) => {
+          posts.push(body);
+          return { status: 200, body: { ok: true, recorded: body.itemIds.length, skipped: 0 } };
+        },
+      });
+      await page.goto(appHarnessUrl);
+      await page.locator("[data-item-id]").first().waitFor({ timeout: 30_000 });
+      // 在 700ms 停留门槛到达之前立即切后台，取消挂起计时器
+      await page.evaluate(() => (window as unknown as { __setVisibility: (v: DocumentVisibilityState) => void }).__setVisibility("hidden"));
+      await new Promise((r) => setTimeout(r, 1100));
+      assert.equal(posts.length, 0, `后台期间未满 700ms 不应上报曝光，实际 ${JSON.stringify(posts)}`);
+
+      // 切回前台且不滚动：reobserve 触发新一轮 700ms 计时并在 1.5s 防抖后上报
+      await page.evaluate(() => (window as unknown as { __setVisibility: (v: DocumentVisibilityState) => void }).__setVisibility("visible"));
+      const deadline = Date.now() + 10_000;
+      while (!posts.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+      assert.ok(posts.length > 0, "切回前台不滚动也应在 700ms 停留后补报曝光");
+      assert.equal(posts[0]!.source, "web");
+      assert.ok(
+        posts[0]!.itemIds.includes(301) && posts[0]!.itemIds.includes(302),
+        `补报 itemIds 应包含视口内条目，实际 ${JSON.stringify(posts[0])}`,
+      );
+    } finally {
+      await page.close();
+    }
+  });
 });
