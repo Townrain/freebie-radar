@@ -734,7 +734,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.patch("/api/self/preferences", async (c) => {
-    const body = await jsonObject<{ overrides?: unknown; resetManual?: unknown; replaceAll?: unknown }>(c);
+    const body = await jsonObject<{ overrides?: unknown; resetManual?: unknown; resetAuto?: unknown; replaceAll?: unknown }>(c);
     const result = applyPreferencePatch(SELFHOST_USER_ID, body, true);
     if (!result.ok) return c.json({ error: result.error }, 400);
     return c.json(result.data);

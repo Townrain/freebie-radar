@@ -43,5 +43,9 @@ export const EN_PREFS: Record<string, string> = {
   "{name} 手动倍率": "{name} manual multiplier",
   "恢复为纯自动 (1.00)": "Reset to pure auto (1.00)",
   "全部重置为自动": "Reset all to auto",
+  "重置自动学习": "Reset auto-learning",
+  "再次点击确认重置": "Click again to confirm",
+  "清空近 60 天自动学习曝光记录，重新开始学习（保留手动微调与收藏）": "Clear 60-day automatic learning exposures and restart learning (keeps manual weights and stars)",
+  "已重置自动学习记录，手动微调已保留": "Auto-learning reset; manual weights preserved",
   "保存微调": "Save tuning",
 };

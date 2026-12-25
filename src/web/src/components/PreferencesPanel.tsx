@@ -24,6 +24,7 @@ export function PreferencesPanel({
   const [draft, setDraft] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [confirmResetAuto, setConfirmResetAuto] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [onlyEdited, setOnlyEdited] = useState(false);
@@ -129,6 +130,7 @@ export function PreferencesPanel({
   const resetAll = async () => {
     const seq = ++reqSeqRef.current;
     setSaving(true);
+    setConfirmResetAuto(false);
     setError(null);
     setNotice(null);
     try {
@@ -147,6 +149,40 @@ export function PreferencesPanel({
       setDraft({});
       setTouched(new Set());
       setNotice(t("已清空手动微调，恢复纯贝叶斯自动计算"));
+      onSaved?.();
+    } catch {
+      if (seq === reqSeqRef.current) setError(t("网络异常，请重试"));
+    } finally {
+      if (seq === reqSeqRef.current) setSaving(false);
+    }
+  };
+
+  const resetAuto = async () => {
+    if (!confirmResetAuto) {
+      setConfirmResetAuto(true);
+      setNotice(null);
+      return;
+    }
+    const seq = ++reqSeqRef.current;
+    setSaving(true);
+    setConfirmResetAuto(false);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch(endpoint, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ resetAuto: true }),
+      });
+      const body = (await res.json().catch(() => null)) as (PreferenceSnapshot & { error?: string }) | null;
+      if (seq !== reqSeqRef.current) return;
+      if (!res.ok || !body || typeof body.active !== "boolean") {
+        setError(body?.error ?? t("重置失败"));
+        return;
+      }
+      setData(body);
+      setNotice(t("已重置自动学习记录，手动微调已保留"));
+      window.dispatchEvent(new CustomEvent("radar:exposures-reset"));
       onSaved?.();
     } catch {
       if (seq === reqSeqRef.current) setError(t("网络异常，请重试"));
@@ -415,14 +451,31 @@ export function PreferencesPanel({
           </div>
 
           <div className={"prefs-actions flex flex-wrap items-center justify-between gap-2 " + (compact ? "" : "mt-2 pt-1")}>
-              <button
-                type="button"
-                disabled={saving || (manualCount === 0 && Object.keys(data.manualOverrides).length === 0)}
-                onClick={() => void resetAll()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-surface px-3 py-1.5 text-[12px] font-medium text-ink-700 hover:bg-ink-100 disabled:opacity-45"
-              >
-                <RotateCcw size={12} /> {t("全部重置为自动")}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={saving || (manualCount === 0 && Object.keys(data.manualOverrides).length === 0)}
+                  onClick={() => void resetAll()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-surface px-3 py-1.5 text-[12px] font-medium text-ink-700 hover:bg-ink-100 disabled:opacity-45"
+                >
+                  <RotateCcw size={12} /> {t("全部重置为自动")}
+                </button>
+                <button
+                  type="button"
+                  disabled={saving || (data.exposureCount === 0 && !data.bayesianActive)}
+                  onClick={() => void resetAuto()}
+                  onBlur={() => setConfirmResetAuto(false)}
+                  title={t("清空近 60 天自动学习曝光记录，重新开始学习（保留手动微调与收藏）")}
+                  className={
+                    "inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium disabled:opacity-45 " +
+                    (confirmResetAuto
+                      ? "border-alert-border bg-alert-subtle text-alert hover:bg-alert-subtle/80"
+                      : "border-ink-200 bg-surface text-ink-700 hover:bg-ink-100")
+                  }
+                >
+                  <RotateCcw size={12} /> {confirmResetAuto ? t("再次点击确认重置") : t("重置自动学习")}
+                </button>
+              </div>
               <button
                 type="button"
                 disabled={saving || !dirty}

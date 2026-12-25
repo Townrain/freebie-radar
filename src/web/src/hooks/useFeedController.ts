@@ -626,6 +626,13 @@ export function useFeedController() {
     reportedExposuresRef.current = loaded;
     pendingExposuresRef.current = new Set();
     inFlightExposuresRef.current = new Set();
+    const onExposuresReset = () => {
+      reportedExposuresRef.current = new Set();
+      pendingExposuresRef.current = new Set();
+      try { sessionStorage.removeItem(exposureStorageKey); } catch { /* ignore */ }
+    };
+    window.addEventListener("radar:exposures-reset", onExposuresReset);
+    return () => window.removeEventListener("radar:exposures-reset", onExposuresReset);
   }, [exposureStorageKey]);
   useEffect(() => {
     if (tab !== "feed" || !personalStateReady || personalSuspended || preset === "starred" || preset === "hidden") return;

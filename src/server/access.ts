@@ -2,6 +2,7 @@ import { all, get, run, txImmediate } from "./db.ts";
 import { config, isPublicSite } from "./config.ts";
 import { generateInviteCode, randomToken } from "./crypto.ts";
 import { disconnectPushUser } from "./push-ws.ts";
+import { clearAutoResetWatermark } from "./personalize.ts";
 
 /* ------------------------------------------------------------------ *
  * 运营配置：登录/注册开关、入站公告
@@ -409,6 +410,7 @@ export function revokeUserSessions(userId: number, exceptSessionId?: string): nu
 export function deleteUser(id: number): boolean {
   const res = run("DELETE FROM users WHERE id = ?", id);
   if (Number(res.changes) === 0) return false;
+  clearAutoResetWatermark(id);
   disconnectPushUser(id);
   return true;
 }

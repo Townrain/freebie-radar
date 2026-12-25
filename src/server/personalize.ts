@@ -1,4 +1,4 @@
-import { all, dbRevision, excludeWritesFromRevision, run, totalChanges, tx } from "./db.ts";
+import { all, dbRevision, excludeWritesFromRevision, get, run, totalChanges, tx } from "./db.ts";
 import { CATEGORY_SET } from "../shared/taxonomy.ts";
 import { clusterOfCategory } from "./rank/clusters.ts";
 
@@ -371,6 +371,54 @@ export function resetManualOverrides(userId: number): void {
   run("DELETE FROM user_preference_overrides WHERE user_id = ?", userId);
 }
 
+const AUTO_RESET_SETTING_PREFIX = "personalize_reset_at:";
+
+function autoResetSettingKey(userId: number): string {
+  return `${AUTO_RESET_SETTING_PREFIX}${userId}`;
+}
+
+/** 读取用户最近一次「重置自动学习」的水位线（ISO 时间戳），无记录返回 null。 */
+export function loadAutoResetAt(userId: number): string | null {
+  const row = get<{ value: string }>("SELECT value FROM settings WHERE key = ?", autoResetSettingKey(userId));
+  return row?.value || null;
+}
+
+/** 删号时顺手清理自动学习重置水位线（不抬高 dbRevision）。 */
+export function clearAutoResetWatermark(userId: number): void {
+  const beforeChanges = totalChanges();
+  run("DELETE FROM settings WHERE key = ?", autoResetSettingKey(userId));
+  excludeWritesFromRevision(Math.max(0, totalChanges() - beforeChanges));
+  clearPersonalizeCacheForUser(userId);
+}
+
+/**
+ * 重置用户自动学习画像：
+ * - 清空该用户在 `user_exposures` 中的个人曝光记录；
+ * - 记下重置水位线 `personalize_reset_at:<userId>`，让历史日报/推送日志不再参与自动画像计算（且不删除历史日报与推送归档）；
+ * - 完整保留 `user_preference_overrides` 手动分类微调；
+ * - 不递增 `dbRevision()`，不击穿公共读缓存，只失效当前用户内存缓存。
+ */
+export function resetAutoLearning(userId: number, now = Date.now()): { deletedExposures: number; resetAt: string } {
+  const resetAt = new Date(now).toISOString();
+  const beforeChanges = totalChanges();
+  let deletedExposures = 0;
+  tx(() => {
+    const res = run("DELETE FROM user_exposures WHERE user_id = ?", userId);
+    deletedExposures = Number(res.changes ?? 0);
+    run(
+      `INSERT INTO settings (key, value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      autoResetSettingKey(userId),
+      resetAt,
+      resetAt,
+    );
+  });
+  excludeWritesFromRevision(Math.max(0, totalChanges() - beforeChanges));
+  clearPersonalizeCacheForUser(userId);
+  return { deletedExposures, resetAt };
+}
+
 /** 偏好倍率边界常量：供偏好画像与未绑定 Bot 响应共享，避免前后字段漂移。 */
 export const PERSONALIZE_BOUNDS = {
   autoMin: MIN_MULTIPLIER,
@@ -683,28 +731,33 @@ function computeFlatDimensionLogRatios(
 function computePreferenceProfile(userId: number, now: number, allowDigestFallback: boolean): PreferenceProfile {
   const manualOverrides = loadManualOverrides(userId);
   const since = new Date(now - WINDOW_DAYS * DAY_MS).toISOString();
+  const resetAt = loadAutoResetAt(userId);
+  // 若用户执行过「重置自动学习」且水位线落在近 60 天窗内，历史日报 / 推送日志 / 哨兵回落曝光须严格晚于 resetAt
+  const useResetCutoff = Boolean(resetAt && resetAt >= since);
+  const sharedCutoff = useResetCutoff ? resetAt! : since;
+  const sharedCmp = useResetCutoff ? ">" : ">=";
   const recentDigests = () =>
     all<{ item_ids: string; created_at: string }>(
-      "SELECT item_ids, created_at FROM digests WHERE (kind IS NULL OR kind = 'daily') AND created_at >= ? ORDER BY created_at DESC",
-      since,
+      `SELECT item_ids, created_at FROM digests WHERE (kind IS NULL OR kind = 'daily') AND created_at ${sharedCmp} ? ORDER BY created_at DESC`,
+      sharedCutoff,
     );
   const recentGlobalPushLogs = () =>
     all<{ item_ids: string; created_at: string }>(
-      "SELECT item_ids, created_at FROM push_log WHERE ok = 1 AND created_at >= ? ORDER BY created_at DESC",
-      since,
+      `SELECT item_ids, created_at FROM push_log WHERE ok = 1 AND created_at ${sharedCmp} ? ORDER BY created_at DESC`,
+      sharedCutoff,
     );
-  const recentUserExposures = (uid: number) =>
+  const recentUserExposures = (uid: number, applyResetCutoff = false) =>
     all<{ item_ids: string; created_at: string }>(
-      "SELECT item_ids, created_at FROM user_exposures WHERE user_id = ? AND created_at >= ? ORDER BY created_at DESC",
+      `SELECT item_ids, created_at FROM user_exposures WHERE user_id = ? AND created_at ${applyResetCutoff && useResetCutoff ? ">" : ">="} ? ORDER BY created_at DESC`,
       uid,
-      since,
+      applyResetCutoff && useResetCutoff ? sharedCutoff : since,
     );
   const recentUserPushLogs = (uid: number) =>
     all<{ item_ids: string; created_at: string }>(
       // 仅统计实际投递成功（ok = 1）的推送日志，失败推送用户并未真正看到，不得稀释冷启动与曝光分母
-      "SELECT item_ids, created_at FROM user_push_logs WHERE user_id = ? AND ok = 1 AND created_at >= ? ORDER BY created_at DESC",
+      `SELECT item_ids, created_at FROM user_push_logs WHERE user_id = ? AND ok = 1 AND created_at ${sharedCmp} ? ORDER BY created_at DESC`,
       uid,
-      since,
+      sharedCutoff,
     );
 
   // 合并全部属于该身份的曝光源（不再「有 1 条 user_push_logs 就切断历史 digests 回落」）：
@@ -716,7 +769,7 @@ function computePreferenceProfile(userId: number, now: number, allowDigestFallba
     : [
         ...recentUserPushLogs(userId),
         ...recentUserExposures(userId),
-        ...(allowDigestFallback ? [...recentDigests(), ...recentGlobalPushLogs(), ...recentUserExposures(SELFHOST_USER_ID)] : []),
+        ...(allowDigestFallback ? [...recentDigests(), ...recentGlobalPushLogs(), ...recentUserExposures(SELFHOST_USER_ID, true)] : []),
       ];
   if (logs.length > 1) {
     logs.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));

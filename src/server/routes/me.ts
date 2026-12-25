@@ -215,7 +215,7 @@ export function registerMeRoutes(app: Hono) {
 
   app.patch("/api/me/preferences", async (c) => {
     const userId = currentUserId(c);
-    const body = await jsonObject<{ overrides?: unknown; resetManual?: unknown; replaceAll?: unknown }>(c);
+    const body = await jsonObject<{ overrides?: unknown; resetManual?: unknown; resetAuto?: unknown; replaceAll?: unknown }>(c);
     const result = applyPreferencePatch(userId, body, siteMode === "selfhost");
     if (!result.ok) return c.json({ error: result.error }, 400);
     return c.json(result.data);

@@ -42,6 +42,7 @@ import {
   PERSONALIZE_BOUNDS,
   recordUserExposure,
   reorderWithPreference,
+  resetAutoLearning,
   resetManualOverrides,
   saveManualOverrides,
   scoreItemMultiplier,
@@ -1641,15 +1642,19 @@ export function takeExternalQuota(key: string, limit: number, windowMs = 60_000)
 /** 解析偏好微调更新载荷：供 /api/self/preferences 与 /api/me/preferences 共用。 */
 export function applyPreferencePatch(
   userId: number,
-  body: { overrides?: unknown; resetManual?: unknown; replaceAll?: unknown },
+  body: { overrides?: unknown; resetManual?: unknown; resetAuto?: unknown; replaceAll?: unknown },
   allowDigestFallback: boolean,
 ): { ok: true; data: ReturnType<typeof serializePreferenceProfile> } | { ok: false; error: string } {
+  if (body.resetAuto === true) {
+    resetAutoLearning(userId);
+    return { ok: true, data: serializePreferenceProfile(buildPreferenceProfile(userId, Date.now(), allowDigestFallback)) };
+  }
   if (body.resetManual === true) {
     resetManualOverrides(userId);
     return { ok: true, data: serializePreferenceProfile(buildPreferenceProfile(userId, Date.now(), allowDigestFallback)) };
   }
   if (!body.overrides || typeof body.overrides !== "object" || Array.isArray(body.overrides)) {
-    return { ok: false, error: "overrides 必填（分类到倍率的键值对象）或传 resetManual: true" };
+    return { ok: false, error: "overrides 必填（分类到倍率的键值对象）或传 resetManual / resetAuto: true" };
   }
   const clean: Record<string, number | null> = {};
   for (const [k, v] of Object.entries(body.overrides as Record<string, unknown>)) {
@@ -1794,7 +1799,7 @@ export { registerSecurity, registerPublicCache, limitUserAction, adminHostAllowe
 export { generateInitialPassword, hashPassword, validateLocalUsername, validatePassword } from "../password.ts";
 export { reconcileSourceCategory, getSourceHints, getManualClassification } from "../source-settings.ts";
 export { getClassificationSettings, readClassificationAudit, saveClassificationSettings } from "../classification-settings.ts";
-export { buildPreferenceProfile, formatPersonalMultiplier, formatPersonalScore, MIN_EXPOSURE_ITEMS, MIN_TOTAL_ACTIVITY, PERSONALIZE_BOUNDS, recordUserExposure, reorderWithPreference, resetManualOverrides, saveManualOverrides, scoreItemMultiplier, SELFHOST_USER_ID, serializePreferenceProfile } from "../personalize.ts";
+export { buildPreferenceProfile, formatPersonalMultiplier, formatPersonalScore, MIN_EXPOSURE_ITEMS, MIN_TOTAL_ACTIVITY, PERSONALIZE_BOUNDS, recordUserExposure, reorderWithPreference, resetAutoLearning, resetManualOverrides, saveManualOverrides, scoreItemMultiplier, SELFHOST_USER_ID, serializePreferenceProfile } from "../personalize.ts";
 export type { ExposureSource } from "../personalize.ts";
 export { getChannels, getChannelsSnapshot, resetChannels, saveChannels } from "../channels.ts";
 export { DEFAULT_CHANNELS } from "../../shared/channels.ts";
